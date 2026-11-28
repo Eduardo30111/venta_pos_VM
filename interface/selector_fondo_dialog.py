@@ -7,7 +7,7 @@ from tkinter import ttk, messagebox
 from typing import Optional, Dict, Any, Callable
 
 try:
-    from .theme_manager import aplicar_tema, crear_boton, calcular_geometria_segura, obtener_tokens, FONT_FAMILY
+    from .theme_manager import aplicar_tema, crear_boton, calcular_geometria_segura, FONT_FAMILY
     from .components.currency_entry import CurrencyEntry
     from .fondos_manager import (
         FONDO_CAJA,
@@ -20,7 +20,7 @@ try:
         nombre_legible_fondo,
     )
 except ImportError:
-    from theme_manager import aplicar_tema, crear_boton, calcular_geometria_segura, obtener_tokens, FONT_FAMILY
+    from theme_manager import aplicar_tema, crear_boton, calcular_geometria_segura, FONT_FAMILY
     from components.currency_entry import CurrencyEntry
     from fondos_manager import (
         FONDO_CAJA,
@@ -69,10 +69,9 @@ def solicitar_origen_dinero(
     ]
     saldo_banco_total = float(saldos.get("banco_disponible", 0.0) or 0.0)
 
-    tokens = obtener_tokens()
     dlg = tk.Toplevel(parent)
     dlg.title(titulo or "Seleccionar Origen del Dinero")
-    aplicar_tema(dlg)
+    tokens = aplicar_tema(dlg)
     calcular_geometria_segura(dlg, 560, 560, min_w=500, min_h=500, modal_padre=parent)
     dlg.transient(parent)
     dlg.grab_set()
@@ -363,10 +362,9 @@ def abrir_modal_traslado_fondos(
         messagebox.showerror("Fondos", "No se encontraron fondos disponibles para trasladar.", parent=parent)
         return
 
-    tokens = obtener_tokens()
     dlg = tk.Toplevel(parent)
     dlg.title("⇄ Traslado entre Fondos")
-    aplicar_tema(dlg)
+    tokens = aplicar_tema(dlg)
     calcular_geometria_segura(dlg, 520, 440, min_w=460, min_h=400, modal_padre=parent)
     dlg.transient(parent)
     dlg.grab_set()
@@ -482,10 +480,9 @@ def abrir_modal_asignar_fondo(
     mapa_f = {f"{f['nombre']} (Actual: ${float(f.get('saldo_actual', 0.0)):,.0f} COP)": f for f in fondos_list}
     labels_f = list(mapa_f.keys())
 
-    tokens = obtener_tokens()
     dlg = tk.Toplevel(parent)
     dlg.title("➕ Asignar Fondos / Cuentas Bancarias")
-    aplicar_tema(dlg)
+    tokens = aplicar_tema(dlg)
     calcular_geometria_segura(dlg, 520, 440, min_w=460, min_h=390, modal_padre=parent)
     dlg.transient(parent)
     dlg.grab_set()
