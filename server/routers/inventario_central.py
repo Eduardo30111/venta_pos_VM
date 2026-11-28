@@ -1477,6 +1477,13 @@ async def registrar_compra_endpoint(
                 if not u_chk:
                     user_id = None
 
+            es_credito_compra = bool(getattr(req, "generar_cuenta_por_pagar", False)) or (
+                str(getattr(req, "tipo_pago", "") or "").strip().lower() in ("credito", "crédito", "fiado")
+            )
+            met_compra_raw = (getattr(req, "metodo_pago", None) or "").strip()
+            tipo_pago_final = "Credito" if es_credito_compra else (req.tipo_pago or "Contado")
+            met_pago_final = "Credito" if es_credito_compra else (met_compra_raw or "Efectivo")
+
             compra = CompraInventario(
                 numero_compra=num_compra,
                 fecha=f_str,
@@ -1486,6 +1493,10 @@ async def registrar_compra_endpoint(
                 documento_referencia=req.doc_referencia or "",
                 ubicacion_destino=ubic,
                 total_compra=0.0,
+                tipo_pago=tipo_pago_final,
+                metodo_pago=met_pago_final,
+                generar_cuenta_por_pagar=es_credito_compra,
+                sesion_caja_id=getattr(req, "sesion_caja_id", None),
                 usuario=usuario_nom,
                 observaciones=req.observaciones or "",
                 estado="Recibida",
@@ -1499,11 +1510,12 @@ async def registrar_compra_endpoint(
             )
             compra.total_compra = total_compra
 
-            # Integración opcional con Cuentas por Pagar a Proveedores (compras a crédito)
-            es_credito_compra = bool(getattr(req, "generar_cuenta_por_pagar", False)) or (
-                str(getattr(req, "tipo_pago", "") or "").strip().lower() in ("credito", "crédito", "fiado")
-            )
+            # Tratamiento contable estricto de Compras de Inventario:
+            # - Compra a Crédito: aumenta Activo (Inventario) + crea Pasivo (CuentaPorPagar). NO crea Gasto operativo ni toca Caja/Banco.
+            # - Compra de Contado con metodo_pago explícito: aumenta Activo (Inventario) + registra salida en Caja/Banco (tipo='COMPRA_INVENTARIO').
+            #   NO crea Gasto operativo (el costo entra al P&G como CMV únicamente al vender la mercancía).
             cxp_id_generada = None
+            mf_compra_id = None
             if es_credito_compra and prov_id and total_compra > 0:
                 cxp_cmp = CuentaPorPagar(
                     proveedor_id=prov_id,
@@ -1527,6 +1539,41 @@ async def registrar_compra_endpoint(
                 await db.flush()
                 cxp_id_generada = cxp_cmp.id
                 await VentaService._recalcular_acumulados_proveedor(db, prov_id)
+            elif (not es_credito_compra) and met_compra_raw and total_compra > 0:
+                from ..services.caja_service import CajaService
+                m_low = met_compra_raw.lower()
+                if m_low in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr"):
+                    m_norm = "Transferencia"
+                    cta_af = "BANCO_TRANSFERENCIA"
+                elif m_low in ("otra cuenta", "otro", "otra"):
+                    m_norm = "Otra cuenta"
+                    cta_af = "OTRA_CUENTA"
+                else:
+                    m_norm = "Efectivo"
+                    cta_af = "CAJA_FISICA"
+                mf_cmp = await CajaService.registrar_movimiento_financiero(
+                    db=db,
+                    tipo="COMPRA_INVENTARIO",
+                    categoria="Inventario",
+                    naturaleza="EGRESO",
+                    origen_modulo="INVENTARIO",
+                    concepto=f"Compra mercancía {num_compra} ({req.proveedor_nombre or 'Proveedor'})",
+                    monto=total_compra,
+                    metodo_pago=m_norm,
+                    cuenta_afectada=cta_af,
+                    usuario=usuario_nom,
+                    referencia_origen=num_compra,
+                    entidad_origen_id=str(compra.id),
+                    tercero_nombre=req.proveedor_nombre or None,
+                    sesion_id=getattr(req, "sesion_caja_id", None),
+                    observaciones=req.observaciones or "",
+                    sincronizar_caja=(cta_af == "CAJA_FISICA"),
+                    fecha_str=f_str,
+                    hora_str=h_str,
+                    idempotency_key=f"MF-COMPRA-{idem_key or compra.id}",
+                )
+                mf_compra_id = mf_cmp.id
+                compra.sesion_caja_id = mf_cmp.sesion_caja_id
 
             await log_audit(
                 db=db,

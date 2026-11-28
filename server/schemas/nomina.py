@@ -36,10 +36,19 @@ class AsistenciaResponse(BaseModel):
 
 class LiquidacionCreate(BaseModel):
     usuario_id: int
+    usuario_nombre: Optional[str] = None
     periodo_inicio: Optional[datetime] = None
     periodo_fin: Optional[datetime] = None
     observaciones: Optional[str] = None
     metodo_pago: Optional[str] = "Efectivo"
+    tipo_operacion: Optional[str] = "LIQUIDACION_TOTAL"
+    monto_personalizado: Optional[float] = None
+    salario_pagado: Optional[float] = None
+    comisiones_pagadas: Optional[float] = None
+    fecha_movimiento: Optional[str] = None
+    hora_movimiento: Optional[str] = None
+    codigo_pago: Optional[str] = None
+    comprobante: Optional[str] = None
     sesion_caja_id: Optional[int] = None
     idempotency_key: Optional[str] = None
 
@@ -53,6 +62,12 @@ class LiquidacionResponse(BaseModel):
     total_salario_fijo: float
     total_liquidado: float
     metodo_pago: Optional[str] = "Efectivo"
+    tipo_operacion: Optional[str] = "LIQUIDACION_TOTAL"
+    codigo_pago: Optional[str] = None
+    fecha_movimiento: Optional[str] = None
+    cuenta_afectada: Optional[str] = None
+    gasto_id: Optional[int] = None
+    movimiento_financiero_id: Optional[int] = None
     estado: str
     observaciones: Optional[str] = None
     created_at: datetime

@@ -105,11 +105,14 @@ async def resumen_diario(
     )
     abonos_transferencia = float(ab_trans_res.scalar() or 0.0)
 
-    # Gastos del día (excluyendo anulados)
+    # Gastos operativos del día (excluyendo anulados y liquidaciones internas ya contabilizadas en CMV/Nómina)
+    _TIPOS_INTERNOS_REP = ("Liquidacion_Nomina", "Proveedor", "Pago_Proveedor")
+    g_fecha_pago = func.substr(func.coalesce(Gasto.fecha_pago, Gasto.fecha, func.date(Gasto.created_at)), 1, 10)
     gastos_result = await db.execute(
         select(func.sum(Gasto.valor)).where(
             g_fecha == f_str,
             func.coalesce(Gasto.estado, "Pagado") != "Anulado",
+            func.coalesce(Gasto.tipo, "Manual").notin_(_TIPOS_INTERNOS_REP),
         )
     )
     total_gastos = float(gastos_result.scalar() or 0.0)
@@ -118,24 +121,27 @@ async def resumen_diario(
         select(func.sum(Gasto.valor)).where(
             g_fecha.like(f"{pref_mes}%"),
             func.coalesce(Gasto.estado, "Pagado") != "Anulado",
+            func.coalesce(Gasto.tipo, "Manual").notin_(_TIPOS_INTERNOS_REP),
         )
     )
     gastos_mes = float(gastos_mes_res.scalar() or 0.0)
 
     ge_result = await db.execute(
         select(func.sum(Gasto.valor)).where(
-            g_fecha == f_str,
+            g_fecha_pago == f_str,
             func.coalesce(Gasto.estado, "Pagado") == "Pagado",
             func.lower(Gasto.metodo_pago) == "efectivo",
+            func.coalesce(Gasto.tipo, "Manual").notin_(_TIPOS_INTERNOS_REP),
         )
     )
     gastos_efectivo = float(ge_result.scalar() or 0.0)
 
     gt_result = await db.execute(
         select(func.sum(Gasto.valor)).where(
-            g_fecha == f_str,
+            g_fecha_pago == f_str,
             func.coalesce(Gasto.estado, "Pagado") == "Pagado",
             func.lower(Gasto.metodo_pago) == "transferencia",
+            func.coalesce(Gasto.tipo, "Manual").notin_(_TIPOS_INTERNOS_REP),
         )
     )
     gastos_transferencia = float(gt_result.scalar() or 0.0)

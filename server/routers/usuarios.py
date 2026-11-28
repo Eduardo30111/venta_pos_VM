@@ -69,8 +69,8 @@ async def create_usuario(
             raise HTTPException(status_code=400, detail=f"El documento '{user.documento}' ya está registrado.")
 
     tipo_rem = user.tipo_remuneracion or "Porcentual"
-    salario_final = (user.salario_diario or 0.0) if tipo_rem == "Fija" else 0.0
-    comision_final = (user.porcentaje_comision or 0.0) if tipo_rem == "Porcentual" else 0.0
+    salario_final = (user.salario_diario or 0.0) if tipo_rem in ("Fija", "Mixta") else 0.0
+    comision_final = (user.porcentaje_comision or 0.0) if tipo_rem in ("Porcentual", "Mixta") else 0.0
 
     db_user = Usuario(
         nombre=user.nombre or "",

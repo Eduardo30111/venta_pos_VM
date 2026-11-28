@@ -845,18 +845,15 @@ def iniciar_nomina(parent_pid="", parent=None):
                 messagebox.showerror("No se pudo registrar el pago", res.get("mensaje", "Error desconocido"), parent=dlg)
                 return
 
-            # Sincronizar con API si está en línea y fue liquidación total
-            if tipo_var.get() == "LIQUIDACION_TOTAL" and getattr(api, "token", None):
-                try:
-                    api.post("/nomina/liquidaciones", json={"usuario_id": id_emp})
-                except Exception:
-                    pass
+            sync_st = res.get("sync_estado", "CONFIRMADO")
+            sync_txt = "✅ Confirmado en servidor central" if sync_st == "CONFIRMADO" else f"⏳ {sync_st} (encolado para sincronización segura)"
 
             messagebox.showinfo(
                 "✅ Pago de Nómina Registrado",
                 f"{res.get('mensaje')}\n\n"
                 f"• Cuenta afectada: {res.get('cuenta_afectada')}\n"
-                f"• Saldo pendiente restante: {_fmt_cop(res.get('saldo_restante', 0.0))}",
+                f"• Saldo pendiente restante: {_fmt_cop(res.get('saldo_restante', 0.0))}\n"
+                f"• Estado de sincronización: {sync_txt}",
                 parent=dlg
             )
             dlg.destroy()

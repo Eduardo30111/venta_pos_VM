@@ -50,13 +50,20 @@ class MovimientoFinanciero(Base):
     id = Column(Integer, primary_key=True, index=True)
     fecha = Column(String, nullable=False, index=True)
     hora = Column(String, nullable=False)
-    tipo = Column(String, nullable=False, index=True)  # VENTA_EFECTIVO / VENTA_TRANSFERENCIA / VENTA_CREDITO / ABONO_EFECTIVO / ABONO_TRANSFERENCIA / GASTO_PAGADO / PAGO_PROVEEDOR / RETIRO_CAJA / INGRESO_EXTRAORDINARIO / DEVOLUCION_VENTA / AJUSTE_AUTORIZADO / APERTURA_CAJA
+    fecha_registro = Column(String, nullable=True)
+    tipo = Column(String, nullable=False, index=True)  # VENTA_EFECTIVO / VENTA_TRANSFERENCIA / VENTA_CREDITO / ABONO_EFECTIVO / ABONO_TRANSFERENCIA / GASTO_PAGADO / PAGO_PROVEEDOR / PAGO_NOMINA / COMPRA_INVENTARIO / RETIRO_CAJA / TRANSFERENCIA_INTERNA / INGRESO_EXTRAORDINARIO / DEVOLUCION_VENTA / AJUSTE_AUTORIZADO / APERTURA_CAJA
+    categoria = Column(String, nullable=True, index=True)
+    naturaleza = Column(String, nullable=True, index=True)  # INGRESO / EGRESO / NEUTRO
+    origen_modulo = Column(String, nullable=True, index=True)  # VENTAS / CARTERA / NOMINA / PROVEEDORES / GASTOS / CAJA / INVENTARIO / RECONCILIACION
     concepto = Column(String, nullable=False)
     monto = Column(Float, nullable=False, default=0.0)
     metodo_pago = Column(String, default="Efectivo")
-    cuenta_afectada = Column(String, default="CAJA_FISICA", index=True)  # CAJA_FISICA / BANCO_TRANSFERENCIA / CARTERA_CLIENTES / NINGUNA
+    cuenta_afectada = Column(String, default="CAJA_FISICA", index=True)  # CAJA_FISICA / BANCO_TRANSFERENCIA / OTRA_CUENTA / CARTERA_CLIENTES / NINGUNA
+    destino_cuenta = Column(String, nullable=True)
     usuario = Column(String, nullable=False)
     referencia_origen = Column(String, nullable=True, index=True)
+    entidad_origen_id = Column(String, nullable=True, index=True)
+    tercero_nombre = Column(String, nullable=True)
     sesion_caja_id = Column(Integer, ForeignKey("sesiones_caja.id"), nullable=True, index=True)
     estado = Column(String, default="Activo")  # Activo / Anulado
     observaciones = Column(String, nullable=True)

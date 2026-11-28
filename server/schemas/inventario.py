@@ -163,6 +163,8 @@ class CompraCreate(BaseModel):
     usuario: Optional[str] = None
     observaciones: Optional[str] = ""
     tipo_pago: Optional[str] = None
+    metodo_pago: Optional[str] = None
     generar_cuenta_por_pagar: bool = False
+    sesion_caja_id: Optional[int] = None
     idempotency_key: Optional[str] = None
     items: List[ItemCompraCreate]

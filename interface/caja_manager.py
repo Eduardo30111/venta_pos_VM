@@ -195,6 +195,14 @@ def registrar_movimiento_financiero(
             )
             if resp.status_code in (200, 201):
                 return int(resp.json().get("id", 1))
+            if resp.status_code == 403:
+                det = resp.json().get("detail", "Permiso denegado") if hasattr(resp, "json") else resp.text
+                raise PermissionError(det)
+            if 400 <= resp.status_code < 500:
+                det = resp.json().get("detail", resp.text) if hasattr(resp, "json") else resp.text
+                raise ValueError(det)
+        except (PermissionError, ValueError):
+            raise
         except Exception:
             pass
 
@@ -767,6 +775,14 @@ def registrar_movimiento_caja(
             )
             if resp.status_code in (200, 201):
                 return int(resp.json().get("id", 1))
+            if resp.status_code == 403:
+                det = resp.json().get("detail", "Permiso denegado") if hasattr(resp, "json") else resp.text
+                raise PermissionError(det)
+            if 400 <= resp.status_code < 500:
+                det = resp.json().get("detail", resp.text) if hasattr(resp, "json") else resp.text
+                raise ValueError(det)
+        except (PermissionError, ValueError):
+            raise
         except Exception:
             pass
 
@@ -931,21 +947,34 @@ def calcular_arqueo_sesion(sesion_id: Optional[int] = None) -> Dict[str, Any]:
         except Exception:
             pass
 
-        # Abonos y gastos bancarios por transferencia en esta sesión
+        # Abonos y gastos bancarios por transferencia en esta sesión (sin contaminación entre sesiones del mismo día)
         abonos_transferencia = 0.0
         gastos_transferencia = 0.0
+        consignaciones_banco = 0.0
+        ajustes_banco = 0.0
+        devoluciones_banco = 0.0
         try:
             cur.execute("""
                 SELECT tipo, COALESCE(SUM(monto), 0.0) as total
                 FROM movimientos_financieros
-                WHERE (sesion_caja_id = ? OR fecha = ?)
+                WHERE (sesion_caja_id = ? OR (sesion_caja_id IS NULL AND fecha = ?))
                   AND cuenta_afectada = 'BANCO_TRANSFERENCIA'
                   AND estado != 'Anulado'
                 GROUP BY tipo
             """, (sesion_id, sesion_dict["fecha_apertura"]))
             b_movs = {r["tipo"]: float(r["total"]) for r in cur.fetchall()}
             abonos_transferencia = b_movs.get("ABONO_TRANSFERENCIA", 0.0)
-            gastos_transferencia = b_movs.get("GASTO_PAGADO", 0.0)
+            consignaciones_banco = b_movs.get("CONSIGNACION_BANCO", 0.0) + b_movs.get("INGRESO_EXTRAORDINARIO", 0.0)
+            gastos_transferencia = (
+                b_movs.get("GASTO_PAGADO", 0.0)
+                + b_movs.get("PAGO_PROVEEDOR", 0.0)
+                + b_movs.get("EGRESO_PROVEEDOR", 0.0)
+                + b_movs.get("PAGO_NOMINA", 0.0)
+                + b_movs.get("COMPRA_INVENTARIO", 0.0)
+                + b_movs.get("TRANSFERENCIA_INTERNA", 0.0)
+            )
+            devoluciones_banco = b_movs.get("DEVOLUCION_VENTA", 0.0)
+            ajustes_banco = b_movs.get("AJUSTE_AUTORIZADO", 0.0)
         except Exception:
             pass
 
@@ -956,7 +985,14 @@ def calcular_arqueo_sesion(sesion_id: Optional[int] = None) -> Dict[str, Any]:
         total_ventas_facturadas = efectivo_ventas_info["total"] + transf_info["total"] + fiado_info["total"]
         entradas_efectivo = ventas_efectivo + abonos_efectivo + (ajustes if ajustes > 0 else 0.0)
         salidas_efectivo = egresos + retiros + devoluciones + (abs(ajustes) if ajustes < 0 else 0.0)
-        transferencias_esperadas = transf_info["total"] + abonos_transferencia - gastos_transferencia
+        transferencias_esperadas = (
+            transf_info["total"]
+            + abonos_transferencia
+            + consignaciones_banco
+            - gastos_transferencia
+            - devoluciones_banco
+            + ajustes_banco
+        )
 
         return {
             "sesion": sesion_dict,
@@ -2050,7 +2086,8 @@ def procesar_gastos_recurrentes() -> int:
         try:
             resp = api.post("/gastos/recurrentes/procesar", json={}, timeout=5.0)
             if resp.status_code == 200:
-                return int(resp.json().get("creados", 0))
+                d_rec = resp.json()
+                return int(d_rec.get("nuevos", d_rec.get("creados", 0)))
         except Exception:
             pass
 
@@ -2365,13 +2402,15 @@ def calcular_metricas_contables(
                   {filtro_no_servicio}
             """, (fecha_inicio, fecha_fin))
         cogs_total = float(cur.fetchone()["cogs_total"] or 0.0)
-        utilidad_bruta = max(0.0, ventas_netas - cogs_total)
+        utilidad_bruta = round(ventas_netas - cogs_total, 2)
         margen_bruto_pct = (utilidad_bruta / ventas_netas * 100.0) if ventas_netas > 0 else 0.0
 
-        # 5. Gastos Operativos desglosados en las 4 categorías
+        # 5. Gastos Operativos desglosados en las 4 categorías (excluyendo pagos internos de nómina/proveedores para evitar doble conteo)
         cur.execute("PRAGMA table_info(gastos)")
         g_cols = [c[1] for c in cur.fetchall()]
         col_cat = "categoria" if "categoria" in g_cols else ("clasificacion" if "clasificacion" in g_cols else None)
+        tiene_tipo_g = "tipo" in g_cols
+        filtro_tipo_g = "AND COALESCE(tipo, 'Manual') NOT IN ('Liquidacion_Nomina', 'Proveedor', 'Pago_Proveedor')" if tiene_tipo_g else ""
 
         gastos_por_cat = {
             "Operativo diario": 0.0,
@@ -2391,6 +2430,8 @@ def calcular_metricas_contables(
                 FROM gastos
                 WHERE fecha BETWEEN ? AND ?
                   AND estado != 'Anulado'
+                  AND LOWER(COALESCE({col_cat}, '')) NOT IN ('nomina', 'nómina', 'proveedores')
+                  {filtro_tipo_g}
                 GROUP BY {col_cat}, estado
             """, (fecha_inicio, fecha_fin))
             for row in cur.fetchall():
@@ -2414,16 +2455,18 @@ def calcular_metricas_contables(
                 else:
                     gastos_pendientes += val
         else:
-            cur.execute("""
+            cur.execute(f"""
                 SELECT COALESCE(SUM(valor), 0.0) as subtotal 
                 FROM gastos 
                 WHERE fecha BETWEEN ? AND ?
+                  AND COALESCE(estado, 'Pagado') != 'Anulado'
+                  {filtro_tipo_g}
             """, (fecha_inicio, fecha_fin))
             total_g = float(cur.fetchone()["subtotal"] or 0.0)
             gastos_por_cat["Operativo diario"] = total_g
             gastos_pagados = total_g
 
-        total_gastos = sum(gastos_por_cat.values())
+        total_gastos = round(sum(gastos_por_cat.values()), 2)
 
         # 6. Comisiones / Nómina devengada en el período (Integración con nomina_manager)
         comisiones_totales = 0.0
@@ -2487,13 +2530,14 @@ def calcular_metricas_contables(
             except Exception:
                 pass
 
-        comisiones_totales = max(0.0, float(comisiones_totales))
+        comisiones_totales = max(0.0, float(comisiones_totales), float(metricas_nomina.get("pagos_nomina_realizados") or 0.0))
+        metricas_nomina["gasto_personal_devengado"] = round(comisiones_totales, 2)
 
         # 7. Utilidad Operacional Neta
-        utilidad_operacional_neta = utilidad_bruta - total_gastos - comisiones_totales
+        utilidad_operacional_neta = round(utilidad_bruta - total_gastos - comisiones_totales, 2)
         margen_neto_pct = (utilidad_operacional_neta / ventas_netas * 100.0) if ventas_netas > 0 else 0.0
 
-        # 8. Flujo de Caja Física (movimientos registrados)
+        # 8. Flujo de Caja Física (sin multiplicar base de apertura en rangos multi-día)
         cur.execute("""
             SELECT tipo, COALESCE(SUM(monto), 0.0) as total
             FROM movimientos_caja
@@ -2501,7 +2545,24 @@ def calcular_metricas_contables(
             GROUP BY tipo
         """, (fecha_inicio, fecha_fin))
         movs = {r["tipo"]: float(r["total"]) for r in cur.fetchall()}
-        apertura_caja = movs.get("APERTURA", 0.0)
+
+        cur.execute("""
+            SELECT monto_inicial FROM sesiones_caja
+            WHERE fecha_apertura BETWEEN ? AND ?
+            ORDER BY id ASC LIMIT 1
+        """, (fecha_inicio, fecha_fin))
+        r_p_ses = cur.fetchone()
+        if r_p_ses is not None:
+            apertura_caja = float(r_p_ses["monto_inicial"] or 0.0)
+        else:
+            cur.execute("""
+                SELECT monto_real_contado FROM sesiones_caja
+                WHERE fecha_apertura < ? AND estado = 'Cerrada'
+                ORDER BY id DESC LIMIT 1
+            """, (fecha_inicio,))
+            r_prev_c = cur.fetchone()
+            apertura_caja = float(r_prev_c["monto_real_contado"] or 0.0) if r_prev_c else 0.0
+
         ingresos_ventas_efectivo = movs.get("VENTA_EFECTIVO", ventas_efectivo)
         ingresos_abonos_cartera = movs.get("ABONO_EFECTIVO", 0.0)
         egresos_caja = movs.get("EGRESO", 0.0)
@@ -2509,14 +2570,15 @@ def calcular_metricas_contables(
         devoluciones_caja = movs.get("DEVOLUCION_VENTA", 0.0)
         ajustes_caja = movs.get("AJUSTE", 0.0)
 
-        efectivo_esperado_caja = (
+        efectivo_esperado_caja = round(
             apertura_caja
             + ingresos_ventas_efectivo
             + ingresos_abonos_cartera
             - egresos_caja
             - retiros_caja
             - devoluciones_caja
-            + ajustes_caja
+            + ajustes_caja,
+            2,
         )
 
         # 9. Diferencia de Caja acumulada (Sobrantes / Faltantes)
@@ -2652,7 +2714,7 @@ def calcular_metricas_contables(
         # Top productos por mayor ganancia bruta
         top_utilidad_productos = sorted(top_productos, key=lambda x: x["ganancia"], reverse=True)[:5]
 
-        # 14. Bancos y transferencias verificadas
+        # 14. Bancos, transferencias, pagos a proveedores y obligaciones pendientes
         cur.execute("""
             SELECT 
                 COALESCE(SUM(monto_transferencias_esperado), 0.0) as transf_esperadas,
@@ -2663,7 +2725,71 @@ def calcular_metricas_contables(
         """, (fecha_inicio, fecha_fin))
         r_banco = cur.fetchone()
         banco_verificado = float(r_banco["transf_verificadas"] or 0.0)
-        dinero_bancos = ventas_transferencia if banco_verificado == 0.0 else banco_verificado
+        diferencia_banco_acum = float(r_banco["dif_banco"] or 0.0)
+
+        cur.execute("""
+            SELECT tipo, COALESCE(SUM(monto), 0.0) as total
+            FROM movimientos_financieros
+            WHERE fecha BETWEEN ? AND ?
+              AND cuenta_afectada = 'BANCO_TRANSFERENCIA'
+              AND estado != 'Anulado'
+            GROUP BY tipo
+        """, (fecha_inicio, fecha_fin))
+        b_mf_loc = {r["tipo"]: float(r["total"] or 0.0) for r in cur.fetchall()}
+        abonos_transferencia_loc = b_mf_loc.get("ABONO_TRANSFERENCIA", 0.0)
+        ingresos_banco_extra_loc = b_mf_loc.get("CONSIGNACION_BANCO", 0.0) + b_mf_loc.get("INGRESO_EXTRAORDINARIO", 0.0)
+        egresos_banco_loc = (
+            b_mf_loc.get("GASTO_PAGADO", 0.0)
+            + b_mf_loc.get("PAGO_PROVEEDOR", 0.0)
+            + b_mf_loc.get("EGRESO_PROVEEDOR", 0.0)
+            + b_mf_loc.get("PAGO_NOMINA", 0.0)
+            + b_mf_loc.get("COMPRA_INVENTARIO", 0.0)
+            + b_mf_loc.get("TRANSFERENCIA_INTERNA", 0.0)
+        )
+        devol_banco_loc = b_mf_loc.get("DEVOLUCION_VENTA", 0.0)
+        ajustes_banco_loc = b_mf_loc.get("AJUSTE_AUTORIZADO", 0.0)
+        ingresos_banco_tot_loc = round(ventas_transferencia + abonos_transferencia_loc + ingresos_banco_extra_loc, 2)
+        dinero_bancos = round(ingresos_banco_tot_loc - egresos_banco_loc - devol_banco_loc + ajustes_banco_loc, 2)
+
+        pagos_prov_ef_loc = 0.0
+        pagos_prov_tr_loc = 0.0
+        oblig_prov_pend_loc = 0.0
+        try:
+            cur.execute("""
+                SELECT metodo_pago, COALESCE(SUM(COALESCE(monto_ajustado, monto_liquidado)), 0.0) as tot
+                FROM liquidaciones_proveedores
+                WHERE SUBSTR(fecha, 1, 10) BETWEEN ? AND ?
+                  AND COALESCE(estado, 'Aplicada') != 'Revertida'
+                GROUP BY metodo_pago
+            """, (fecha_inicio, fecha_fin))
+            for rp in cur.fetchall():
+                if "transf" in str(rp["metodo_pago"] or "").lower():
+                    pagos_prov_tr_loc += float(rp["tot"] or 0.0)
+                else:
+                    pagos_prov_ef_loc += float(rp["tot"] or 0.0)
+            cur.execute("""
+                SELECT COALESCE(SUM(saldo_pendiente), 0.0) as sp
+                FROM cuentas_por_pagar_proveedores
+                WHERE estado NOT IN ('Pagada', 'Anulada', 'Pendiente_Caja')
+            """)
+            oblig_prov_pend_loc = float(cur.fetchone()["sp"] or 0.0)
+        except Exception:
+            pass
+        pagos_prov_tot_loc = round(pagos_prov_ef_loc + pagos_prov_tr_loc, 2)
+
+        gastos_pend_glob_loc = 0.0
+        try:
+            cur.execute(f"""
+                SELECT COALESCE(SUM(valor), 0.0) as gp
+                FROM gastos
+                WHERE estado IN ('Pendiente', 'Vencido')
+                  {filtro_tipo_g}
+            """)
+            gastos_pend_glob_loc = float(cur.fetchone()["gp"] or 0.0)
+        except Exception:
+            pass
+        oblig_nom_pend_loc = float(metricas_nomina.get("obligaciones_pendientes") or 0.0)
+        oblig_pend_tot_loc = round(gastos_pend_glob_loc + oblig_nom_pend_loc + oblig_prov_pend_loc, 2)
 
         # 14.b Valor Total del Inventario Físico a Costo
         cur.execute("""
@@ -2766,9 +2892,55 @@ def calcular_metricas_contables(
             "top_deudores": top_deudores,
             "bancos": {
                 "ventas_transferencia": ventas_transferencia,
+                "abonos_transferencia": abonos_transferencia_loc,
+                "ingresos_extra": ingresos_banco_extra_loc,
+                "ingresos_totales": ingresos_banco_tot_loc,
+                "gastos_transferencia": egresos_banco_loc,
+                "egresos_totales": round(egresos_banco_loc + devol_banco_loc, 2),
                 "verificado_sesiones": banco_verificado,
-                "saldo_estimado": dinero_bancos
-            }
+                "diferencia_banco": diferencia_banco_acum,
+                "saldo_estimado": dinero_bancos,
+            },
+            "proveedores": {
+                "pagos_realizados": pagos_prov_tot_loc,
+                "pagos_efectivo": round(pagos_prov_ef_loc, 2),
+                "pagos_transferencia": round(pagos_prov_tr_loc, 2),
+                "obligaciones_pendientes": round(oblig_prov_pend_loc, 2),
+            },
+            "dinero_disponible": {
+                "efectivo_en_caja": efectivo_esperado_caja,
+                "dinero_en_bancos": dinero_bancos,
+                "otros_fondos": 0.0,
+                "cuentas_por_cobrar": saldo_cartera_pendiente,
+                "obligaciones_pendientes": oblig_pend_tot_loc,
+                "desglose_obligaciones": {
+                    "gastos_pendientes": round(gastos_pend_glob_loc, 2),
+                    "nomina_pendiente": round(oblig_nom_pend_loc, 2),
+                    "proveedores_pendiente": round(oblig_prov_pend_loc, 2),
+                },
+            },
+            "resumen_19_indicadores": {
+                "1_saldo_inicial": apertura_caja,
+                "2_ventas_netas": ventas_netas,
+                "3_efectivo_recibido": round(ventas_efectivo + ingresos_abonos_cartera, 2),
+                "4_transferencias_recibidas": round(ventas_transferencia + abonos_transferencia_loc, 2),
+                "5_abonos_cartera": round(ingresos_abonos_cartera + abonos_transferencia_loc, 2),
+                "6_ventas_fiadas": ventas_fiado,
+                "7_costo_mercancia_vendida": cogs_total,
+                "8_gastos_operativos": total_gastos,
+                "9_nomina_devengada": comisiones_totales,
+                "10_nomina_pagada": float(metricas_nomina.get("pagos_nomina_realizados") or 0.0),
+                "11_pagos_proveedores": pagos_prov_tot_loc,
+                "12_retiros_caja": retiros_caja,
+                "13_ingresos_banco": ingresos_banco_tot_loc,
+                "13_egresos_banco": round(egresos_banco_loc + devol_banco_loc, 2),
+                "14_utilidad_bruta": utilidad_bruta,
+                "15_utilidad_neta": utilidad_operacional_neta,
+                "16_efectivo_final_esperado": efectivo_esperado_caja,
+                "17_saldo_bancario_esperado": dinero_bancos,
+                "18_obligaciones_pendientes": oblig_pend_tot_loc,
+                "19_cuentas_por_cobrar": saldo_cartera_pendiente,
+            },
         }
     finally:
         conn.close()

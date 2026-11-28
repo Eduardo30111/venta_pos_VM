@@ -74,10 +74,28 @@ class Gasto(Base):
     recurrencia_id = Column(Integer, nullable=True)
     sesion_caja_id = Column(Integer, nullable=True)
     referencia_id = Column(Integer, nullable=True)
+    origen_modulo = Column(String, default="GASTOS", nullable=True)
+    fecha_registro = Column(String, nullable=True)
     usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False)
     usuario_nombre = Column(String, nullable=True)
     observacion = Column(String, nullable=True)
     idempotency_key = Column(String, unique=True, index=True, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class AuditoriaReconciliacionFinanciera(Base):
+    __tablename__ = "auditoria_reconciliacion_financiera"
+    id = Column(Integer, primary_key=True, index=True)
+    fecha_ejecucion = Column(String, nullable=False, index=True)
+    usuario = Column(String, nullable=False)
+    motivo = Column(String, nullable=False)
+    tipo_hallazgo = Column(String, nullable=False)
+    modulo_origen = Column(String, nullable=False)
+    referencia_origen = Column(String, nullable=True)
+    monto = Column(Float, default=0.0)
+    accion_tomada = Column(String, nullable=False)
+    backup_path = Column(String, nullable=True)
+    detalles_json = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 

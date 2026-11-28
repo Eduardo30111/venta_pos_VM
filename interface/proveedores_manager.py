@@ -1833,17 +1833,33 @@ def liquidar_proveedor_db(
                             )
                             s_caja_id = cur.lastrowid
 
-            # Registrar en movimientos_financieros
-            cur.execute("""
-                INSERT INTO movimientos_financieros (
-                    fecha, hora, tipo, concepto, monto, metodo_pago,
-                    cuenta_afectada, usuario, referencia_origen, sesion_caja_id, estado, observaciones
-                ) VALUES (?, ?, 'EGRESO_PROVEEDOR', ?, ?, ?, ?, ?, ?, ?, 'Activo', ?)
-            """, (
-                fecha_str, hora_str, f"Pago a Proveedor {prov_nom} ({numero_recibo})",
+            # Registrar en movimientos_financieros (estandarizado como PAGO_PROVEEDOR)
+            cur.execute("PRAGMA table_info(movimientos_financieros)")
+            cols_mf_p = {c[1] for c in cur.fetchall()}
+            mf_cols_p = [
+                "fecha", "hora", "tipo", "concepto", "monto", "metodo_pago",
+                "cuenta_afectada", "usuario", "referencia_origen", "sesion_caja_id", "estado", "observaciones"
+            ]
+            mf_vals_p = [
+                fecha_str, hora_str, "PAGO_PROVEEDOR", f"Pago a Proveedor {prov_nom} ({numero_recibo})",
                 monto_flt, metodo_pago, cuenta_afectada, usuario,
-                numero_recibo, s_caja_id, observaciones
-            ))
+                numero_recibo, s_caja_id, "Activo", observaciones
+            ]
+            for extra_c, extra_v in [
+                ("fecha_registro", fecha_registro),
+                ("categoria", "Proveedores"),
+                ("naturaleza", "EGRESO"),
+                ("origen_modulo", "PROVEEDORES"),
+                ("entidad_origen_id", str(id_liq)),
+                ("tercero_nombre", prov_nom),
+            ]:
+                if extra_c in cols_mf_p:
+                    mf_cols_p.append(extra_c)
+                    mf_vals_p.append(extra_v)
+            cur.execute(
+                f"INSERT INTO movimientos_financieros ({', '.join(mf_cols_p)}) VALUES ({', '.join(['?']*len(mf_cols_p))})",
+                mf_vals_p
+            )
 
             # Si es en Efectivo y hay sesión de caja abierta, registrar egreso en movimientos_caja
             if metodo_pago == "Efectivo" and s_caja_id:
@@ -2439,42 +2455,38 @@ def _sincronizar_cambio_fecha_ambas_db(
 
                 cur_s.execute(f"UPDATE liquidaciones_proveedores SET {', '.join(set_clauses)} WHERE {' OR '.join(where_parts)}", params_up)
 
-                # Gastos asociados
+                # Gastos asociados (solo por comprobante exacto/variante — nunca mutar otros días por monto)
                 try:
                     cur_s.execute("""
                         UPDATE gastos
                         SET fecha = ?, hora = ?, fecha_pago = ?,
                             observaciones = COALESCE(observaciones, '') || ' | ' || ?
-                        WHERE (comprobante = ? OR comprobante = ? OR comprobante = ? OR comprobante LIKE ? OR comprobante LIKE ?)
-                           OR (proveedor = ? AND ABS(valor - ?) < 0.05)
+                        WHERE comprobante IN (?, ?, ?, ?, ?)
                     """, (
                         f_normalizada, h_normalizada, f"{f_normalizada} {h_normalizada}",
                         obs_txt,
-                        recibo, v_lq, v_lp, f"%{recibo}%", f"%{n_val}%",
-                        prov_nom, monto_flt
+                        recibo, v_lq, v_lp, v_liq_prov, v_liq_prov_4
                     ))
                 except Exception:
                     pass
 
-                # Movimientos financieros
+                # Movimientos financieros (solo por referencia_origen de esta liquidación)
                 try:
                     cur_s.execute("""
                         UPDATE movimientos_financieros
                         SET fecha = ?, hora = ?
-                        WHERE referencia_origen = ? OR referencia_origen = ? OR referencia_origen = ?
-                           OR (tipo = 'PAGO_PROVEEDOR' AND ABS(monto - ?) < 0.05)
-                    """, (f_normalizada, h_normalizada, recibo, v_lq, v_lp, monto_flt))
+                        WHERE referencia_origen IN (?, ?, ?, ?, ?)
+                    """, (f_normalizada, h_normalizada, recibo, v_lq, v_lp, v_liq_prov, v_liq_prov_4))
                 except Exception:
                     pass
 
-                # Movimientos caja
+                # Movimientos caja (solo por referencia_id de esta liquidación)
                 try:
                     cur_s.execute("""
                         UPDATE movimientos_caja
                         SET fecha = ?, hora = ?
-                        WHERE referencia_id = ? OR referencia_id = ? OR referencia_id = ?
-                           OR (tipo = 'EGRESO' AND ABS(monto - ?) < 0.05)
-                    """, (f_normalizada, h_normalizada, recibo, v_lq, v_lp, monto_flt))
+                        WHERE referencia_id IN (?, ?, ?, ?, ?)
+                    """, (f_normalizada, h_normalizada, recibo, v_lq, v_lp, v_liq_prov, v_liq_prov_4))
                 except Exception:
                     pass
 

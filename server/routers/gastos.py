@@ -29,13 +29,26 @@ router = APIRouter(prefix="/gastos", tags=["gastos"])
 _GASTO_LOCK = LazyAsyncLock()
 
 
-def _normalizar_metodo_gasto(metodo: str) -> str:
+def _normalizar_metodo_gasto(metodo: str, estado: str = "Pagado") -> str:
     m = (metodo or "Efectivo").strip().lower()
     if m in ("efectivo", "cash"):
         return "Efectivo"
-    if m in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr"):
+    if m in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr", "transferencia bancaria"):
         return "Transferencia"
-    raise HTTPException(status_code=400, detail="El medio de pago debe ser Efectivo o Transferencia")
+    if m in ("otra cuenta", "otro", "otra", "cheque", "tarjeta"):
+        return "Otra cuenta"
+    if m in ("pendiente", "credito", "crédito", "por pagar") and str(estado or "").strip().lower() == "pendiente":
+        return "Efectivo"
+    raise HTTPException(status_code=400, detail="El medio de pago debe ser Efectivo, Transferencia u Otra cuenta")
+
+
+def _cuenta_desde_metodo(metodo: str) -> str:
+    m = str(metodo or "Efectivo").strip().lower()
+    if m == "transferencia":
+        return "BANCO_TRANSFERENCIA"
+    if m in ("otra cuenta", "otro", "otra"):
+        return "OTRA_CUENTA"
+    return "CAJA_FISICA"
 
 
 @router.get("", response_model=List[GastoResponse])
@@ -44,6 +57,7 @@ async def list_gastos(
     fecha_fin: Optional[str] = Query(None),
     estado: Optional[str] = Query(None),
     categoria: Optional[str] = Query(None),
+    incluir_internos: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -54,18 +68,32 @@ async def list_gastos(
     if fecha_fin:
         query = query.where(f_col <= fecha_fin)
     if estado and estado not in ("Todos", "Todas"):
-        query = query.where(Gasto.estado == estado)
+        if estado == "Vencido":
+            hoy_str = datetime.now().strftime("%Y-%m-%d")
+            query = query.where(
+                Gasto.estado == "Pendiente",
+                Gasto.fecha_vencimiento.is_not(None),
+                Gasto.fecha_vencimiento != "",
+                Gasto.fecha_vencimiento < hoy_str,
+            )
+        else:
+            query = query.where(Gasto.estado == estado)
     if categoria and categoria not in ("Todas", "Todos"):
-        query = query.where(Gasto.categoria == categoria)
+        query = query.where(func.lower(Gasto.categoria) == categoria.strip().lower())
+    if not incluir_internos:
+        query = query.where(Gasto.tipo.notin_(["Liquidacion_Nomina", "Proveedor", "Pago_Proveedor"]))
 
     query = query.order_by(Gasto.id.desc())
     result = await db.execute(query)
     items = result.scalars().all()
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
     for g in items:
         if not g.fecha and g.created_at:
             g.fecha = g.created_at.strftime("%Y-%m-%d")
         if not g.hora and g.created_at:
             g.hora = g.created_at.strftime("%H:%M:%S")
+        if g.estado == "Pendiente" and g.fecha_vencimiento and str(g.fecha_vencimiento) < hoy_str:
+            g.estado = "Vencido"
     return items
 
 
@@ -89,17 +117,22 @@ async def create_gasto(
                     gasto_existente.repetido = True
                     return gasto_existente
 
-            metodo = _normalizar_metodo_gasto(gasto.metodo_pago)
+            estado = gasto.estado or "Pagado"
+            metodo = _normalizar_metodo_gasto(gasto.metodo_pago, estado=estado)
             ahora = datetime.now()
             f_str = gasto.fecha or ahora.strftime("%Y-%m-%d")
             h_str = gasto.hora or ahora.strftime("%H:%M:%S")
-            estado = gasto.estado or "Pagado"
+            f_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
             u_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
 
-            datos = gasto.model_dump()
+            datos = gasto.model_dump(exclude={"observaciones"})
+            obs_final = datos.get("observacion") or getattr(gasto, "observaciones", None) or ""
+            datos["observacion"] = obs_final
             datos["metodo_pago"] = metodo
             datos["fecha"] = f_str
             datos["hora"] = h_str
+            datos["fecha_registro"] = datos.get("fecha_registro") or f_reg
+            datos["origen_modulo"] = datos.get("origen_modulo") or "GASTOS"
             datos["estado"] = estado
             datos["idempotency_key"] = idem_clean
             datos["clasificacion"] = datos.get("clasificacion") or datos.get("categoria") or "Operativo diario"
@@ -110,22 +143,30 @@ async def create_gasto(
             db.add(db_gasto)
             await db.flush()
 
+            # REGLA CONTABLE: Solo si estado == 'Pagado' se genera salida en Caja / Banco / Otra cuenta.
+            # Un gasto 'Pendiente' reconoce el gasto y la obligación pendiente, sin tocar caja ni banco.
             if estado == "Pagado":
-                cuenta_af = "CAJA_FISICA" if metodo == "Efectivo" else "BANCO_TRANSFERENCIA"
+                cuenta_af = _cuenta_desde_metodo(metodo)
                 mf = await CajaService.registrar_movimiento_financiero(
                     db=db,
                     tipo="GASTO_PAGADO",
+                    categoria=db_gasto.categoria or "Operativo diario",
+                    naturaleza="EGRESO",
+                    origen_modulo=db_gasto.origen_modulo or "GASTOS",
                     concepto=f"Gasto #{db_gasto.id}: {db_gasto.concepto}",
                     monto=float(db_gasto.valor),
                     metodo_pago=metodo,
                     cuenta_afectada=cuenta_af,
                     usuario=u_nom,
                     referencia_origen=f"GASTO-{db_gasto.id}",
+                    entidad_origen_id=str(db_gasto.id),
+                    tercero_nombre=db_gasto.proveedor or None,
                     sesion_id=db_gasto.sesion_caja_id,
                     observaciones=db_gasto.observacion or db_gasto.descripcion or "",
-                    sincronizar_caja=(metodo == "Efectivo"),
+                    sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
                     fecha_str=f_str,
                     hora_str=h_str,
+                    idempotency_key=f"MF-GASTO-{idem_clean or db_gasto.id}",
                 )
                 if not db_gasto.sesion_caja_id and mf.sesion_caja_id:
                     db_gasto.sesion_caja_id = mf.sesion_caja_id
@@ -175,6 +216,12 @@ async def update_gasto(
         raise HTTPException(status_code=400, detail="No se puede editar un gasto anulado.")
 
     cambios = gasto_update.model_dump(exclude_unset=True)
+    if "observaciones" in cambios:
+        if not cambios.get("observacion"):
+            cambios["observacion"] = cambios.pop("observaciones")
+        else:
+            cambios.pop("observaciones", None)
+
     if gasto.estado == "Pagado":
         campos_financieros = {"valor", "metodo_pago", "estado"}
         alterados = [c for c in campos_financieros if c in cambios and getattr(gasto, c, None) != cambios[c]]
@@ -183,9 +230,14 @@ async def update_gasto(
                 status_code=400,
                 detail="No se puede modificar valor, estado o medio de pago de un gasto ya pagado. Anule el gasto y registre uno nuevo.",
             )
+    elif cambios.get("estado") == "Pagado":
+        raise HTTPException(
+            status_code=400,
+            detail="Para marcar un gasto pendiente como Pagado debe utilizar la acción de Pago (/gastos/{id}/pagar) para afectar correctamente caja o banco.",
+        )
 
     if "metodo_pago" in cambios and cambios["metodo_pago"] is not None:
-        cambios["metodo_pago"] = _normalizar_metodo_gasto(cambios["metodo_pago"])
+        cambios["metodo_pago"] = _normalizar_metodo_gasto(cambios["metodo_pago"], estado=gasto.estado)
 
     anterior = {k: getattr(gasto, k, None) for k in cambios.keys()}
     for key, value in cambios.items():
@@ -214,64 +266,84 @@ async def pagar_gasto_endpoint(
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    result = await db.execute(select(Gasto).with_for_update().where(Gasto.id == id))
-    g = result.scalars().first()
-    if not g:
-        raise HTTPException(status_code=404, detail=f"No existe el gasto #{id}")
-    if g.estado == "Pagado":
-        raise HTTPException(status_code=400, detail=f"El gasto #{id} ya fue pagado previamente.")
-    if g.estado == "Anulado":
-        raise HTTPException(status_code=400, detail=f"El gasto #{id} está anulado.")
+    async with _GASTO_LOCK:
+        result = await db.execute(select(Gasto).with_for_update().where(Gasto.id == id))
+        g = result.scalars().first()
+        if not g:
+            raise HTTPException(status_code=404, detail=f"No existe el gasto #{id}")
+        if g.estado == "Pagado":
+            raise HTTPException(status_code=400, detail=f"El gasto #{id} ya fue pagado previamente.")
+        if g.estado == "Anulado":
+            raise HTTPException(status_code=400, detail=f"El gasto #{id} está anulado.")
 
-    metodo = _normalizar_metodo_gasto(req.metodo_pago)
-    ahora = datetime.now()
-    f_str = ahora.strftime("%Y-%m-%d")
-    h_str = ahora.strftime("%H:%M:%S")
-    u_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+        metodo = _normalizar_metodo_gasto(req.metodo_pago, estado="Pagado")
+        ahora = datetime.now()
+        f_str = (getattr(req, "fecha_pago", None) or "").strip()[:10] or ahora.strftime("%Y-%m-%d")
+        h_str = ahora.strftime("%H:%M:%S")
+        u_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+        cuenta_af = _cuenta_desde_metodo(metodo)
 
-    g.estado = "Pagado"
-    g.metodo_pago = metodo
-    g.fecha_pago = f"{f_str} {h_str}"
-    g.usuario_nombre = u_nom
-    if req.comprobante:
-        g.comprobante = req.comprobante
+        g.estado = "Pagado"
+        g.metodo_pago = metodo
+        g.fecha_pago = f"{f_str} {h_str}"
+        g.usuario_nombre = u_nom
+        if req.comprobante:
+            g.comprobante = req.comprobante
 
-    cuenta_af = "CAJA_FISICA" if metodo == "Efectivo" else "BANCO_TRANSFERENCIA"
-    mf = await CajaService.registrar_movimiento_financiero(
-        db=db,
-        tipo="GASTO_PAGADO",
-        concepto=f"Pago de Gasto #{g.id}: {g.concepto}",
-        monto=float(g.valor),
-        metodo_pago=metodo,
-        cuenta_afectada=cuenta_af,
-        usuario=u_nom,
-        referencia_origen=f"GASTO-{g.id}",
-        observaciones=g.observacion or "",
-        sincronizar_caja=(metodo == "Efectivo"),
-        fecha_str=f_str,
-        hora_str=h_str,
-    )
-    g.sesion_caja_id = mf.sesion_caja_id
-    await log_audit(
-        db=db,
-        modulo="GASTOS",
-        accion="PAGAR",
-        entidad_id=g.id,
-        usuario_id=current_user.id,
-        usuario_nombre=u_nom,
-        valor_nuevo={"valor": float(g.valor), "metodo_pago": metodo, "sesion_caja_id": g.sesion_caja_id},
-        auto_commit=False,
-    )
-    await db.commit()
-    return {
-        "ok": True,
-        "id_gasto": g.id,
-        "concepto": g.concepto,
-        "monto": float(g.valor),
-        "metodo_pago": metodo,
-        "movimiento_financiero_id": mf.id,
-        "fecha_pago": g.fecha_pago,
-    }
+        # Garantizar idempotencia: jamás registrar doble salida por el mismo gasto
+        idem_pago = (getattr(req, "idempotency_key", None) or "").strip() or f"MF-PAGAR-GASTO-{g.id}"
+        res_mf_prev = await db.execute(
+            select(MovimientoFinanciero).where(
+                MovimientoFinanciero.referencia_origen == f"GASTO-{g.id}",
+                MovimientoFinanciero.estado == "Activo",
+            )
+        )
+        mf = res_mf_prev.scalars().first()
+        if not mf:
+            mf = await CajaService.registrar_movimiento_financiero(
+                db=db,
+                tipo="GASTO_PAGADO",
+                categoria=g.categoria or "Operativo diario",
+                naturaleza="EGRESO",
+                origen_modulo=g.origen_modulo or "GASTOS",
+                concepto=f"Pago de Gasto #{g.id}: {g.concepto}",
+                monto=float(g.valor),
+                metodo_pago=metodo,
+                cuenta_afectada=cuenta_af,
+                usuario=u_nom,
+                referencia_origen=f"GASTO-{g.id}",
+                entidad_origen_id=str(g.id),
+                tercero_nombre=g.proveedor or None,
+                observaciones=g.observacion or "",
+                sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
+                terminal=str(req.terminal or f"CAJA-{req.terminal_id or 1:02d}"),
+                fecha_str=f_str,
+                hora_str=h_str,
+                idempotency_key=idem_pago,
+            )
+        g.sesion_caja_id = mf.sesion_caja_id
+        await log_audit(
+            db=db,
+            modulo="GASTOS",
+            accion="PAGAR",
+            entidad_id=g.id,
+            usuario_id=current_user.id,
+            usuario_nombre=u_nom,
+            valor_nuevo={"valor": float(g.valor), "metodo_pago": metodo, "cuenta_afectada": cuenta_af, "sesion_caja_id": g.sesion_caja_id},
+            auto_commit=False,
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "id_gasto": g.id,
+            "concepto": g.concepto,
+            "monto": float(g.valor),
+            "metodo_pago": metodo,
+            "cuenta_afectada": cuenta_af,
+            "movimiento_financiero_id": mf.id,
+            "movimiento_caja_id": mf.id if cuenta_af == "CAJA_FISICA" else None,
+            "fecha_pago": g.fecha_pago,
+        }
 
 
 @router.post("/{id}/anular")
@@ -287,6 +359,11 @@ async def anular_gasto_endpoint(
         raise HTTPException(status_code=404, detail="Gasto no encontrado")
     if g.estado == "Anulado":
         return {"ok": True, "id_gasto": g.id, "estado": "Anulado"}
+    if (g.tipo or "") in ("Liquidacion_Nomina", "Proveedor", "Pago_Proveedor"):
+        raise HTTPException(
+            status_code=400,
+            detail="Este registro proviene de Nómina o Proveedores. Para mantener la integridad contable, reviértalo directamente desde su módulo de origen.",
+        )
 
     estaba_pagado = g.estado == "Pagado"
     estado_anterior = g.estado
@@ -497,4 +574,4 @@ async def procesar_recurrentes_endpoint(
 
     if nuevos > 0:
         await db.commit()
-    return {"ok": True, "nuevos": nuevos}
+    return {"ok": True, "nuevos": nuevos, "creados": nuevos}

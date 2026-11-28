@@ -313,8 +313,14 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             tree.delete(it)
 
         for m in movimientos_cache:
-            tipo_m = m.get("tipo", "")
-            signo = "+" if tipo_m in ("APERTURA", "APERTURA_CAJA", "VENTA_EFECTIVO", "ABONO_EFECTIVO", "INGRESO_EXTRAORDINARIO", "AJUSTE") else "-"
+            tipo_m = str(m.get("tipo", "")).upper()
+            monto_m = float(m.get("monto", 0.0) or 0.0)
+            es_entrada = tipo_m in (
+                "APERTURA", "APERTURA_CAJA", "VENTA_EFECTIVO", "VENTA_TRANSFERENCIA",
+                "ABONO_EFECTIVO", "ABONO_TRANSFERENCIA", "INGRESO_EXTRAORDINARIO",
+                "CONSIGNACION_BANCO", "INGRESO_TRANSFERENCIA_INTERNA", "REVERSO_PAGO_PROVEEDOR"
+            ) or (tipo_m in ("AJUSTE", "AJUSTE_AUTORIZADO") and monto_m >= 0)
+            signo = "+" if es_entrada else "-"
             cta = m.get("cuenta", "CAJA_FISICA")
 
             if filtro == "Solo Entradas" and signo != "+":

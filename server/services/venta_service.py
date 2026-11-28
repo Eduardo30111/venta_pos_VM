@@ -178,7 +178,6 @@ class VentaService:
             return
         res_sum = await db.execute(
             select(
-                func.sum(CuentaPorPagar.precio_venta),
                 func.sum(CuentaPorPagar.monto_comision),
                 func.sum(CuentaPorPagar.monto_pagado),
                 func.sum(CuentaPorPagar.saldo_pendiente),
@@ -188,10 +187,17 @@ class VentaService:
             )
         )
         row = res_sum.first()
-        prov.total_ventas = float((row[0] if row else 0.0) or 0.0)
-        prov.total_comisiones = float((row[1] if row else 0.0) or 0.0)
-        prov.total_pagado = float((row[2] if row else 0.0) or 0.0)
-        prov.saldo_acumulado = float((row[3] if row else 0.0) or 0.0)
+        res_v_sum = await db.execute(
+            select(func.sum(CuentaPorPagar.precio_venta)).where(
+                CuentaPorPagar.proveedor_id == proveedor_id,
+                CuentaPorPagar.venta_id.is_not(None),
+                CuentaPorPagar.estado.notin_(["Anulada", "Pendiente_Caja"]),
+            )
+        )
+        prov.total_ventas = float(res_v_sum.scalar() or 0.0)
+        prov.total_comisiones = float((row[0] if row else 0.0) or 0.0)
+        prov.total_pagado = float((row[1] if row else 0.0) or 0.0)
+        prov.saldo_acumulado = float((row[2] if row else 0.0) or 0.0)
 
     @staticmethod
     async def procesar_venta(
@@ -573,13 +579,25 @@ class VentaService:
                                 )
                             )
 
-                        # Cuenta por Pagar a proveedor para Producto físico con proveedor asignado
+                        # Cuenta por Pagar a proveedor para Producto físico en consignación/comisión
+                        # (NO generar nueva CxP al vender inventario propio comprado vía CompraInventario sin comisión)
                         prov_id_prod = producto.proveedor_id or getattr(item, "proveedor_id", None)
                         if prov_id_prod:
                             costo_prod = float(producto.precio_costo or item.costo_unitario or 0.0)
                             pct_prov = float(getattr(producto, "porcentaje_comision", 0.0) or getattr(item, "porcentaje_comision", 0.0) or 0.0)
+                            es_inventario_comprado = False
+                            if pct_prov <= 0:
+                                from ..models.inventario import DetalleCompra
+                                res_dc = await db.execute(
+                                    select(DetalleCompra.id).where(DetalleCompra.producto_id == producto.id).limit(1)
+                                )
+                                es_inventario_comprado = res_dc.scalars().first() is not None
+
                             precio_total_prod = round(float(item.precio_vendido) * cantidad_item, 2)
-                            if pct_prov > 0:
+                            if es_inventario_comprado:
+                                monto_cxp_prod = 0.0
+                                comision_prov = 0.0
+                            elif pct_prov > 0:
                                 comision_prov = round((precio_total_prod * pct_prov) / 100.0, 2)
                                 monto_cxp_prod = round(max(0.0, precio_total_prod - comision_prov), 2)
                             elif costo_prod > 0:
@@ -590,6 +608,9 @@ class VentaService:
                                 comision_prov = 0.0
 
                             if monto_cxp_prod > 0:
+                                # Asegurar que CMV (costo_unitario) refleje el costo del proveedor en consignación (una sola vez)
+                                if float(detalle.costo_unitario or 0.0) <= 0.0 and cantidad_item > 0:
+                                    detalle.costo_unitario = round(monto_cxp_prod / cantidad_item, 2)
                                 estado_cxp = "Pendiente_Caja" if estado_venta == "Pendiente_Caja" else "Pendiente"
                                 cxp_prod = CuentaPorPagar(
                                     proveedor_id=prov_id_prod,

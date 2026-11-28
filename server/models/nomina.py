@@ -30,7 +30,16 @@ class Liquidacion(Base):
     total_salario_fijo = Column(Float, nullable=False)
     total_liquidado = Column(Float, nullable=False)
     estado = Column(String, default="Pendiente") # Pendiente/Liquidado/Anulado
-    metodo_pago = Column(String, default="Efectivo") # Efectivo/Transferencia
+    metodo_pago = Column(String, default="Efectivo") # Efectivo/Transferencia/Otra cuenta
+    tipo_operacion = Column(String, default="LIQUIDACION_TOTAL", nullable=True)  # LIQUIDACION_TOTAL/PAGO_PARCIAL/ANTICIPO
+    codigo_pago = Column(String, nullable=True, index=True)
+    fecha_movimiento = Column(String, nullable=True, index=True)
+    hora_movimiento = Column(String, nullable=True)
+    cuenta_afectada = Column(String, nullable=True)
+    sesion_caja_id = Column(Integer, nullable=True)
+    gasto_id = Column(Integer, nullable=True)
+    movimiento_financiero_id = Column(Integer, nullable=True)
+    movimiento_caja_id = Column(Integer, nullable=True)
     liquidado_por = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
     observaciones = Column(String, nullable=True)
     idempotency_key = Column(String, unique=True, index=True, nullable=True)

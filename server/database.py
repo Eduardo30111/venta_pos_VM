@@ -498,6 +498,98 @@ def _migrar_archivo_sqlite_directo(db_url: str):
             """)
             _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_aud_liq_id ON auditoria_liquidaciones(liquidacion_id);", "idx_aud_liq_id")
 
+            # 9e. Integración financiera unificada (movimientos_financieros, gastos, liquidaciones, compras_inventario, auditoria_reconciliacion)
+            cur.execute("PRAGMA table_info(movimientos_financieros);")
+            cols_mf = {r[1] for r in cur.fetchall()}
+            if cols_mf:
+                for c_nom, c_def in [
+                    ("fecha_registro", "TEXT"),
+                    ("categoria", "TEXT"),
+                    ("naturaleza", "TEXT"),
+                    ("origen_modulo", "TEXT"),
+                    ("destino_cuenta", "TEXT"),
+                    ("entidad_origen_id", "TEXT"),
+                    ("tercero_nombre", "TEXT"),
+                ]:
+                    if c_nom not in cols_mf:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE movimientos_financieros ADD COLUMN {c_nom} {c_def};", f"movimientos_financieros.{c_nom}")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mf_origen ON movimientos_financieros(origen_modulo);", "idx_mf_origen")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mf_cat ON movimientos_financieros(categoria);", "idx_mf_cat")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mf_ent ON movimientos_financieros(entidad_origen_id);", "idx_mf_ent")
+
+            cur.execute("PRAGMA table_info(gastos);")
+            cols_gst = {r[1] for r in cur.fetchall()}
+            if cols_gst:
+                for c_nom, c_def in [
+                    ("tipo", "TEXT DEFAULT 'Manual'"),
+                    ("clasificacion", "TEXT DEFAULT 'Operativo diario'"),
+                    ("fecha_vencimiento", "TEXT"),
+                    ("fecha_pago", "TEXT"),
+                    ("fecha_registro", "TEXT"),
+                    ("estado", "TEXT DEFAULT 'Pagado'"),
+                    ("sesion_caja_id", "INTEGER"),
+                    ("referencia_id", "TEXT"),
+                    ("origen_modulo", "TEXT DEFAULT 'GASTOS'"),
+                    ("usuario_id", "INTEGER"),
+                    ("usuario_nombre", "TEXT"),
+                    ("es_recurrente", "INTEGER DEFAULT 0"),
+                    ("recurrencia_id", "INTEGER"),
+                ]:
+                    if c_nom not in cols_gst:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE gastos ADD COLUMN {c_nom} {c_def};", f"gastos.{c_nom}")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_gastos_tipo ON gastos(tipo);", "idx_gastos_tipo")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_gastos_estado ON gastos(estado);", "idx_gastos_estado")
+
+            cur.execute("PRAGMA table_info(liquidaciones);")
+            cols_ln = {r[1] for r in cur.fetchall()}
+            if cols_ln:
+                for c_nom, c_def in [
+                    ("metodo_pago", "TEXT DEFAULT 'Efectivo'"),
+                    ("tipo_operacion", "TEXT DEFAULT 'LIQUIDACION_TOTAL'"),
+                    ("codigo_pago", "TEXT"),
+                    ("fecha_movimiento", "TEXT"),
+                    ("hora_movimiento", "TEXT"),
+                    ("cuenta_afectada", "TEXT"),
+                    ("sesion_caja_id", "INTEGER"),
+                    ("gasto_id", "INTEGER"),
+                    ("movimiento_financiero_id", "INTEGER"),
+                    ("movimiento_caja_id", "INTEGER"),
+                ]:
+                    if c_nom not in cols_ln:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE liquidaciones ADD COLUMN {c_nom} {c_def};", f"liquidaciones.{c_nom}")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_liq_nom_fmov ON liquidaciones(fecha_movimiento);", "idx_liq_nom_fmov")
+                _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_liq_nom_cod ON liquidaciones(codigo_pago);", "idx_liq_nom_cod")
+
+            cur.execute("PRAGMA table_info(compras_inventario);")
+            cols_ci = {r[1] for r in cur.fetchall()}
+            if cols_ci:
+                for c_nom, c_def in [
+                    ("tipo_pago", "TEXT DEFAULT 'Contado'"),
+                    ("metodo_pago", "TEXT DEFAULT 'Efectivo'"),
+                    ("generar_cuenta_por_pagar", "INTEGER DEFAULT 0"),
+                    ("sesion_caja_id", "INTEGER"),
+                ]:
+                    if c_nom not in cols_ci:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE compras_inventario ADD COLUMN {c_nom} {c_def};", f"compras_inventario.{c_nom}")
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS auditoria_reconciliacion_financiera (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fecha_ejecucion TEXT NOT NULL,
+                    usuario TEXT NOT NULL,
+                    motivo TEXT NOT NULL,
+                    tipo_hallazgo TEXT NOT NULL,
+                    modulo_origen TEXT NOT NULL,
+                    referencia_origen TEXT,
+                    monto REAL DEFAULT 0.0,
+                    accion_tomada TEXT NOT NULL,
+                    backup_path TEXT,
+                    detalles_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_aud_recon_fecha ON auditoria_reconciliacion_financiera(fecha_ejecucion);", "idx_aud_recon_fecha")
+
             for t_nom in idem_tablas:
                 cur.execute(f"PRAGMA table_info({t_nom});")
                 t_cols = {r[1] for r in cur.fetchall()}

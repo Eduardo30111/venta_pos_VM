@@ -455,7 +455,7 @@ class ContabilidadApp:
         f_filtro.pack(side="right")
 
         tk.Label(f_filtro, text="📅 Período:", font=("Segoe UI", 9, "bold"), bg=self.c_card, fg=self.c_text).pack(side="left", padx=(0, 4))
-        self.combo_periodo = ttk.Combobox(f_filtro, values=["Hoy", "Ayer", "Esta semana", "Este mes", "Mes anterior", "Personalizado"], state="readonly", width=12)
+        self.combo_periodo = ttk.Combobox(f_filtro, values=["Hoy", "Ayer", "Esta semana", "Semana anterior", "Este mes", "Mes anterior", "Personalizado"], state="readonly", width=14)
         self.combo_periodo.set("Este mes")
         self.combo_periodo.pack(side="left", padx=(0, 6))
         self.combo_periodo.bind("<<ComboboxSelected>>", self._on_cambio_periodo)
@@ -514,6 +514,10 @@ class ContabilidadApp:
             ini_sem = hoy - timedelta(days=hoy.weekday())
             self.fecha_ini = ini_sem.strftime("%Y-%m-%d")
             self.fecha_fin = hoy.strftime("%Y-%m-%d")
+        elif sel == "Semana anterior":
+            lun_act = hoy - timedelta(days=hoy.weekday())
+            self.fecha_ini = (lun_act - timedelta(days=7)).strftime("%Y-%m-%d")
+            self.fecha_fin = (lun_act - timedelta(days=1)).strftime("%Y-%m-%d")
         elif sel == "Este mes":
             self.fecha_ini = hoy.strftime("%Y-%m-01")
             self.fecha_fin = hoy.strftime("%Y-%m-%d")
@@ -966,6 +970,20 @@ class ContabilidadApp:
             command=self._exportar_pdf
         ).pack(side="right")
 
+        def _abrir_reconciliacion():
+            try:
+                from interface.reconciliacion_financiera import abrir_dialogo_reconciliacion
+            except ImportError:
+                from reconciliacion_financiera import abrir_dialogo_reconciliacion
+            abrir_dialogo_reconciliacion(self.root, on_complete=self.actualizar_todo)
+
+        tk.Button(
+            top_bar, text="🔍 Reconciliar Contabilidad", font=("Segoe UI", 9, "bold"),
+            bg="#4F46E5", fg="white", activebackground="#4338CA", activeforeground="white",
+            relief="flat", cursor="hand2", padx=12, pady=5,
+            command=_abrir_reconciliacion
+        ).pack(side="right", padx=(0, 6))
+
         # Cuaderno de pestañas secundario para no amontonar
         nb = ttk.Notebook(self.vista_registros)
         nb.pack(fill="both", expand=True)
@@ -1069,8 +1087,14 @@ class ContabilidadApp:
         self.lbl_cierre_egresos = tk.Label(bloque_a, text="• (-) Egresos y Gastos Pagados: $0", font=("Segoe UI", 9), bg=self.c_card, fg="#991B1B")
         self.lbl_cierre_egresos.pack(anchor="w", pady=1)
 
+        self.lbl_cierre_retiros = tk.Label(bloque_a, text="• (-) Retiros de Caja: $0", font=("Segoe UI", 9), bg=self.c_card, fg="#991B1B")
+        self.lbl_cierre_retiros.pack(anchor="w", pady=1)
+
         self.lbl_cierre_devoluciones = tk.Label(bloque_a, text="• (-) Devoluciones / Anulaciones: $0", font=("Segoe UI", 9), bg=self.c_card, fg="#991B1B")
         self.lbl_cierre_devoluciones.pack(anchor="w", pady=1)
+
+        self.lbl_cierre_ajustes = tk.Label(bloque_a, text="• (+/-) Ingresos Autorizados / Ajustes: $0", font=("Segoe UI", 9), bg=self.c_card, fg="#1E40AF")
+        self.lbl_cierre_ajustes.pack(anchor="w", pady=1)
 
         # Destacado: Efectivo Esperado
         f_esp = tk.Frame(bloque_a, bg="#F0FDF4", padx=12, pady=8, highlightbackground="#86EFAC", highlightthickness=1)
@@ -1201,7 +1225,11 @@ class ContabilidadApp:
             self.lbl_cierre_ventas_ef.config(text=f"• (+) Ventas en Efectivo: ${arq.get('ventas_efectivo', 0.0):,.0f}")
             self.lbl_cierre_abonos.config(text=f"• (+) Abonos de Cartera: ${arq.get('abonos_efectivo', 0.0):,.0f}")
             self.lbl_cierre_egresos.config(text=f"• (-) Egresos y Gastos Pagados: ${arq.get('egresos', 0.0):,.0f}")
+            self.lbl_cierre_retiros.config(text=f"• (-) Retiros de Caja: ${arq.get('retiros', 0.0):,.0f}")
             self.lbl_cierre_devoluciones.config(text=f"• (-) Devoluciones / Anulaciones: ${arq.get('devoluciones', 0.0):,.0f}")
+            aj_c = float(arq.get("ajustes", 0.0) or 0.0)
+            sgn_aj = "+" if aj_c >= 0 else "-"
+            self.lbl_cierre_ajustes.config(text=f"• (+/-) Ingresos Autorizados / Ajustes: {sgn_aj}${abs(aj_c):,.0f}")
 
             self.lbl_cierre_esperado.config(text=f"${esp_ef:,.0f}")
             self.lbl_banco_esperado.config(text=f"${esp_bc:,.0f}")
@@ -1309,7 +1337,9 @@ class ContabilidadApp:
 
         self.card_labels["ventas_netas"][0].config(text=f"${v_net:,.0f}")
         self.card_labels["costo_ventas"][0].config(text=f"${c_vent:,.0f}")
-        self.card_labels["gastos_total"][0].config(text=f"${g_tot:,.0f}")
+        nom_dev_c = float(self.metricas_actuales.get("comisiones_nomina") or 0.0)
+        self.card_labels["gastos_total"][0].config(text=f"${(g_tot + nom_dev_c):,.0f}")
+        self.card_labels["gastos_total"][1].config(text=f"Operativos: ${g_tot:,.0f} | Nómina: ${nom_dev_c:,.0f}")
         
         # Ganancia neta: verde si positivo, rojo si pérdida
         col_ganancia = self.c_green if g_net >= 0 else self.c_red

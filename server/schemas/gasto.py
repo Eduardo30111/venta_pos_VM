@@ -23,7 +23,10 @@ class GastoBase(BaseModel):
     recurrencia_id: Optional[int] = None
     sesion_caja_id: Optional[int] = None
     referencia_id: Optional[int] = None
+    origen_modulo: Optional[str] = "GASTOS"
+    fecha_registro: Optional[str] = None
     observacion: Optional[str] = None
+    observaciones: Optional[str] = None
     idempotency_key: Optional[str] = None
 
 
@@ -45,12 +48,16 @@ class GastoUpdate(BaseModel):
     proveedor: Optional[str] = None
     comprobante: Optional[str] = None
     observacion: Optional[str] = None
+    observaciones: Optional[str] = None
 
 
 class PagarGastoRequest(BaseModel):
     metodo_pago: str = "Efectivo"
     comprobante: Optional[str] = ""
     terminal_id: Optional[int] = 1
+    terminal: Optional[str] = None
+    fecha_pago: Optional[str] = None
+    idempotency_key: Optional[str] = None
 
 
 class GastoRecurrenteCreate(BaseModel):

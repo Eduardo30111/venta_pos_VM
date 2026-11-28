@@ -219,6 +219,32 @@ class CajaService:
         return mov
 
     @staticmethod
+    def _inferir_metadatos_movimiento(tipo: str, cuenta_afectada: str) -> tuple:
+        """Infiere (categoria, naturaleza, origen_modulo) de forma determinista para trazabilidad contable."""
+        t = str(tipo or "").upper()
+        mapa = {
+            "APERTURA_CAJA": ("Apertura Caja", "NEUTRO", "CAJA"),
+            "VENTA_EFECTIVO": ("Ventas", "INGRESO", "VENTAS"),
+            "VENTA_TRANSFERENCIA": ("Ventas", "INGRESO", "VENTAS"),
+            "VENTA_CREDITO": ("Ventas Crédito", "NEUTRO", "VENTAS"),
+            "ABONO_EFECTIVO": ("Cartera", "INGRESO", "CARTERA"),
+            "ABONO_TRANSFERENCIA": ("Cartera", "INGRESO", "CARTERA"),
+            "GASTO_PAGADO": ("Operativo diario", "EGRESO", "GASTOS"),
+            "PAGO_PROVEEDOR": ("Proveedores", "EGRESO", "PROVEEDORES"),
+            "EGRESO_PROVEEDOR": ("Proveedores", "EGRESO", "PROVEEDORES"),
+            "PAGO_NOMINA": ("Nomina", "EGRESO", "NOMINA"),
+            "COMPRA_INVENTARIO": ("Inventario", "EGRESO", "INVENTARIO"),
+            "RETIRO_CAJA": ("Retiros", "EGRESO", "CAJA"),
+            "TRANSFERENCIA_INTERNA": ("Transferencia Interna", "NEUTRO", "CAJA"),
+            "CONSIGNACION_BANCO": ("Transferencia Interna", "NEUTRO", "CAJA"),
+            "INGRESO_EXTRAORDINARIO": ("Otros Ingresos", "INGRESO", "CAJA"),
+            "DEVOLUCION_VENTA": ("Devoluciones", "EGRESO", "VENTAS"),
+            "AJUSTE_AUTORIZADO": ("Ajustes", "NEUTRO", "CAJA"),
+            "REVERSO_PAGO_PROVEEDOR": ("Proveedores", "INGRESO", "PROVEEDORES"),
+        }
+        return mapa.get(t, ("Otros", "EGRESO" if "EGRESO" in t or "PAGO" in t else "INGRESO", "CAJA"))
+
+    @staticmethod
     async def registrar_movimiento_financiero(
         db: AsyncSession,
         tipo: str,
@@ -236,6 +262,12 @@ class CajaService:
         fecha_str: Optional[str] = None,
         hora_str: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        categoria: Optional[str] = None,
+        naturaleza: Optional[str] = None,
+        origen_modulo: Optional[str] = None,
+        destino_cuenta: Optional[str] = None,
+        entidad_origen_id: Optional[str] = None,
+        tercero_nombre: Optional[str] = None,
     ) -> MovimientoFinanciero:
         if idempotency_key:
             res_mf = await db.execute(select(MovimientoFinanciero).where(MovimientoFinanciero.idempotency_key == idempotency_key))
@@ -246,6 +278,9 @@ class CajaService:
         ahora = datetime.now()
         f_str = fecha_str or ahora.strftime("%Y-%m-%d")
         h_str = hora_str or ahora.strftime("%H:%M:%S")
+        f_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
+
+        cat_def, nat_def, ori_def = CajaService._inferir_metadatos_movimiento(tipo, cuenta_afectada)
 
         if not sesion_id:
             activa = await CajaService.obtener_sesion_activa(db)
@@ -263,13 +298,20 @@ class CajaService:
         mf = MovimientoFinanciero(
             fecha=f_str,
             hora=h_str,
+            fecha_registro=f_reg,
             tipo=str(tipo),
+            categoria=str(categoria or cat_def),
+            naturaleza=str(naturaleza or nat_def),
+            origen_modulo=str(origen_modulo or ori_def),
             concepto=str(concepto),
             monto=float(monto),
             metodo_pago=str(metodo_pago),
             cuenta_afectada=str(cuenta_afectada),
+            destino_cuenta=str(destino_cuenta) if destino_cuenta else None,
             usuario=str(usuario or "Administrador"),
             referencia_origen=str(referencia_origen or ""),
+            entidad_origen_id=str(entidad_origen_id or referencia_origen or ""),
+            tercero_nombre=str(tercero_nombre) if tercero_nombre else None,
             sesion_caja_id=sesion_id,
             estado=str(estado or "Activo"),
             observaciones=str(observaciones or ""),
@@ -286,16 +328,19 @@ class CajaService:
                 "GASTO_PAGADO": "EGRESO",
                 "PAGO_PROVEEDOR": "EGRESO",
                 "PAGO_NOMINA": "EGRESO",
+                "COMPRA_INVENTARIO": "EGRESO",
                 "RETIRO_CAJA": "RETIRO",
+                "TRANSFERENCIA_INTERNA": "RETIRO" if float(monto) >= 0 else "AJUSTE",
                 "INGRESO_EXTRAORDINARIO": "AJUSTE",
                 "DEVOLUCION_VENTA": "DEVOLUCION_VENTA",
                 "AJUSTE_AUTORIZADO": "AJUSTE",
             }
             t_caja = tipo_caja_map.get(tipo, "AJUSTE" if "INGRESO" in tipo else "EGRESO")
+            mc_idem = f"MC-{idempotency_key}" if idempotency_key else None
             await CajaService.registrar_movimiento_caja(
                 db=db,
                 tipo=t_caja,
-                monto=float(monto),
+                monto=abs(float(monto)) if t_caja in ("EGRESO", "RETIRO", "DEVOLUCION_VENTA") else float(monto),
                 usuario=usuario,
                 terminal=terminal,
                 referencia_id=str(referencia_origen or mf.id),
@@ -304,9 +349,89 @@ class CajaService:
                 sincronizar_financiero=False,
                 fecha_str=f_str,
                 hora_str=h_str,
+                idempotency_key=mc_idem,
             )
 
         return mf
+
+    @staticmethod
+    async def registrar_transferencia_interna(
+        db: AsyncSession,
+        monto: float,
+        cuenta_origen: str,
+        cuenta_destino: str,
+        usuario: str = "Administrador",
+        concepto: str = "Transferencia interna entre cuentas",
+        observaciones: str = "",
+        sesion_id: Optional[int] = None,
+        terminal: str = "CAJA-01",
+        fecha_str: Optional[str] = None,
+        hora_str: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Registra una transferencia interna entre cuentas (ej. Consignación CAJA_FISICA -> BANCO_TRANSFERENCIA)
+        como operación neutra para el Estado de Resultados (NO es ingreso ni gasto nuevo).
+        """
+        monto_flt = round(float(monto or 0.0), 2)
+        if monto_flt <= 0:
+            raise ValueError("El monto de la transferencia interna debe ser mayor a 0.")
+        if cuenta_origen == cuenta_destino:
+            raise ValueError("La cuenta de origen y destino deben ser diferentes.")
+
+        ref = f"TR-INT-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        idem_out = f"{idempotency_key}:OUT" if idempotency_key else None
+        idem_in = f"{idempotency_key}:IN" if idempotency_key else None
+
+        # 1. Salida en cuenta origen
+        mf_out = await CajaService.registrar_movimiento_financiero(
+            db=db,
+            tipo="TRANSFERENCIA_INTERNA",
+            concepto=f"{concepto} (Salida {cuenta_origen} -> {cuenta_destino})",
+            monto=monto_flt,
+            metodo_pago="Efectivo" if cuenta_origen == "CAJA_FISICA" else "Transferencia",
+            cuenta_afectada=cuenta_origen,
+            destino_cuenta=cuenta_destino,
+            categoria="Transferencia Interna",
+            naturaleza="NEUTRO",
+            origen_modulo="CAJA",
+            usuario=usuario,
+            referencia_origen=ref,
+            entidad_origen_id=ref,
+            sesion_id=sesion_id,
+            observaciones=observaciones,
+            sincronizar_caja=(cuenta_origen == "CAJA_FISICA"),
+            terminal=terminal,
+            fecha_str=fecha_str,
+            hora_str=hora_str,
+            idempotency_key=idem_out,
+        )
+
+        # 2. Entrada en cuenta destino (tipo CONSIGNACION_BANCO o TRANSFERENCIA_INTERNA_ENTRADA)
+        tipo_in = "CONSIGNACION_BANCO" if cuenta_destino == "BANCO_TRANSFERENCIA" else "INGRESO_TRANSFERENCIA_INTERNA"
+        mf_in = await CajaService.registrar_movimiento_financiero(
+            db=db,
+            tipo=tipo_in,
+            concepto=f"{concepto} (Entrada {cuenta_origen} -> {cuenta_destino})",
+            monto=monto_flt,
+            metodo_pago="Efectivo" if cuenta_destino == "CAJA_FISICA" else "Transferencia",
+            cuenta_afectada=cuenta_destino,
+            destino_cuenta=cuenta_destino,
+            categoria="Transferencia Interna",
+            naturaleza="NEUTRO",
+            origen_modulo="CAJA",
+            usuario=usuario,
+            referencia_origen=ref,
+            entidad_origen_id=ref,
+            sesion_id=mf_out.sesion_caja_id or sesion_id,
+            observaciones=observaciones,
+            sincronizar_caja=(cuenta_destino == "CAJA_FISICA"),
+            terminal=terminal,
+            fecha_str=fecha_str,
+            hora_str=hora_str,
+            idempotency_key=idem_in,
+        )
+        return {"referencia": ref, "salida_id": mf_out.id, "entrada_id": mf_in.id, "monto": monto_flt}
 
     @staticmethod
     def _sesion_to_dict(s: SesionCaja) -> Dict[str, Any]:
@@ -364,12 +489,12 @@ class CajaService:
             monto_inicial + ventas_efectivo + abonos_efectivo - egresos - retiros - devoluciones + ajustes
         )
 
-        # Ventas completadas en esta sesión (o legadas sin sesion_caja_id del mismo día)
+        # Ventas activas en esta sesión (o legadas sin sesion_caja_id del mismo día)
         res_v = await db.execute(
             select(Pago.metodo, func.sum(Pago.monto))
             .join(Venta, Pago.venta_id == Venta.id)
             .where(
-                Venta.estado == "Completada",
+                Venta.estado.notin_(["Anulada", "Pendiente_Caja"]),
                 or_(
                     Venta.sesion_caja_id == sesion_id,
                     and_(Venta.sesion_caja_id.is_(None), Venta.fecha == sesion.fecha_apertura),
@@ -405,25 +530,42 @@ class CajaService:
         gastos_transferencia = 0.0
         devol_transferencia = 0.0
         ajustes_transferencia = 0.0
+        consignaciones_banco = 0.0
+        salidas_internas_banco = 0.0
 
-        # Ventas anuladas de esta misma sesión (ya excluidas de transf_total; no restar dos veces)
+        # Ventas anuladas o editadas de esta misma sesión (ya reflejadas en transf_total; no duplicar)
         res_va = await db.execute(
             select(Venta.id).where(Venta.estado == "Anulada", Venta.sesion_caja_id == sesion_id)
         )
         ventas_anuladas_misma_sesion = {f"ANULACION-VENTA-{vid}" for vid in res_va.scalars().all()}
 
+        res_v_act_ids = await db.execute(
+            select(Venta.id).where(
+                Venta.estado.notin_(["Anulada", "Pendiente_Caja"]),
+                Venta.sesion_caja_id == sesion_id,
+            )
+        )
+        ventas_editadas_misma_sesion = {f"EDIT-VENTA-{vid}" for vid in res_v_act_ids.scalars().all()}
+
         for bm in b_rows:
             val_m = float(bm.monto or 0.0)
+            ref_bm = str(bm.referencia_origen or "")
             if bm.tipo == "ABONO_TRANSFERENCIA":
                 abonos_transferencia += val_m
-            elif bm.tipo in ("GASTO_PAGADO", "PAGO_PROVEEDOR", "PAGO_NOMINA"):
+            elif bm.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO"):
+                consignaciones_banco += val_m
+            elif bm.tipo == "TRANSFERENCIA_INTERNA":
+                salidas_internas_banco += abs(val_m)
+            elif bm.tipo in ("GASTO_PAGADO", "PAGO_PROVEEDOR", "EGRESO_PROVEEDOR", "PAGO_NOMINA", "COMPRA_INVENTARIO"):
                 gastos_transferencia += val_m
             elif bm.tipo == "DEVOLUCION_VENTA":
                 # Solo descontar devoluciones de ventas de sesiones anteriores (evitar doble resta)
-                if (bm.referencia_origen or "") not in ventas_anuladas_misma_sesion:
+                if ref_bm not in ventas_anuladas_misma_sesion:
                     devol_transferencia += val_m
             elif bm.tipo == "AJUSTE_AUTORIZADO":
-                ajustes_transferencia += val_m
+                # Evitar doble conteo de ediciones de ventas ya reflejadas en Pago de esta misma sesión
+                if ref_bm not in ventas_editadas_misma_sesion:
+                    ajustes_transferencia += val_m
 
         res_cxc = await db.execute(
             select(func.sum(CuentaPorCobrar.saldo_pendiente)).where(CuentaPorCobrar.estado == "Pendiente")
@@ -436,7 +578,9 @@ class CajaService:
         transferencias_esperadas = (
             transf_total
             + abonos_transferencia
+            + consignaciones_banco
             - gastos_transferencia
+            - salidas_internas_banco
             - devol_transferencia
             + ajustes_transferencia
         )
@@ -459,7 +603,9 @@ class CajaService:
             "monto_esperado": efectivo_esperado,
             "ventas_transferencia": transf_total,
             "abonos_transferencia": abonos_transferencia,
+            "consignaciones_banco": consignaciones_banco,
             "gastos_transferencia": gastos_transferencia,
+            "salidas_internas_banco": salidas_internas_banco,
             "transferencias_esperadas": transferencias_esperadas,
             "total_transferencia": transf_total,
             "ventas_fiado": fiado_total,

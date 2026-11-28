@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey
+from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime, ForeignKey
 from sqlalchemy.sql import func
 from ..database import Base
 
@@ -83,6 +83,10 @@ class CompraInventario(Base):
     documento_referencia = Column(String, nullable=True)
     ubicacion_destino = Column(String, default="BODEGA", nullable=False)
     total_compra = Column(Float, default=0.0)
+    tipo_pago = Column(String, default="Contado", nullable=True)  # Contado / Credito
+    metodo_pago = Column(String, default="Efectivo", nullable=True)  # Efectivo / Transferencia / Credito / Otra cuenta
+    generar_cuenta_por_pagar = Column(Boolean, default=False, nullable=True)
+    sesion_caja_id = Column(Integer, nullable=True)
     usuario = Column(String, nullable=False)
     observaciones = Column(String, nullable=True)
     estado = Column(String, default="Recibida")

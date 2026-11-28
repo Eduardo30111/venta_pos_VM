@@ -367,13 +367,15 @@ async def get_metricas_contables(
 
     total_gastos = round(sum(gastos_por_cat.values()), 2)
 
-    # 5. Comisiones / Nómina devengada y pagada en el período
-    c_fecha = func.date(Comision.created_at)
+    # 5. Comisiones / Nómina devengada y pagada en el período (usa fecha operativa real de venta / pago)
     res_com = await db.execute(
-        select(func.sum(Comision.monto_comision)).where(
-            c_fecha >= f_ini,
-            c_fecha <= f_fin,
-            Comision.estado != "Anulada",
+        select(func.sum(Comision.monto_comision))
+        .join(Venta, Comision.venta_id == Venta.id)
+        .where(
+            v_fecha >= f_ini,
+            v_fecha <= f_fin,
+            Comision.estado.notin_(["Anulada", "Pendiente_Caja"]),
+            Venta.estado.notin_(["Anulada", "Pendiente_Caja"]),
         )
     )
     comisiones_dev = float(res_com.scalar() or 0.0)
@@ -386,10 +388,10 @@ async def get_metricas_contables(
         )
     )
     salarios_dev = float(res_sal.scalar() or 0.0)
-    comisiones_totales = round(comisiones_dev + salarios_dev, 2)
+    nomina_devengada_base = round(comisiones_dev + salarios_dev, 2)
 
     # Pagos reales de nómina del período y obligaciones pendientes globales
-    l_fecha = func.date(Liquidacion.created_at)
+    l_fecha = func.coalesce(Liquidacion.fecha_movimiento, func.date(Liquidacion.created_at))
     res_liq_nom = await db.execute(
         select(Liquidacion).where(
             l_fecha >= f_ini,
@@ -399,13 +401,21 @@ async def get_metricas_contables(
     )
     pagos_nomina_ef = 0.0
     pagos_nomina_tr = 0.0
+    pagos_nomina_otros = 0.0
     for ln in res_liq_nom.scalars().all():
         m_ln = float(ln.total_liquidado or 0.0)
-        if (getattr(ln, "metodo_pago", "Efectivo") or "Efectivo").strip().lower() == "transferencia":
+        met_ln = (getattr(ln, "metodo_pago", "Efectivo") or "Efectivo").strip().lower()
+        if met_ln == "transferencia":
             pagos_nomina_tr += m_ln
+        elif met_ln in ("otra cuenta", "otro", "otra"):
+            pagos_nomina_otros += m_ln
         else:
             pagos_nomina_ef += m_ln
-    pagos_nomina_realizados = round(pagos_nomina_ef + pagos_nomina_tr, 2)
+    pagos_nomina_realizados = round(pagos_nomina_ef + pagos_nomina_tr + pagos_nomina_otros, 2)
+
+    # Evitar doble conteo: si ya hubo devengo en comisiones/asistencias se reconoce el devengo;
+    # si hubo pagos directos/anticipos/sincronizados sin devengo previo en servidor, se reconoce el pago real.
+    comisiones_totales = round(max(nomina_devengada_base, pagos_nomina_realizados), 2)
 
     res_com_pend = await db.execute(
         select(func.coalesce(func.sum(Comision.monto_comision), 0.0)).where(Comision.estado == "Pendiente")
@@ -426,20 +436,78 @@ async def get_metricas_contables(
         "pagos_nomina_realizados": pagos_nomina_realizados,
         "pagos_efectivo": round(pagos_nomina_ef, 2),
         "pagos_transferencia": round(pagos_nomina_tr, 2),
+        "pagos_otra_cuenta": round(pagos_nomina_otros, 2),
         "obligaciones_pendientes": obligaciones_nomina_pend,
     }
+
+    # 5b. Pagos a proveedores y obligaciones pendientes de proveedores (sin duplicar CMV en P&G)
+    from ..models.proveedor import LiquidacionProveedor
+    from ..models.finanzas import CuentaPorPagar
+    lp_fecha = func.substr(func.coalesce(LiquidacionProveedor.fecha, func.date(LiquidacionProveedor.created_at)), 1, 10)
+    res_lp = await db.execute(
+        select(LiquidacionProveedor).where(
+            lp_fecha >= f_ini,
+            lp_fecha <= f_fin,
+            func.coalesce(LiquidacionProveedor.estado, "Completada") != "Revertida",
+        )
+    )
+    pagos_prov_ef = 0.0
+    pagos_prov_tr = 0.0
+    for lp in res_lp.scalars().all():
+        neto_lp = max(0.0, float(lp.monto_pagado or 0.0) - float(getattr(lp, "dinero_de_mas", 0.0) or 0.0))
+        if (lp.metodo_pago or "Efectivo").strip().lower() == "transferencia":
+            pagos_prov_tr += neto_lp
+        else:
+            pagos_prov_ef += neto_lp
+    pagos_proveedores_totales = round(pagos_prov_ef + pagos_prov_tr, 2)
+
+    res_cxp_pend = await db.execute(
+        select(func.coalesce(func.sum(CuentaPorPagar.saldo_pendiente), 0.0)).where(
+            CuentaPorPagar.estado.notin_(["Pagada", "Anulada", "Pendiente_Caja"])
+        )
+    )
+    obligaciones_proveedores_pend = round(float(res_cxp_pend.scalar() or 0.0), 2)
+
+    res_g_pend_glob = await db.execute(
+        select(func.coalesce(func.sum(Gasto.valor), 0.0)).where(
+            Gasto.estado.in_(["Pendiente", "Vencido"]),
+            Gasto.tipo.notin_(list(TIPOS_GASTO_INTERNOS)),
+        )
+    )
+    gastos_pendientes_globales = round(float(res_g_pend_glob.scalar() or 0.0), 2)
+    obligaciones_pendientes_totales = round(
+        gastos_pendientes_globales + obligaciones_nomina_pend + obligaciones_proveedores_pend, 2
+    )
 
     utilidad_operacional_neta = round(utilidad_bruta - total_gastos - comisiones_totales, 2)
     margen_neto_pct = (utilidad_operacional_neta / ventas_netas * 100.0) if ventas_netas > 0 else 0.0
 
-    # 6. Flujo de Caja Física y Abonos
+    # 6. Flujo de Caja Física y Abonos (sin multiplicar base de apertura en rangos multi-día)
     res_mc = await db.execute(
         select(MovimientoCaja.tipo, func.sum(MovimientoCaja.monto))
         .where(MovimientoCaja.fecha >= f_ini, MovimientoCaja.fecha <= f_fin)
         .group_by(MovimientoCaja.tipo)
     )
     movs = {t: float(val or 0.0) for t, val in res_mc.all()}
-    apertura_caja = movs.get("APERTURA", 0.0)
+    # Saldo inicial del período: base de la PRIMERA sesión del rango (nunca suma repetida de N aperturas)
+    res_primera_ses = await db.execute(
+        select(SesionCaja.monto_inicial)
+        .where(SesionCaja.fecha_apertura >= f_ini, SesionCaja.fecha_apertura <= f_fin)
+        .order_by(SesionCaja.id.asc())
+        .limit(1)
+    )
+    primera_base = res_primera_ses.scalar()
+    if primera_base is not None:
+        apertura_caja = float(primera_base or 0.0)
+    else:
+        res_prev_cierre = await db.execute(
+            select(SesionCaja.monto_real_contado)
+            .where(SesionCaja.fecha_apertura < f_ini, SesionCaja.estado == "Cerrada")
+            .order_by(SesionCaja.id.desc())
+            .limit(1)
+        )
+        apertura_caja = float(res_prev_cierre.scalar() or 0.0)
+
     ingresos_ventas_efectivo = movs.get("VENTA_EFECTIVO", ventas_efectivo)
     ingresos_abonos_cartera = movs.get("ABONO_EFECTIVO", 0.0)
     egresos_caja = movs.get("EGRESO", 0.0)
@@ -447,15 +515,16 @@ async def get_metricas_contables(
     devoluciones_caja = movs.get("DEVOLUCION_VENTA", 0.0)
     ajustes_caja = movs.get("AJUSTE", 0.0)
 
-    efectivo_esperado_caja = (
-        apertura_caja
-        + ingresos_ventas_efectivo
+    flujo_neto_caja_periodo = round(
+        ingresos_ventas_efectivo
         + ingresos_abonos_cartera
         - egresos_caja
         - retiros_caja
         - devoluciones_caja
-        + ajustes_caja
+        + ajustes_caja,
+        2,
     )
+    efectivo_esperado_caja = round(apertura_caja + flujo_neto_caja_periodo, 2)
 
     res_ab_tr = await db.execute(
         select(func.sum(Abono.monto)).where(
@@ -659,7 +728,7 @@ async def get_metricas_contables(
         for p in res_low.scalars().all()
     ]
 
-    # 11. Bancos y Valor de Inventario
+    # 11. Bancos y Valor de Inventario (sin descartar sesiones abiertas ni duplicar EDIT-VENTA)
     res_banco = await db.execute(
         select(
             func.sum(SesionCaja.monto_transferencias_esperado),
@@ -672,29 +741,86 @@ async def get_metricas_contables(
     )
     rb = res_banco.first()
     banco_verificado = float((rb[1] if rb else 0.0) or 0.0)
-    # Incluir todos los egresos bancarios reales (gastos operativos + pagos proveedor + pagos nómina por transferencia)
+    diferencia_banco_acum = float((rb[2] if rb else 0.0) or 0.0)
+
+    # IDs de ventas activas y anuladas en este período para no duplicar ajustes EDIT-VENTA / ANULACION-VENTA
+    res_v_act_p = await db.execute(
+        select(Venta.id).where(
+            v_fecha >= f_ini,
+            v_fecha <= f_fin,
+            Venta.estado.notin_(["Anulada", "Pendiente_Caja"]),
+        )
+    )
+    refs_edit_periodo = {f"EDIT-VENTA-{vid}" for vid in res_v_act_p.scalars().all()}
+    res_v_anu_p = await db.execute(
+        select(Venta.id).where(
+            v_fecha >= f_ini,
+            v_fecha <= f_fin,
+            Venta.estado == "Anulada",
+        )
+    )
+    refs_anul_periodo = {f"ANULACION-VENTA-{vid}" for vid in res_v_anu_p.scalars().all()}
+
     res_b_mf = await db.execute(
-        select(MovimientoFinanciero.tipo, func.sum(MovimientoFinanciero.monto))
-        .where(
+        select(MovimientoFinanciero).where(
             MovimientoFinanciero.fecha >= f_ini,
             MovimientoFinanciero.fecha <= f_fin,
             MovimientoFinanciero.cuenta_afectada == "BANCO_TRANSFERENCIA",
             MovimientoFinanciero.estado != "Anulado",
         )
-        .group_by(MovimientoFinanciero.tipo)
     )
-    b_mf_map = {t: float(v or 0.0) for t, v in res_b_mf.all()}
-    egresos_banco_mf = (
-        b_mf_map.get("GASTO_PAGADO", 0.0)
-        + b_mf_map.get("PAGO_PROVEEDOR", 0.0)
-        + b_mf_map.get("PAGO_NOMINA", 0.0)
-    )
-    egresos_banco_final = max(egresos_banco_totales, egresos_banco_mf)
-    ajustes_banco_mf = b_mf_map.get("AJUSTE_AUTORIZADO", 0.0)
+    egresos_banco_mf = 0.0
+    ingresos_banco_extra = 0.0
+    devoluciones_banco_mf = 0.0
+    ajustes_banco_mf = 0.0
+    salidas_internas_banco = 0.0
+    for bmf in res_b_mf.scalars().all():
+        val_b = float(bmf.monto or 0.0)
+        ref_b = str(bmf.referencia_origen or "")
+        if bmf.tipo in ("GASTO_PAGADO", "PAGO_PROVEEDOR", "EGRESO_PROVEEDOR", "PAGO_NOMINA", "COMPRA_INVENTARIO"):
+            egresos_banco_mf += val_b
+        elif bmf.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO"):
+            ingresos_banco_extra += val_b
+        elif bmf.tipo == "TRANSFERENCIA_INTERNA":
+            salidas_internas_banco += abs(val_b)
+        elif bmf.tipo == "DEVOLUCION_VENTA":
+            if ref_b not in refs_anul_periodo:
+                devoluciones_banco_mf += val_b
+        elif bmf.tipo == "AJUSTE_AUTORIZADO":
+            if ref_b not in refs_edit_periodo:
+                ajustes_banco_mf += val_b
+
+    egresos_banco_final = round(egresos_banco_mf if egresos_banco_mf > 0 else egresos_banco_totales, 2)
+    ingresos_banco_totales = round(ventas_transferencia + abonos_transferencia + ingresos_banco_extra, 2)
     flujo_banco_calculado = round(
-        ventas_transferencia + abonos_transferencia - egresos_banco_final + ajustes_banco_mf, 2
+        ingresos_banco_totales
+        - egresos_banco_final
+        - salidas_internas_banco
+        - devoluciones_banco_mf
+        + ajustes_banco_mf,
+        2,
     )
-    dinero_bancos = flujo_banco_calculado if banco_verificado == 0.0 else banco_verificado
+    dinero_bancos = flujo_banco_calculado
+
+    # Otros fondos disponibles (cuenta OTRA_CUENTA)
+    res_otra_mf = await db.execute(
+        select(MovimientoFinanciero.naturaleza, MovimientoFinanciero.tipo, func.sum(MovimientoFinanciero.monto))
+        .where(
+            MovimientoFinanciero.fecha >= f_ini,
+            MovimientoFinanciero.fecha <= f_fin,
+            MovimientoFinanciero.cuenta_afectada == "OTRA_CUENTA",
+            MovimientoFinanciero.estado != "Anulado",
+        )
+        .group_by(MovimientoFinanciero.naturaleza, MovimientoFinanciero.tipo)
+    )
+    otros_fondos_neto = 0.0
+    for nat_o, tipo_o, val_o in res_otra_mf.all():
+        v_o = float(val_o or 0.0)
+        if (nat_o or "").upper() == "INGRESO" or tipo_o in ("INGRESO_EXTRAORDINARIO", "INGRESO_TRANSFERENCIA_INTERNA"):
+            otros_fondos_neto += v_o
+        else:
+            otros_fondos_neto -= v_o
+    otros_fondos_neto = round(otros_fondos_neto, 2)
 
     res_val_inv = await db.execute(
         select(func.sum(Producto.stock * func.coalesce(Producto.precio_costo, 0.0))).where(
@@ -796,8 +922,53 @@ async def get_metricas_contables(
         "bancos": {
             "ventas_transferencia": ventas_transferencia,
             "abonos_transferencia": abonos_transferencia,
-            "gastos_transferencia": gastos_transferencia,
+            "ingresos_extra": ingresos_banco_extra,
+            "ingresos_totales": ingresos_banco_totales,
+            "gastos_transferencia": egresos_banco_final,
+            "gastos_operativos_transferencia": gastos_transferencia,
+            "egresos_totales": round(egresos_banco_final + salidas_internas_banco + devoluciones_banco_mf, 2),
             "verificado_sesiones": banco_verificado,
+            "diferencia_banco": diferencia_banco_acum,
             "saldo_estimado": dinero_bancos,
+        },
+        "proveedores": {
+            "pagos_realizados": pagos_proveedores_totales,
+            "pagos_efectivo": round(pagos_prov_ef, 2),
+            "pagos_transferencia": round(pagos_prov_tr, 2),
+            "obligaciones_pendientes": obligaciones_proveedores_pend,
+        },
+        "dinero_disponible": {
+            "efectivo_en_caja": efectivo_esperado_caja,
+            "dinero_en_bancos": dinero_bancos,
+            "otros_fondos": otros_fondos_neto,
+            "cuentas_por_cobrar": saldo_cartera_pendiente,
+            "obligaciones_pendientes": obligaciones_pendientes_totales,
+            "desglose_obligaciones": {
+                "gastos_pendientes": gastos_pendientes_globales,
+                "nomina_pendiente": obligaciones_nomina_pend,
+                "proveedores_pendiente": obligaciones_proveedores_pend,
+            },
+        },
+        "resumen_19_indicadores": {
+            "1_saldo_inicial": apertura_caja,
+            "2_ventas_netas": ventas_netas,
+            "3_efectivo_recibido": round(ventas_efectivo + ingresos_abonos_cartera, 2),
+            "4_transferencias_recibidas": round(ventas_transferencia + abonos_transferencia, 2),
+            "5_abonos_cartera": round(ingresos_abonos_cartera + abonos_transferencia, 2),
+            "6_ventas_fiadas": ventas_fiado,
+            "7_costo_mercancia_vendida": cogs_total,
+            "8_gastos_operativos": total_gastos,
+            "9_nomina_devengada": comisiones_totales,
+            "10_nomina_pagada": pagos_nomina_realizados,
+            "11_pagos_proveedores": pagos_proveedores_totales,
+            "12_retiros_caja": retiros_caja,
+            "13_ingresos_banco": ingresos_banco_totales,
+            "13_egresos_banco": round(egresos_banco_final + salidas_internas_banco + devoluciones_banco_mf, 2),
+            "14_utilidad_bruta": utilidad_bruta,
+            "15_utilidad_neta": utilidad_operacional_neta,
+            "16_efectivo_final_esperado": efectivo_esperado_caja,
+            "17_saldo_bancario_esperado": dinero_bancos,
+            "18_obligaciones_pendientes": obligaciones_pendientes_totales,
+            "19_cuentas_por_cobrar": saldo_cartera_pendiente,
         },
     }

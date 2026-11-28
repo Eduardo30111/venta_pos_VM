@@ -54,7 +54,14 @@ CATEGORIAS_GASTO = [
     "Operativo diario",
     "Fijo periódico",
     "Variable",
-    "Extraordinario"
+    "Extraordinario",
+    "Nomina",
+    "Servicios",
+    "Arriendos",
+    "Transporte",
+    "Mantenimiento",
+    "Proveedores",
+    "Otros"
 ]
 
 FRECUENCIAS = ["Diaria", "Semanal", "Quincenal", "Mensual", "Anual"]
@@ -74,15 +81,22 @@ def obtener_gastos_db(filtro_periodo="Todos", filtro_cat="Todas", filtro_estado=
         if filtro_periodo == "Hoy":
             f_ini = f_fin = hoy_str
         elif filtro_periodo == "Ayer":
-            from datetime import timedelta
             f_ini = f_fin = (hoy - timedelta(days=1)).strftime("%Y-%m-%d")
         elif filtro_periodo == "Esta semana":
-            from datetime import timedelta
             f_ini = (hoy - timedelta(days=hoy.weekday())).strftime("%Y-%m-%d")
             f_fin = hoy_str
+        elif filtro_periodo == "Semana anterior":
+            lun_act = hoy - timedelta(days=hoy.weekday())
+            f_ini = (lun_act - timedelta(days=7)).strftime("%Y-%m-%d")
+            f_fin = (lun_act - timedelta(days=1)).strftime("%Y-%m-%d")
         elif filtro_periodo == "Este mes":
             f_ini = hoy.strftime("%Y-%m-01")
             f_fin = hoy_str
+        elif filtro_periodo == "Mes anterior":
+            prim_act = hoy.replace(day=1)
+            ult_ant = prim_act - timedelta(days=1)
+            f_ini = ult_ant.strftime("%Y-%m-01")
+            f_fin = ult_ant.strftime("%Y-%m-%d")
 
         p = {}
         if f_ini: p["fecha_inicio"] = f_ini
@@ -151,13 +165,17 @@ def obtener_gastos_db(filtro_periodo="Todos", filtro_cat="Todas", filtro_estado=
 
         # Filtro de categoría
         if filtro_cat != "Todas":
-            query += " AND (categoria = ? OR clasificacion = ?)"
+            query += " AND (LOWER(categoria) = LOWER(?) OR LOWER(clasificacion) = LOWER(?))"
             params.extend([filtro_cat, filtro_cat])
 
-        # Filtro de estado
+        # Filtro de estado (Vencido = Pendiente con fecha_vencimiento < hoy)
         if filtro_estado != "Todos":
-            query += " AND estado = ?"
-            params.append(filtro_estado)
+            if filtro_estado == "Vencido":
+                query += " AND estado = 'Pendiente' AND fecha_vencimiento IS NOT NULL AND fecha_vencimiento != '' AND fecha_vencimiento < ?"
+                params.append(hoy_str)
+            else:
+                query += " AND estado = ?"
+                params.append(filtro_estado)
 
         # Búsqueda libre
         if busqueda:
@@ -192,30 +210,47 @@ def registrar_nuevo_gasto(
     proveedor: str = "",
     comprobante: str = "",
     observaciones: str = "",
-    usuario: str = "Administrador"
+    usuario: str = "Administrador",
+    fecha: str = None,
+    idempotency_key: str = None,
 ) -> bool:
-    """Inserta un gasto. Si es Pagado en Efectivo, descuenta de la sesión física de caja."""
+    """Inserta un gasto. Si es Pagado en Efectivo, descuenta de la sesión física de caja; si es Pendiente no afecta caja/banco."""
+    import uuid
+    import logging
+    _log_g = logging.getLogger("vmpos.gastos")
+
+    idem_key = (str(idempotency_key).strip() if idempotency_key else "") or f"GASTO-{uuid.uuid4()}"
+    ahora = datetime.now()
+    fecha_str = (str(fecha).strip()[:10] if fecha else None) or ahora.strftime("%Y-%m-%d")
+    hora_str = ahora.strftime("%H:%M:%S")
+    fecha_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
+
+    payload = {
+        "concepto": concepto,
+        "valor": float(valor),
+        "categoria": categoria,
+        "clasificacion": categoria,
+        "metodo_pago": metodo_pago,
+        "estado": estado,
+        "fecha": fecha_str,
+        "hora": hora_str,
+        "fecha_vencimiento": fecha_vencimiento or None,
+        "proveedor": proveedor or "",
+        "comprobante": comprobante or "",
+        "observacion": observaciones or "",
+        "observaciones": observaciones or "",
+        "idempotency_key": idem_key,
+    }
+
     try:
-        resp = api.post(
-            "/gastos",
-            json={
-                "concepto": concepto,
-                "valor": float(valor),
-                "categoria": categoria,
-                "clasificacion": categoria,
-                "metodo_pago": metodo_pago,
-                "estado": estado,
-                "fecha_vencimiento": fecha_vencimiento or None,
-                "proveedor": proveedor or "",
-                "comprobante": comprobante or "",
-                "observaciones": observaciones or "",
-            },
-            timeout=5.0,
-        )
+        resp = api.post("/gastos", json=payload, timeout=5.0)
         if resp.status_code in (200, 201):
             return True
-    except Exception:
-        pass
+        if 400 <= resp.status_code < 500:
+            _log_g.warning("Servidor rechazó gasto (HTTP %s): %s", resp.status_code, resp.text[:200])
+            return False
+    except Exception as e_api:
+        _log_g.warning("Sin conexión al servidor registrando gasto, usando cola local SQLite: %s", e_api)
 
     conn = conectar_sqlite()
     if not conn:
@@ -223,66 +258,130 @@ def registrar_nuevo_gasto(
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        
-        ahora = datetime.now()
-        fecha_str = ahora.strftime("%Y-%m-%d")
-        hora_str = ahora.strftime("%H:%M:%S")
-        fecha_pago_val = f"{fecha_str} {hora_str}" if estado == "Pagado" else None
 
-        cur.execute("""
-            INSERT INTO gastos (
-                concepto, valor, fecha, hora, metodo_pago, categoria, clasificacion,
-                descripcion, fecha_vencimiento, fecha_pago, frecuencia, estado,
-                usuario, proveedor, comprobante, observaciones, es_recurrente, recurrencia_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Único', ?, ?, ?, ?, ?, 0, NULL)
-        """, (
-            concepto, valor, fecha_str, hora_str, metodo_pago, categoria, categoria,
-            observaciones, fecha_vencimiento or None, fecha_pago_val, estado,
-            usuario, proveedor, comprobante, observaciones
-        ))
+        fecha_pago_val = f"{fecha_str} {hora_str}" if estado == "Pagado" else None
+        cur.execute("PRAGMA table_info(gastos)")
+        cols_g = {c[1] for c in cur.fetchall()}
+
+        g_cols = [
+            "concepto", "valor", "fecha", "hora", "metodo_pago", "categoria", "clasificacion",
+            "descripcion", "fecha_vencimiento", "fecha_pago", "frecuencia", "estado",
+            "usuario", "proveedor", "comprobante", "observaciones", "es_recurrente", "recurrencia_id"
+        ]
+        g_vals = [
+            concepto, float(valor), fecha_str, hora_str, metodo_pago, categoria, categoria,
+            observaciones, fecha_vencimiento or None, fecha_pago_val, "Único", estado,
+            usuario, proveedor, comprobante, observaciones, 0, None
+        ]
+        for opt_c, opt_v in [
+            ("tipo", "Manual"),
+            ("origen_modulo", "GASTOS"),
+            ("fecha_registro", fecha_reg),
+            ("idempotency_key", idem_key),
+        ]:
+            if opt_c in cols_g:
+                g_cols.append(opt_c)
+                g_vals.append(opt_v)
+
+        cur.execute(
+            f"INSERT OR IGNORE INTO gastos ({', '.join(g_cols)}) VALUES ({', '.join(['?']*len(g_cols))})",
+            g_vals
+        )
         id_gasto = cur.lastrowid
 
-        # Si se crea como PAGADO, registrar impacto en libro mayor según medio de pago
-        if estado == "Pagado":
-            activa = obtener_sesion_activa()
+        # Si se crea como PAGADO, registrar impacto en libro mayor según medio de pago (Pendiente NO toca caja/banco)
+        if estado == "Pagado" and id_gasto:
+            activa = obtener_sesion_activa(conn=conn)
             sesion_id = activa["id"] if activa else None
-            cuenta = "CAJA_FISICA" if metodo_pago == "Efectivo" else "BANCO_TRANSFERENCIA"
-            try:
-                cur.execute("""
-                    INSERT INTO movimientos_financieros (
-                        fecha, hora, tipo, concepto, monto, metodo_pago,
-                        cuenta_afectada, usuario, referencia_origen, sesion_caja_id,
-                        estado, observaciones
-                    ) VALUES (?, ?, 'GASTO_PAGADO', ?, ?, ?, ?, ?, ?, ?, 'Activo', ?)
-                """, (
-                    fecha_str, hora_str, f"Gasto #{id_gasto}: {concepto} ({categoria})",
-                    float(valor), metodo_pago, cuenta, usuario, f"GASTO-{id_gasto}",
-                    sesion_id, f"Proveedor: {proveedor or 'Varios'}"
-                ))
-            except Exception:
-                pass
+            m_low = str(metodo_pago or "Efectivo").strip().lower()
+            if "transf" in m_low or m_low in ("nequi", "daviplata", "banco", "qr"):
+                cuenta = "BANCO_TRANSFERENCIA"
+            elif m_low in ("otra cuenta", "otro", "otra"):
+                cuenta = "OTRA_CUENTA"
+            else:
+                cuenta = "CAJA_FISICA"
 
-            if metodo_pago == "Efectivo":
+            if cuenta == "CAJA_FISICA" and not sesion_id:
+                cur.execute("""
+                    INSERT INTO sesiones_caja (
+                        fecha_apertura, hora_apertura, usuario_apertura, monto_inicial, estado
+                    ) VALUES (?, ?, ?, 0.0, 'Abierta')
+                """, (fecha_str, hora_str, usuario))
+                sesion_id = cur.lastrowid
+                cur.execute("""
+                    INSERT INTO movimientos_caja (
+                        sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal, referencia_id, descripcion
+                    ) VALUES (?, ?, ?, 'APERTURA', 0.0, ?, 'CAJA-01', ?, 'Apertura automática para registro de gasto')
+                """, (sesion_id, fecha_str, hora_str, usuario, str(sesion_id)))
+
+            cur.execute("PRAGMA table_info(movimientos_financieros)")
+            cols_mf = {c[1] for c in cur.fetchall()}
+            mf_cols = [
+                "fecha", "hora", "tipo", "concepto", "monto", "metodo_pago",
+                "cuenta_afectada", "usuario", "referencia_origen", "sesion_caja_id",
+                "estado", "observaciones"
+            ]
+            mf_vals = [
+                fecha_str, hora_str, "GASTO_PAGADO", f"Gasto #{id_gasto}: {concepto} ({categoria})",
+                float(valor), metodo_pago, cuenta, usuario, f"GASTO-{id_gasto}",
+                sesion_id, "Activo", f"Proveedor: {proveedor or 'Varios'}"
+            ]
+            for opt_c, opt_v in [
+                ("fecha_registro", fecha_reg),
+                ("categoria", categoria),
+                ("naturaleza", "EGRESO"),
+                ("origen_modulo", "GASTOS"),
+                ("entidad_origen_id", str(id_gasto)),
+                ("tercero_nombre", proveedor or ""),
+                ("idempotency_key", f"MF-{idem_key}"),
+            ]:
+                if opt_c in cols_mf:
+                    mf_cols.append(opt_c)
+                    mf_vals.append(opt_v)
+
+            cur.execute(
+                f"INSERT OR IGNORE INTO movimientos_financieros ({', '.join(mf_cols)}) VALUES ({', '.join(['?']*len(mf_cols))})",
+                mf_vals
+            )
+
+            if cuenta == "CAJA_FISICA":
                 cur.execute("PRAGMA table_info(movimientos_caja)")
                 cols_m = [c[1] for c in cur.fetchall()]
                 col_sesion = "sesion_id" if "sesion_id" in cols_m else "sesion_caja_id"
                 col_concepto = "concepto" if "concepto" in cols_m else "descripcion"
                 col_ref = "id_referencia" if "id_referencia" in cols_m else "referencia_id"
 
+                mc_cols = [col_sesion, "fecha", "hora", "tipo", "monto", "usuario", col_ref, col_concepto]
+                mc_vals = [sesion_id, fecha_str, hora_str, "EGRESO", float(valor), usuario, f"GASTO-{id_gasto}", f"Gasto #{id_gasto}: {concepto} ({categoria})"]
                 if "terminal" in cols_m:
-                    cur.execute(f"""
-                        INSERT INTO movimientos_caja (
-                            {col_sesion}, fecha, hora, tipo, monto, usuario, terminal, {col_ref}, {col_concepto}
-                        ) VALUES (?, ?, ?, 'EGRESO', ?, ?, 'Terminal-1', ?, ?)
-                    """, (sesion_id, fecha_str, hora_str, valor, usuario, str(id_gasto), f"Gasto #{id_gasto}: {concepto} ({categoria})"))
-                else:
-                    cur.execute(f"""
-                        INSERT INTO movimientos_caja (
-                            {col_sesion}, fecha, hora, tipo, monto, usuario, {col_ref}, {col_concepto}
-                        ) VALUES (?, ?, ?, 'EGRESO', ?, ?, ?, ?)
-                    """, (sesion_id, fecha_str, hora_str, valor, usuario, str(id_gasto), f"Gasto #{id_gasto}: {concepto} ({categoria})"))
+                    mc_cols.append("terminal")
+                    mc_vals.append("Terminal-1")
+                if "idempotency_key" in cols_m:
+                    mc_cols.append("idempotency_key")
+                    mc_vals.append(f"MC-{idem_key}")
+                cur.execute(
+                    f"INSERT OR IGNORE INTO movimientos_caja ({', '.join(mc_cols)}) VALUES ({', '.join(['?']*len(mc_cols))})",
+                    mc_vals
+                )
 
         conn.commit()
+
+        # Encolar en sync_mgr para sincronizar automáticamente al reconectar
+        try:
+            try:
+                from sync_manager import sync_mgr, OP_GASTO
+            except ImportError:
+                from interface.sync_manager import sync_mgr, OP_GASTO
+            sync_mgr.encolar_operacion(
+                tipo_operacion=OP_GASTO,
+                payload=payload,
+                idempotency_key=idem_key,
+                id_local=id_gasto,
+                usuario=usuario,
+            )
+        except Exception as e_q:
+            _log_g.warning("No se pudo encolar gasto offline %s: %s", id_gasto, e_q)
+
         return True
     except Exception as e:
         print(f"[ERROR] registrar_nuevo_gasto: {e}")
@@ -294,9 +393,11 @@ def registrar_nuevo_gasto(
 def anular_gasto_db(id_gasto: int) -> bool:
     """Marca un gasto como Anulado y actualiza la trazabilidad financiera."""
     try:
-        resp = api.delete(f"/gastos/{id_gasto}", timeout=4.0)
+        resp = api.post(f"/gastos/{id_gasto}/anular", timeout=4.0)
         if resp.status_code == 200:
             return True
+        if 400 <= resp.status_code < 500:
+            return False
     except Exception:
         pass
 
@@ -304,16 +405,31 @@ def anular_gasto_db(id_gasto: int) -> bool:
     if not conn:
         return False
     try:
+        conn.row_factory = sqlite3.Row
         cur = conn.cursor()
+        cur.execute("SELECT * FROM gastos WHERE id_gasto = ?", (id_gasto,))
+        row_g = cur.fetchone()
+        if not row_g:
+            return False
+        gd = dict(row_g)
+        if str(gd.get("tipo") or "") in ("Liquidacion_Nomina", "Proveedor", "Pago_Proveedor"):
+            return False
+        estaba_pagado = str(gd.get("estado") or "") == "Pagado"
         cur.execute("UPDATE gastos SET estado = 'Anulado' WHERE id_gasto = ?", (id_gasto,))
-        try:
-            cur.execute("""
-                UPDATE movimientos_financieros 
-                SET estado = 'Anulado', observaciones = observaciones || ' | Gasto anulado'
-                WHERE referencia_origen = ?
-            """, (f"GASTO-{id_gasto}",))
-        except Exception:
-            pass
+        cur.execute("""
+            UPDATE movimientos_financieros
+            SET estado = 'Anulado', observaciones = COALESCE(observaciones, '') || ' | Gasto anulado'
+            WHERE referencia_origen IN (?, ?)
+        """, (f"GASTO-{id_gasto}", str(id_gasto)))
+        if estaba_pagado and str(gd.get("metodo_pago") or "").lower() == "efectivo":
+            activa = obtener_sesion_activa(conn=conn)
+            if activa:
+                ahora = datetime.now()
+                cur.execute("""
+                    INSERT INTO movimientos_caja (
+                        sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal, referencia_id, descripcion
+                    ) VALUES (?, ?, ?, 'AJUSTE', ?, 'Administrador', 'CAJA-01', ?, ?)
+                """, (activa["id"], ahora.strftime("%Y-%m-%d"), ahora.strftime("%H:%M:%S"), float(gd.get("valor") or 0.0), f"ANUL-GASTO-{id_gasto}", f"Reversión por anulación Gasto #{id_gasto}"))
         conn.commit()
         return True
     finally:
@@ -439,7 +555,7 @@ def iniciar_gastos(parent_pid="", parent=None):
     # Filtros
     tk.Label(top_bar_inner, text="📅 Periodo:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"]).pack(side="left", padx=(0, 4))
     periodo_var = tk.StringVar(value="Este mes")
-    periodo_combo = ttk.Combobox(top_bar_inner, textvariable=periodo_var, values=["Hoy", "Ayer", "Esta semana", "Este mes", "Todos"], state="readonly", width=12)
+    periodo_combo = ttk.Combobox(top_bar_inner, textvariable=periodo_var, values=["Hoy", "Ayer", "Esta semana", "Semana anterior", "Este mes", "Mes anterior", "Todos"], state="readonly", width=15)
     periodo_combo.pack(side="left", padx=(0, 10))
 
     tk.Label(top_bar_inner, text="🏷️ Categoría:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"]).pack(side="left", padx=(0, 4))
@@ -492,7 +608,7 @@ def iniciar_gastos(parent_pid="", parent=None):
         # Método de Pago
         tk.Label(box, text="💳 Medio de Pago:", font=("Segoe UI", 9, "bold"), bg=t_mod["bg_surface"], fg=t_mod["text_primary"]).grid(row=3, column=0, sticky="w", pady=4)
         m_met_var = tk.StringVar(value="Efectivo")
-        m_met_cb = ttk.Combobox(box, textvariable=m_met_var, values=["Efectivo", "Transferencia"], state="readonly", width=25)
+        m_met_cb = ttk.Combobox(box, textvariable=m_met_var, values=["Efectivo", "Transferencia", "Otra cuenta"], state="readonly", width=25)
         m_met_cb.grid(row=3, column=1, sticky="w", pady=4)
 
         # Estado inicial
@@ -567,22 +683,31 @@ def iniciar_gastos(parent_pid="", parent=None):
     action_bar = tk.Frame(tab_gastos, bg=t["bg_app"])
     action_bar.pack(fill="x", padx=10, pady=(2, 4))
 
+    mapa_gastos_ui = {}
+
     def pagar_gasto_seleccionado():
         item = tree_gastos.focus()
         if not item:
             messagebox.showwarning("Selección Requerida", "Por favor selecciona un gasto para liquidar/pagar.")
             return
+        g_info = mapa_gastos_ui.get(item)
         g_id = tree_gastos.item(item)["values"][0]
-        # Consultar estado
-        conn = conectar_sqlite()
-        cur = conn.cursor()
-        cur.execute("SELECT concepto, valor, estado, metodo_pago FROM gastos WHERE id_gasto = ?", (g_id,))
-        row = cur.fetchone()
-        conn.close()
-        if not row:
-            return
+        if g_info:
+            concepto = g_info.get("concepto", "")
+            valor = float(g_info.get("valor", 0.0))
+            estado_act = g_info.get("estado", "Pendiente")
+            met_act = g_info.get("metodo_pago", "Efectivo")
+        else:
+            conn = conectar_sqlite()
+            cur = conn.cursor()
+            cur.execute("SELECT concepto, valor, estado, metodo_pago FROM gastos WHERE id_gasto = ?", (g_id,))
+            row = cur.fetchone()
+            conn.close()
+            if not row:
+                messagebox.showerror("Error", f"No se encontró el detalle del gasto #{g_id}.")
+                return
+            concepto, valor, estado_act, met_act = row[0], float(row[1]), row[2], row[3]
 
-        concepto, valor, estado_act, met_act = row[0], float(row[1]), row[2], row[3]
         if estado_act == "Pagado":
             messagebox.showinfo("Ya Pagado", f"El gasto #{g_id} ya fue pagado previamente.")
             return
@@ -608,7 +733,7 @@ def iniciar_gastos(parent_pid="", parent=None):
 
         tk.Label(p_box, text="Medio con que se cancela:", font=("Segoe UI", 9, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["text_primary"]).pack(anchor="w", pady=(8, 2))
         p_met_var = tk.StringVar(value=met_act or "Efectivo")
-        p_cb = ttk.Combobox(p_box, textvariable=p_met_var, values=["Efectivo", "Transferencia"], state="readonly", width=25)
+        p_cb = ttk.Combobox(p_box, textvariable=p_met_var, values=["Efectivo", "Transferencia", "Otra cuenta"], state="readonly", width=25)
         p_cb.pack(anchor="w", pady=2)
 
         tk.Label(p_box, text="N° Comprobante / Soporte:", font=("Segoe UI", 9, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["text_primary"]).pack(anchor="w", pady=(8, 2))
@@ -627,7 +752,7 @@ def iniciar_gastos(parent_pid="", parent=None):
                 recargar_todo()
                 msg = f"Gasto #{g_id} liquidado como PAGADO.\n\nMedio: {res['metodo_pago']}\nMonto: ${res['monto']:,.0f}"
                 if res.get("movimiento_caja_id"):
-                    msg += f"\n\n💵 Se generó EGRESO en la caja física activa."
+                    msg += "\n\n💵 Se generó EGRESO en la caja física activa."
                 messagebox.showinfo("Gasto Liquidado", msg)
             except Exception as e:
                 messagebox.showerror("Error", f"Error liquidando gasto: {e}", parent=p_modal)
@@ -642,11 +767,21 @@ def iniciar_gastos(parent_pid="", parent=None):
         if not item:
             messagebox.showwarning("Selección", "Por favor selecciona un gasto para anular.")
             return
+        g_info = mapa_gastos_ui.get(item) or {}
+        if str(g_info.get("tipo") or "") in ("Liquidacion_Nomina", "Proveedor", "Pago_Proveedor"):
+            messagebox.showwarning(
+                "Registro Vinculado",
+                "Este registro fue generado automáticamente desde Nómina o Proveedores.\n"
+                "Para preservar la integridad contable, reviértalo directamente desde su módulo de origen."
+            )
+            return
         g_id = tree_gastos.item(item)["values"][0]
         if messagebox.askyesno("Confirmar Anulación", f"¿Estás seguro de anular el gasto #{g_id}?"):
             if anular_gasto_db(g_id):
                 recargar_todo()
                 messagebox.showinfo("Anulado", f"El gasto #{g_id} ha sido anulado.")
+            else:
+                messagebox.showerror("Error", f"No se pudo anular el gasto #{g_id}. Verifique permisos o si es un pago vinculado.")
 
     btn_pagar = crear_boton(action_bar, text="💰 Pagar / Liquidar Gasto", command=pagar_gasto_seleccionado, bg="#0284C7", fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=3)
     btn_pagar.pack(side="left", padx=4)
@@ -688,6 +823,7 @@ def iniciar_gastos(parent_pid="", parent=None):
 
     def recargar_tabla_gastos():
         tree_gastos.delete(*tree_gastos.get_children())
+        mapa_gastos_ui.clear()
         gastos = obtener_gastos_db(
             filtro_periodo=periodo_var.get(),
             filtro_cat=cat_var.get(),
@@ -701,7 +837,7 @@ def iniciar_gastos(parent_pid="", parent=None):
                 total_acum += v
             est = g.get("estado", "Pagado")
             tag = est.lower()
-            tree_gastos.insert("", "end", values=(
+            iid = tree_gastos.insert("", "end", values=(
                 g["id_gasto"],
                 g.get("fecha", ""),
                 g.get("concepto", ""),
@@ -713,6 +849,7 @@ def iniciar_gastos(parent_pid="", parent=None):
                 g.get("proveedor") or "-",
                 g.get("comprobante") or "-"
             ), tags=(tag,))
+            mapa_gastos_ui[iid] = dict(g)
         lbl_total_filtrado.config(text=f"Total Filtrado: ${total_acum:,.0f} ({len(gastos)} registros)")
 
     periodo_combo.bind("<<ComboboxSelected>>", lambda e: recargar_tabla_gastos())
@@ -917,89 +1054,80 @@ def iniciar_gastos(parent_pid="", parent=None):
     tree_pendientes.tag_configure("pendiente", foreground="#D97706")
 
     def recargar_dashboard():
-        conn = conectar_sqlite()
-        if not conn: return
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
         hoy = datetime.now()
         hoy_str = hoy.strftime("%Y-%m-%d")
         ini_sem = (hoy - timedelta(days=hoy.weekday())).strftime("%Y-%m-%d")
         ini_mes = hoy.strftime("%Y-%m-01")
 
-        # Hoy
-        cur.execute("SELECT COALESCE(SUM(valor), 0.0) FROM gastos WHERE fecha = ? AND estado != 'Anulado'", (hoy_str,))
-        g_hoy = float(cur.fetchone()[0] or 0.0)
+        # Consultar vía obtener_gastos_db (soporta API en línea y SQLite local sin split-brain)
+        todos_gastos = obtener_gastos_db(filtro_periodo="Todos", filtro_cat="Todas", filtro_estado="Todos", busqueda="")
+
+        g_hoy = 0.0
+        g_sem = 0.0
+        g_mes = 0.0
+        g_pen = 0.0
+        cat_map = {}
+        pendientes_list = []
+
+        for g in todos_gastos:
+            est = str(g.get("estado") or "Pagado")
+            if est == "Anulado":
+                continue
+            val = float(g.get("valor") or 0.0)
+            f_g = str(g.get("fecha") or "")[:10]
+            f_p = str(g.get("fecha_pago") or f_g)[:10]
+
+            # Gastos Pagados Hoy: SOLO estado == 'Pagado'
+            if est == "Pagado" and (f_p == hoy_str or f_g == hoy_str):
+                g_hoy += val
+            if ini_sem <= f_g <= hoy_str:
+                g_sem += val
+            if ini_mes <= f_g <= hoy_str:
+                g_mes += val
+                c_name = str(g.get("categoria") or "Operativo diario").strip() or "Operativo diario"
+                cat_map[c_name] = cat_map.get(c_name, 0.0) + val
+            if est in ("Pendiente", "Vencido"):
+                g_pen += val
+                pendientes_list.append(g)
+
         lbl_dash_hoy.config(text=f"${g_hoy:,.0f}")
-
-        # Semana
-        cur.execute("SELECT COALESCE(SUM(valor), 0.0) FROM gastos WHERE fecha BETWEEN ? AND ? AND estado != 'Anulado'", (ini_sem, hoy_str))
-        g_sem = float(cur.fetchone()[0] or 0.0)
         lbl_dash_sem.config(text=f"${g_sem:,.0f}")
-
-        # Mes
-        cur.execute("SELECT COALESCE(SUM(valor), 0.0) FROM gastos WHERE fecha BETWEEN ? AND ? AND estado != 'Anulado'", (ini_mes, hoy_str))
-        g_mes = float(cur.fetchone()[0] or 0.0)
         lbl_dash_mes.config(text=f"${g_mes:,.0f}")
-
-        # Pendientes / Vencidos
-        cur.execute("SELECT COALESCE(SUM(valor), 0.0) FROM gastos WHERE estado IN ('Pendiente', 'Vencido')")
-        g_pen = float(cur.fetchone()[0] or 0.0)
         lbl_dash_pen.config(text=f"${g_pen:,.0f}")
 
-        # Gráfico por categoría (Mes Actual)
-        cur.execute("""
-            SELECT COALESCE(categoria, clasificacion, 'Operativo diario') as cat, SUM(valor) as total
-            FROM gastos
-            WHERE fecha BETWEEN ? AND ? AND estado != 'Anulado'
-            GROUP BY cat
-        """, (ini_mes, hoy_str))
-        cat_map = {c: 0.0 for c in CATEGORIAS_GASTO}
-        for r in cur.fetchall():
-            c_name = r["cat"] or "Operativo diario"
-            matched = "Operativo diario"
-            for k in CATEGORIAS_GASTO:
-                if k.lower() in c_name.lower():
-                    matched = k; break
-            cat_map[matched] = cat_map.get(matched, 0.0) + float(r["total"] or 0.0)
-
-        # Dibujar Canvas Bars
+        # Dibujar Canvas Bars (top categorías con saldo > 0 o categorías base)
         canvas_cat.delete("all")
         w_can = canvas_cat.winfo_width() or 600
-        total_cats = sum(cat_map.values())
+        cats_orden = sorted(cat_map.items(), key=lambda x: x[1], reverse=True)[:5]
+        if not cats_orden:
+            cats_orden = [(c, 0.0) for c in CATEGORIAS_GASTO[:4]]
+        total_cats = sum(v for _, v in cats_orden)
         y = 15
-        colores_bar = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444"]
-        for i, cat in enumerate(CATEGORIAS_GASTO):
-            val = cat_map.get(cat, 0.0)
+        colores_bar = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444", "#8B5CF6"]
+        for i, (cat, val) in enumerate(cats_orden):
             pct = (val / total_cats * 100.0) if total_cats > 0 else 0.0
             canvas_cat.create_text(15, y, anchor="w", text=f"{cat}:", font=("Segoe UI", 9, "bold"), fill=t["text_primary"])
             canvas_cat.create_text(180, y, anchor="w", text=f"${val:,.0f} ({pct:.1f}%)", font=("Segoe UI", 9), fill=t["text_muted"])
-            
-            # Barra
+
             bar_start_x = 300
             bar_max_w = max(50, w_can - bar_start_x - 30)
             bar_w = (pct / 100.0) * bar_max_w if total_cats > 0 else 0
             canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_max_w, y + 6, fill="#E5E7EB", outline="")
             if bar_w > 0:
                 canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_w, y + 6, fill=colores_bar[i % len(colores_bar)], outline="")
-            y += 32
+            y += 30
 
         # Cargar tabla pendientes
         tree_pendientes.delete(*tree_pendientes.get_children())
-        cur.execute("""
-            SELECT id_gasto, concepto, valor, COALESCE(categoria, 'Operativo'), fecha_vencimiento, proveedor, estado
-            FROM gastos
-            WHERE estado IN ('Pendiente', 'Vencido')
-            ORDER BY COALESCE(fecha_vencimiento, '9999-99-99') ASC
-        """)
-        for r in cur.fetchall():
-            venc = r[4] or "-"
-            est = "Vencido" if (venc != "-" and venc < hoy_str) else r[6]
+        pendientes_list.sort(key=lambda x: str(x.get("fecha_vencimiento") or "9999-99-99"))
+        for g in pendientes_list:
+            venc = g.get("fecha_vencimiento") or "-"
+            est = "Vencido" if (venc != "-" and venc < hoy_str) else g.get("estado", "Pendiente")
             tag = "vencido" if est == "Vencido" else "pendiente"
             tree_pendientes.insert("", "end", values=(
-                r[0], r[1], f"${float(r[2]):,.0f}", r[3], venc, r[5] or "-", est
+                g.get("id_gasto"), g.get("concepto", ""), f"${float(g.get('valor') or 0.0):,.0f}",
+                g.get("categoria") or "Operativo diario", venc, g.get("proveedor") or "-", est
             ), tags=(tag,))
-
-        conn.close()
 
     def recargar_todo():
         recargar_tabla_gastos()

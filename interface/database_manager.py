@@ -770,6 +770,56 @@ def inicializar_base_datos(db_path=None):
         ]:
             _safe_alter_column(cursor, f"ALTER TABLE productos ADD COLUMN {col_def}", f"productos.{col_def.split()[0]}")
 
+        # 28. Migraciones de Integración Financiera Única (movimientos_financieros, gastos, compras_inventario, auditoria_reconciliacion)
+        for col_def in [
+            "fecha_registro TEXT",
+            "categoria TEXT",
+            "naturaleza TEXT",
+            "origen_modulo TEXT",
+            "destino_cuenta TEXT",
+            "entidad_origen_id TEXT",
+            "tercero_nombre TEXT",
+        ]:
+            _safe_alter_column(cursor, f"ALTER TABLE movimientos_financieros ADD COLUMN {col_def}", f"movimientos_financieros.{col_def.split()[0]}")
+
+        for col_def in [
+            "tipo TEXT DEFAULT 'Manual'",
+            "sesion_caja_id INTEGER",
+            "referencia_id TEXT",
+            "usuario_id INTEGER",
+            "origen_modulo TEXT DEFAULT 'GASTOS'",
+        ]:
+            _safe_alter_column(cursor, f"ALTER TABLE gastos ADD COLUMN {col_def}", f"gastos.{col_def.split()[0]}")
+
+        for col_def in [
+            "tipo_pago TEXT DEFAULT 'Contado'",
+            "metodo_pago TEXT DEFAULT 'Efectivo'",
+            "generar_cuenta_por_pagar INTEGER DEFAULT 0",
+            "sesion_caja_id INTEGER",
+        ]:
+            _safe_alter_column(cursor, f"ALTER TABLE compras_inventario ADD COLUMN {col_def}", f"compras_inventario.{col_def.split()[0]}")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS auditoria_reconciliacion_financiera (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                fecha_ejecucion TEXT NOT NULL,
+                usuario TEXT NOT NULL,
+                motivo TEXT NOT NULL,
+                tipo_hallazgo TEXT NOT NULL,
+                modulo_origen TEXT NOT NULL,
+                referencia_origen TEXT,
+                monto REAL DEFAULT 0.0,
+                accion_tomada TEXT NOT NULL,
+                backup_path TEXT,
+                detalles_json TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_aud_recon_fecha ON auditoria_reconciliacion_financiera(fecha_ejecucion)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_mf_origen ON movimientos_financieros(origen_modulo)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_mf_cat ON movimientos_financieros(categoria)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gastos_tipo ON gastos(tipo)")
+
         # Índices de aceleración de consultas frecuentes (Ventas, Detalles, Productos y Clientes)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ventas_fecha_estado ON ventas(fecha_venta, estado)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON ventas(fecha_venta)")

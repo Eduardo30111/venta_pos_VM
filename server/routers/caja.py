@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -343,6 +344,40 @@ async def post_movimiento_financiero(
     async with _CAJA_LOCK:
         try:
             u_nom = _nombre_usuario_autenticado(current_user)
+            ref_orig = (req.referencia_origen or "").strip()
+            gasto_vinculado_id = None
+
+            # Si se registra un GASTO_PAGADO manual desde Caja sin gasto asociado, crear su Gasto vinculado
+            # para evitar gastos "fantasma" que salen de caja pero desaparecen de Control de Gastos y Contabilidad.
+            if tipo_up == "GASTO_PAGADO" and not ref_orig.startswith("GASTO-"):
+                from ..models.finanzas import Gasto
+                ahora_g = datetime.now()
+                f_g = ahora_g.strftime("%Y-%m-%d")
+                h_g = ahora_g.strftime("%H:%M:%S")
+                db_g = Gasto(
+                    concepto=req.concepto,
+                    categoria="Operativo diario",
+                    clasificacion="Operativo diario",
+                    descripcion=req.observaciones or "Gasto registrado desde Control de Caja",
+                    valor=float(req.monto),
+                    fecha=f_g,
+                    hora=h_g,
+                    fecha_pago=f"{f_g} {h_g}",
+                    fecha_registro=f"{f_g} {h_g}",
+                    estado="Pagado",
+                    metodo_pago=req.metodo_pago or "Efectivo",
+                    tipo="Manual",
+                    origen_modulo="CAJA",
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_nom,
+                    observacion=req.observaciones or "",
+                    idempotency_key=f"GASTO-CAJA-{idem_clean}" if idem_clean else None,
+                )
+                db.add(db_g)
+                await db.flush()
+                gasto_vinculado_id = db_g.id
+                ref_orig = f"GASTO-{db_g.id}"
+
             mf = await CajaService.registrar_movimiento_financiero(
                 db=db,
                 tipo=req.tipo,
@@ -351,7 +386,8 @@ async def post_movimiento_financiero(
                 metodo_pago=req.metodo_pago,
                 cuenta_afectada=req.cuenta_afectada,
                 usuario=u_nom,
-                referencia_origen=req.referencia_origen or "",
+                referencia_origen=ref_orig,
+                entidad_origen_id=str(gasto_vinculado_id) if gasto_vinculado_id else ref_orig,
                 sesion_id=req.sesion_id,
                 observaciones=req.observaciones or "",
                 estado=req.estado,
@@ -359,6 +395,8 @@ async def post_movimiento_financiero(
                 terminal=req.terminal or "CAJA-01",
                 idempotency_key=idem_clean,
             )
+            if gasto_vinculado_id and mf.sesion_caja_id:
+                db_g.sesion_caja_id = mf.sesion_caja_id
             await log_audit(
                 db=db,
                 modulo="CAJA",
@@ -366,11 +404,11 @@ async def post_movimiento_financiero(
                 entidad_id=mf.id,
                 usuario_id=current_user.id,
                 usuario_nombre=u_nom,
-                valor_nuevo={"tipo": req.tipo, "monto": req.monto, "cuenta": req.cuenta_afectada, "concepto": req.concepto},
+                valor_nuevo={"tipo": req.tipo, "monto": req.monto, "cuenta": req.cuenta_afectada, "concepto": req.concepto, "gasto_id": gasto_vinculado_id},
                 auto_commit=False,
             )
             await db.commit()
-            return {"ok": True, "id": mf.id}
+            return {"ok": True, "id": mf.id, "gasto_id": gasto_vinculado_id}
         except IntegrityError:
             await db.rollback()
             if idem_clean:
@@ -420,3 +458,51 @@ async def post_ingreso_autorizado(
     )
     await db.commit()
     return {"ok": True, "id": mf.id}
+
+
+class TransferenciaInternaRequest(BaseModel):
+    monto: float
+    cuenta_origen: str = "CAJA_FISICA"
+    cuenta_destino: str = "BANCO_TRANSFERENCIA"
+    concepto: str = "Consignación de efectivo a banco"
+    observaciones: Optional[str] = ""
+    sesion_id: Optional[int] = None
+    idempotency_key: Optional[str] = None
+
+
+@router.post("/transferencia-interna")
+async def post_transferencia_interna(
+    req: TransferenciaInternaRequest = Body(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Transferencia interna entre Caja Física y Banco (neutra en P&G, no es gasto ni ingreso nuevo)."""
+    if req.monto <= 0:
+        raise HTTPException(status_code=400, detail="El monto debe ser mayor a cero.")
+    if req.cuenta_origen == req.cuenta_destino:
+        raise HTTPException(status_code=400, detail="La cuenta de origen y destino deben ser distintas.")
+    async with _CAJA_LOCK:
+        u_nom = _nombre_usuario_autenticado(current_user)
+        res = await CajaService.registrar_transferencia_interna(
+            db=db,
+            monto=req.monto,
+            cuenta_origen=req.cuenta_origen,
+            cuenta_destino=req.cuenta_destino,
+            usuario=u_nom,
+            concepto=req.concepto,
+            observaciones=req.observaciones or "",
+            sesion_id=req.sesion_id,
+            idempotency_key=req.idempotency_key,
+        )
+        await log_audit(
+            db=db,
+            modulo="CAJA",
+            accion="TRANSFERENCIA_INTERNA",
+            entidad_id=res.get("salida_id"),
+            usuario_id=current_user.id,
+            usuario_nombre=u_nom,
+            valor_nuevo=res,
+            auto_commit=False,
+        )
+        await db.commit()
+        return {"ok": True, **res}

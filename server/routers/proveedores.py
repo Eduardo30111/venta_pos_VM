@@ -571,22 +571,25 @@ async def liquidar_proveedor(
             num_liq = f"LIQ-PROV-{ahora.strftime('%Y%m%d%H%M%S')}-{prov.id}"
 
             gasto = Gasto(
-                concepto=f"Liquidación proveedor: {prov.nombre}",
-                categoria="Operativo diario",
-                clasificacion="Operativo diario",
-                descripcion=req.observaciones or f"Liquidación servicios proveedor {prov.nombre}",
+                concepto=f"Pago a Proveedor: {prov.nombre}",
+                categoria="Proveedores",
+                clasificacion="Pago a Proveedores (Pasivo)",
+                descripcion=req.observaciones or f"Liquidación de obligaciones a proveedor {prov.nombre}",
                 valor=monto_pagar,
                 fecha=f_str,
                 hora=h_str,
                 fecha_pago=f"{f_str} {h_str}",
+                fecha_registro=fecha_registro_str,
                 estado="Pagado",
                 metodo_pago=metodo,
-                tipo="Proveedor",
+                tipo="Pago_Proveedor",
+                origen_modulo="PROVEEDORES",
                 proveedor=prov.nombre,
                 comprobante=num_liq,
                 usuario_id=current_user.id,
                 usuario_nombre=u_nom,
                 observacion=f"{req.observaciones or ''} Ref: {ref_val}".strip() if ref_val else (req.observaciones or ""),
+                idempotency_key=f"GASTO-{idem_clean or num_liq}",
             )
             db.add(gasto)
             await db.flush()
@@ -595,17 +598,24 @@ async def liquidar_proveedor(
             mf = await CajaService.registrar_movimiento_financiero(
                 db=db,
                 tipo="PAGO_PROVEEDOR",
+                categoria="Proveedores",
+                naturaleza="EGRESO",
+                origen_modulo="PROVEEDORES",
                 concepto=f"Liquidación proveedor {prov.nombre}",
                 monto=monto_pagar,
                 metodo_pago=metodo,
                 cuenta_afectada=cuenta_af,
                 usuario=u_nom,
                 referencia_origen=num_liq,
+                entidad_origen_id=str(prov.id),
+                tercero_nombre=prov.nombre,
                 observaciones=req.observaciones or "",
                 sincronizar_caja=(metodo == "Efectivo"),
                 fecha_str=f_str,
                 hora_str=h_str,
+                idempotency_key=f"MF-{idem_clean or num_liq}",
             )
+            gasto.sesion_caja_id = mf.sesion_caja_id
 
             saldo_restante_final = max(0.0, round(saldo_total - monto_pagar, 2))
             liq = LiquidacionProveedor(
@@ -952,19 +962,21 @@ async def registrar_dinero_de_mas(
         )
         db.add(ajuste)
 
-        # 3. Registrar contra-gasto (gasto negativo para reducir egresos contables en f_mov)
+        # 3. Registrar contra-gasto (clasificado bajo Proveedores para trazabilidad sin alterar gastos operativos)
         contra_gasto = Gasto(
             concepto=f"Ajuste Dinero de Más {recibo} - {liq.proveedor_nombre}",
             descripcion=f"Ajuste Dinero de Más {recibo} - {liq.proveedor_nombre} [{num_ajuste}]",
-            categoria="Operativo diario",
-            clasificacion="Operativo diario",
+            categoria="Proveedores",
+            clasificacion="Ajuste Pago Proveedor",
             valor=-monto_sobrante,
             fecha=f_mov,
             hora=h_mov,
             fecha_pago=f"{f_mov} {h_mov}",
+            fecha_registro=fecha_reg_str,
             estado="Pagado",
             metodo_pago=liq.metodo_pago or "Efectivo",
-            tipo="Proveedor",
+            tipo="Pago_Proveedor",
+            origen_modulo="PROVEEDORES",
             proveedor=liq.proveedor_nombre,
             comprobante=num_ajuste,
             usuario_id=current_user.id,
@@ -973,31 +985,29 @@ async def registrar_dinero_de_mas(
         )
         db.add(contra_gasto)
 
-        # 4. Si fue en efectivo, reingresar a caja física
-        if (liq.metodo_pago or "").lower() == "efectivo":
-            mc = MovimientoCaja(
-                fecha=f_mov,
-                hora=h_mov,
-                tipo="AJUSTE",
-                monto=monto_sobrante,
-                usuario=u_nom,
-                terminal="SERVER",
-                referencia_id=num_ajuste,
-                descripcion=f"Dinero de más recuperado de {recibo} - {liq.proveedor_nombre}"
-            )
-            db.add(mc)
-            mf = MovimientoFinanciero(
-                fecha=f_mov,
-                hora=h_mov,
-                tipo="AJUSTE_AUTORIZADO",
-                concepto=f"Dinero de más recuperado {recibo} - {liq.proveedor_nombre}",
-                monto=monto_sobrante,
-                metodo_pago="Efectivo",
-                cuenta_afectada="CAJA_FISICA",
-                usuario=u_nom,
-                referencia_origen=num_ajuste
-            )
-            db.add(mf)
+        # 4. Reingresar a Caja Física (vinculado a sesión activa) o a Banco Transferencia según método original
+        es_efectivo_aj = (liq.metodo_pago or "Efectivo").strip().lower() == "efectivo"
+        cuenta_aj = "CAJA_FISICA" if es_efectivo_aj else "BANCO_TRANSFERENCIA"
+        await CajaService.registrar_movimiento_financiero(
+            db=db,
+            tipo="AJUSTE_AUTORIZADO",
+            categoria="Proveedores",
+            naturaleza="INGRESO",
+            origen_modulo="PROVEEDORES",
+            concepto=f"Dinero de más recuperado {recibo} - {liq.proveedor_nombre}",
+            monto=monto_sobrante,
+            metodo_pago="Efectivo" if es_efectivo_aj else "Transferencia",
+            cuenta_afectada=cuenta_aj,
+            usuario=u_nom,
+            referencia_origen=num_ajuste,
+            entidad_origen_id=str(liq.id),
+            tercero_nombre=liq.proveedor_nombre,
+            observaciones=req.motivo or "Ajuste por dinero de más",
+            sincronizar_caja=es_efectivo_aj,
+            fecha_str=f_mov,
+            hora_str=h_mov,
+            idempotency_key=f"MF-{num_ajuste}",
+        )
 
         # 5. Reabrir cuentas por pagar (LIFO)
         p_str = str(liq.proveedor_id)

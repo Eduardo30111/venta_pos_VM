@@ -149,7 +149,7 @@ async def list_empleados(db: AsyncSession = Depends(get_db), current_user: Usuar
         if u.solicitud_liquidacion:
             diff_seg = (ahora.astimezone() - u.solicitud_liquidacion).total_seconds() if u.solicitud_liquidacion.tzinfo else (ahora - u.solicitud_liquidacion).total_seconds()
             segundos = int(diff_seg)
-            if diff_seg <= 300:
+            if diff_seg <= 600:
                 sol_activa = True
                 estado_solicitud = f"🟢 Solicitada (hace {int(diff_seg)}s)"
             else:
@@ -185,7 +185,10 @@ async def get_comisiones(id: int, db: AsyncSession = Depends(get_db), current_us
     return result.scalars().all()
 
 @router.post("/asistencia", response_model=AsistenciaResponse)
-async def register_asistencia(asistencia: AsistenciaCreate, db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(require_admin)):
+async def register_asistencia(asistencia: AsistenciaCreate, db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
+    # Permitir a cualquier empleado registrar su propia asistencia al realizar venta; otros usuarios requieren admin
+    if not is_admin_role(current_user) and asistencia.usuario_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Solo un Administrador puede registrar asistencia para otros empleados.")
     user_result = await db.execute(select(Usuario).where(Usuario.id == asistencia.usuario_id))
     user = user_result.scalars().first()
     if not user:
@@ -268,36 +271,83 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                     usr_res = await db.execute(select(Usuario).where(Usuario.id == l_existente.usuario_id))
                     target_user = usr_res.scalars().first()
                     nombre_emp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() if target_user else f"Usuario {l_existente.usuario_id}"
+                    f_ref = l_existente.fecha_movimiento or (l_existente.created_at.strftime("%Y-%m-%d") if l_existente.created_at else "")
                     l_existente.nombre_persona = nombre_emp
                     l_existente.monto = float(l_existente.total_liquidado or 0.0)
-                    l_existente.fecha = l_existente.created_at.strftime("%Y-%m-%d %H:%M") if l_existente.created_at else ""
-                    l_existente.mes_anio = l_existente.created_at.strftime("%m-%Y") if l_existente.created_at else ""
+                    l_existente.fecha = f"{f_ref} {l_existente.hora_movimiento or '00:00'}".strip() if f_ref else ""
+                    l_existente.mes_anio = f"{f_ref[5:7]}-{f_ref[:4]}" if len(f_ref) >= 7 else ""
                     l_existente.repetido = True
                     return l_existente
 
+            # Resolución segura del empleado (previene colisiones de ID entre usuarios.db y servidor)
+            target_user = None
+            usr_res = await db.execute(select(Usuario).where(Usuario.id == liq.usuario_id))
+            target_user = usr_res.scalars().first()
+            u_nom_req = (getattr(liq, "usuario_nombre", None) or "").strip()
+            if u_nom_req:
+                coincide_actual = False
+                if target_user:
+                    nom_act = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip().lower()
+                    if u_nom_req.lower() in (nom_act, str(target_user.usuario or "").strip().lower()):
+                        coincide_actual = True
+                if not coincide_actual:
+                    all_u = (await db.execute(select(Usuario))).scalars().all()
+                    for cand in all_u:
+                        nom_c = f"{cand.nombre or ''} {cand.apellidos or ''}".strip().lower()
+                        if u_nom_req.lower() in (nom_c, str(cand.usuario or "").strip().lower()):
+                            target_user = cand
+                            break
+            if not target_user:
+                raise HTTPException(status_code=404, detail=f"Empleado no encontrado (ID {liq.usuario_id}, nombre '{u_nom_req}').")
+
+            target_uid = target_user.id
+            nombre_emp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() or target_user.usuario
+
             p_inicio = liq.periodo_inicio or datetime(2000, 1, 1)
             p_fin = liq.periodo_fin or datetime.now()
+            # Normalizar fechas naive para compatibilidad con Asistencia.fecha (DateTime sin tz)
+            p_inicio_naive = p_inicio.replace(tzinfo=None) if getattr(p_inicio, "tzinfo", None) else p_inicio
+            p_fin_naive = p_fin.replace(tzinfo=None) if getattr(p_fin, "tzinfo", None) else p_fin
 
             # 1. Comisiones pendientes
-            com_result = await db.execute(select(Comision).with_for_update().where(Comision.usuario_id == liq.usuario_id, Comision.estado == 'Pendiente'))
+            com_result = await db.execute(
+                select(Comision)
+                .with_for_update()
+                .where(Comision.usuario_id == target_uid, Comision.estado == 'Pendiente')
+                .order_by(Comision.id.asc())
+            )
             comisiones = com_result.scalars().all()
             total_com = round(sum(float(c.monto_comision or 0.0) for c in comisiones), 2)
-            
+
             # 2. Asistencias pendientes (NO liquidadas previamente -> evita re-pago infinito)
             asi_result = await db.execute(
                 select(Asistencia)
                 .with_for_update()
                 .where(
-                    Asistencia.usuario_id == liq.usuario_id,
-                    Asistencia.fecha >= p_inicio,
-                    Asistencia.fecha <= p_fin,
+                    Asistencia.usuario_id == target_uid,
+                    Asistencia.fecha >= p_inicio_naive,
+                    Asistencia.fecha <= p_fin_naive,
                     Asistencia.salario_generado > 0,
                     Asistencia.liquidacion_id.is_(None),
                 )
+                .order_by(Asistencia.id.asc())
             )
             asistencias = asi_result.scalars().all()
             total_sal = round(sum(float(a.salario_generado or 0.0) for a in asistencias), 2)
-            total_liq = round(total_com + total_sal, 2)
+            total_pendiente_srv = round(total_com + total_sal, 2)
+
+            tipo_op = str(getattr(liq, "tipo_operacion", None) or "LIQUIDACION_TOTAL").strip().upper()
+            monto_pers = getattr(liq, "monto_personalizado", None)
+            es_pago_explicito = (monto_pers is not None and float(monto_pers) > 0.0)
+
+            if es_pago_explicito:
+                total_liq = round(float(monto_pers), 2)
+                sal_liq = round(float(getattr(liq, "salario_pagado", None) or min(total_sal, total_liq)), 2)
+                com_liq = round(float(getattr(liq, "comisiones_pagadas", None) or max(0.0, total_liq - sal_liq)), 2)
+            else:
+                total_liq = total_pendiente_srv
+                sal_liq = total_sal
+                com_liq = total_com
 
             if total_liq <= 0.0:
                 raise HTTPException(
@@ -305,22 +355,40 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                     detail="El empleado no tiene comisiones ni salarios pendientes por liquidar.",
                 )
 
-            metodo = "Transferencia" if (liq.metodo_pago or "").strip().lower() in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr") else "Efectivo"
+            m_raw = (liq.metodo_pago or "Efectivo").strip().lower()
+            if m_raw in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr", "transferencia bancaria"):
+                metodo = "Transferencia"
+                cuenta_af = "BANCO_TRANSFERENCIA"
+            elif m_raw in ("otra cuenta", "otro", "otra", "cheque", "tarjeta"):
+                metodo = "Otra cuenta"
+                cuenta_af = "OTRA_CUENTA"
+            else:
+                metodo = "Efectivo"
+                cuenta_af = "CAJA_FISICA"
+
             ahora = datetime.now()
-            f_str = ahora.strftime("%Y-%m-%d")
-            h_str = ahora.strftime("%H:%M:%S")
+            f_mov = (getattr(liq, "fecha_movimiento", None) or "").strip()[:10] or ahora.strftime("%Y-%m-%d")
+            h_mov = (getattr(liq, "hora_movimiento", None) or "").strip()[:8] or ahora.strftime("%H:%M:%S")
+            f_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
             u_admin_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+            cod_pago = (getattr(liq, "codigo_pago", None) or "").strip() or None
 
             # 3. Liquidacion
             liquidacion = Liquidacion(
-                usuario_id=liq.usuario_id,
-                periodo_inicio=p_inicio,
-                periodo_fin=p_fin,
+                usuario_id=target_uid,
+                periodo_inicio=p_inicio_naive,
+                periodo_fin=p_fin_naive,
                 total_servicios_vendidos=len(comisiones),
-                total_comisiones=total_com,
-                total_salario_fijo=total_sal,
+                total_comisiones=com_liq,
+                total_salario_fijo=sal_liq,
                 total_liquidado=total_liq,
                 metodo_pago=metodo,
+                tipo_operacion=tipo_op,
+                codigo_pago=cod_pago,
+                fecha_movimiento=f_mov,
+                hora_movimiento=h_mov,
+                cuenta_afectada=cuenta_af,
+                sesion_caja_id=liq.sesion_caja_id,
                 estado="Liquidado",
                 liquidado_por=current_user.id,
                 observaciones=liq.observaciones,
@@ -328,59 +396,89 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
             )
             db.add(liquidacion)
             await db.flush()
-            
-            # 4. Marcar comisiones y asistencias como liquidadas
-            for c in comisiones:
-                c.estado = 'Liquidada'
-                c.liquidacion_id = liquidacion.id
-            for a in asistencias:
-                a.liquidacion_id = liquidacion.id
-                
-            # 5. Limpiar solicitud de liquidación del usuario
-            usr_res = await db.execute(select(Usuario).where(Usuario.id == liq.usuario_id))
-            target_user = usr_res.scalars().first()
-            nombre_emp = f"Usuario {liq.usuario_id}"
-            if target_user:
-                target_user.solicitud_liquidacion = None
-                nombre_emp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() or target_user.usuario
 
-            # 6. Registrar salida real de dinero en Caja Física o Banco Transferencia
-            cuenta_af = "CAJA_FISICA" if metodo == "Efectivo" else "BANCO_TRANSFERENCIA"
+            if not liquidacion.codigo_pago:
+                liquidacion.codigo_pago = f"NOM-{liquidacion.id:05d}"
+            ref_pago = liquidacion.codigo_pago
+
+            # 4. Marcar comisiones y asistencias como liquidadas (total o FIFO hasta cubrir monto_personalizado)
+            if not es_pago_explicito or total_liq >= (total_pendiente_srv - 0.01):
+                for c in comisiones:
+                    c.estado = 'Liquidada'
+                    c.liquidacion_id = liquidacion.id
+                for a in asistencias:
+                    a.liquidacion_id = liquidacion.id
+            else:
+                rem = total_liq
+                for a in asistencias:
+                    v_a = float(a.salario_generado or 0.0)
+                    if rem >= v_a - 0.01:
+                        a.liquidacion_id = liquidacion.id
+                        rem = round(rem - v_a, 2)
+                for c in comisiones:
+                    v_c = float(c.monto_comision or 0.0)
+                    if rem >= v_c - 0.01:
+                        c.estado = 'Liquidada'
+                        c.liquidacion_id = liquidacion.id
+                        rem = round(rem - v_c, 2)
+
+            # 5. Limpiar solicitud de liquidación del usuario
+            target_user.solicitud_liquidacion = None
+
+            # 6. Registrar salida real de dinero en Caja Física, Banco Transferencia u Otra Cuenta
+            idem_base = idem_clean or f"NOMINA-{liquidacion.id}"
             mf = await CajaService.registrar_movimiento_financiero(
                 db=db,
                 tipo="PAGO_NOMINA",
-                concepto=f"Liquidación Nómina #{liquidacion.id} - {nombre_emp}",
+                categoria="Nomina",
+                naturaleza="EGRESO",
+                origen_modulo="NOMINA",
+                concepto=f"Pago Nómina ({tipo_op}) {ref_pago} - {nombre_emp}",
                 monto=total_liq,
                 metodo_pago=metodo,
                 cuenta_afectada=cuenta_af,
                 usuario=u_admin_nom,
-                referencia_origen=f"NOMINA-{liquidacion.id}",
+                referencia_origen=ref_pago,
+                entidad_origen_id=str(liquidacion.id),
+                tercero_nombre=nombre_emp,
                 sesion_id=liq.sesion_caja_id,
-                observaciones=liq.observaciones or f"Comisiones: {total_com:,.0f} | Salarios: {total_sal:,.0f}",
-                sincronizar_caja=(metodo == "Efectivo"),
-                fecha_str=f_str,
-                hora_str=h_str,
+                observaciones=liq.observaciones or f"Comisiones: {com_liq:,.0f} | Salarios: {sal_liq:,.0f}",
+                sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
+                fecha_str=f_mov,
+                hora_str=h_mov,
+                idempotency_key=f"MF-{idem_base}",
             )
 
-            # 7. Registro de respaldo en tabla Gasto (marcado con tipo='Liquidacion_Nomina' para evitar doble conteo en P&G)
+            # 7. Registro vinculado en tabla Gasto (tipo='Liquidacion_Nomina' para Control de Gastos sin doble conteo en P&G)
             gasto = Gasto(
-                concepto=f"Liquidación Nómina - {nombre_emp}",
+                concepto=f"Pago Nómina ({tipo_op}) - {nombre_emp}",
                 categoria="Nomina",
-                clasificacion="Nomina",
+                clasificacion="Gasto de Personal",
+                descripcion=f"Comisiones: ${com_liq:,.0f} | Salario: ${sal_liq:,.0f}",
                 valor=total_liq,
-                fecha=f_str,
-                hora=h_str,
-                fecha_pago=f"{f_str} {h_str}",
+                fecha=f_mov,
+                hora=h_mov,
+                fecha_pago=f"{f_mov} {h_mov}",
+                fecha_registro=f_reg,
                 metodo_pago=metodo,
                 estado="Pagado",
                 tipo="Liquidacion_Nomina",
+                origen_modulo="NOMINA",
+                proveedor=nombre_emp,
+                comprobante=(getattr(liq, "comprobante", None) or ref_pago),
                 referencia_id=liquidacion.id,
                 usuario_id=current_user.id,
                 usuario_nombre=u_admin_nom,
                 sesion_caja_id=mf.sesion_caja_id,
                 observacion=liq.observaciones or "",
+                idempotency_key=f"GASTO-{idem_base}",
             )
             db.add(gasto)
+            await db.flush()
+
+            liquidacion.sesion_caja_id = mf.sesion_caja_id
+            liquidacion.movimiento_financiero_id = mf.id
+            liquidacion.gasto_id = gasto.id
 
             await log_audit(
                 db=db,
@@ -390,25 +488,29 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                 usuario_id=current_user.id,
                 usuario_nombre=u_admin_nom,
                 valor_nuevo={
-                    "usuario_id": liq.usuario_id,
+                    "usuario_id": target_uid,
                     "empleado": nombre_emp,
-                    "total_comisiones": total_com,
-                    "total_salario_fijo": total_sal,
+                    "tipo_operacion": tipo_op,
+                    "codigo_pago": ref_pago,
+                    "total_comisiones": com_liq,
+                    "total_salario_fijo": sal_liq,
                     "total_liquidado": total_liq,
                     "metodo_pago": metodo,
+                    "cuenta_afectada": cuenta_af,
+                    "fecha_movimiento": f_mov,
                 },
                 auto_commit=False,
             )
             await db.commit()
             await db.refresh(liquidacion)
-            
+
             # Campos de conveniencia
             liquidacion.nombre_persona = nombre_emp
             liquidacion.monto = liquidacion.total_liquidado
-            liquidacion.fecha = liquidacion.created_at.strftime("%Y-%m-%d %H:%M") if liquidacion.created_at else ""
-            liquidacion.mes_anio = liquidacion.created_at.strftime("%m-%Y") if liquidacion.created_at else ""
+            liquidacion.fecha = f"{f_mov} {h_mov[:5]}"
+            liquidacion.mes_anio = f"{f_mov[5:7]}-{f_mov[:4]}" if len(f_mov) >= 7 else ""
             return liquidacion
-            
+
         except IntegrityError:
             await db.rollback()
             if idem_clean:
@@ -418,10 +520,11 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                     usr_res = await db.execute(select(Usuario).where(Usuario.id == l_existente.usuario_id))
                     target_user = usr_res.scalars().first()
                     nombre_emp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() if target_user else f"Usuario {l_existente.usuario_id}"
+                    f_ref = l_existente.fecha_movimiento or (l_existente.created_at.strftime("%Y-%m-%d") if l_existente.created_at else "")
                     l_existente.nombre_persona = nombre_emp
                     l_existente.monto = float(l_existente.total_liquidado or 0.0)
-                    l_existente.fecha = l_existente.created_at.strftime("%Y-%m-%d %H:%M") if l_existente.created_at else ""
-                    l_existente.mes_anio = l_existente.created_at.strftime("%m-%Y") if l_existente.created_at else ""
+                    l_existente.fecha = f"{f_ref} {l_existente.hora_movimiento or '00:00'}".strip() if f_ref else ""
+                    l_existente.mes_anio = f"{f_ref[5:7]}-{f_ref[:4]}" if len(f_ref) >= 7 else ""
                     l_existente.repetido = True
                     return l_existente
             raise HTTPException(status_code=409, detail="Conflicto de concurrencia al liquidar nómina.")
@@ -446,8 +549,10 @@ async def list_liquidaciones(db: AsyncSession = Depends(get_db), current_user: U
     for l in liqs:
         l.nombre_persona = users_map.get(l.usuario_id, f"Usuario {l.usuario_id}")
         l.monto = l.total_liquidado
-        l.fecha = l.created_at.strftime("%Y-%m-%d %H:%M") if l.created_at else ""
-        l.mes_anio = l.created_at.strftime("%m-%Y") if l.created_at else ""
+        f_ref = l.fecha_movimiento or (l.created_at.strftime("%Y-%m-%d") if l.created_at else "")
+        h_ref = (l.hora_movimiento or (l.created_at.strftime("%H:%M") if l.created_at else ""))[:5]
+        l.fecha = f"{f_ref} {h_ref}".strip() if f_ref else ""
+        l.mes_anio = f"{f_ref[5:7]}-{f_ref[:4]}" if len(f_ref) >= 7 else ""
 
     return liqs
 

@@ -202,13 +202,23 @@ class SyncManager:
             cur = conn.cursor()
             cur.execute("SELECT intentos FROM cola_sincronizacion WHERE id = ?", (op_id,))
             row_i = cur.fetchone()
-            nuevos_intentos = int(row_i[0] or 0) + 1 if row_i else 1
-            estado_dest = ESTADO_CONFLICTO if (es_conflicto or nuevos_intentos >= MAX_INTENTOS_AUTO) else ESTADO_ERROR
-            cur.execute("""
-                UPDATE cola_sincronizacion
-                SET estado_sync = ?, intentos = ?, ultimo_error = ?, updated_at = ?
-                WHERE id = ?
-            """, (estado_dest, nuevos_intentos, str(error_msg)[:300], ahora_str, op_id))
+            msg_low = str(error_msg or "").lower()
+            es_auth_pendiente = ("401" in msg_low) or ("re-autentic" in msg_low) or ("sesión de servidor expirada" in msg_low)
+            if es_auth_pendiente and not es_conflicto:
+                # No quemar intentos ni marcar CONFLICTO por token expirado antes de iniciar sesión
+                cur.execute("""
+                    UPDATE cola_sincronizacion
+                    SET estado_sync = ?, ultimo_error = ?, updated_at = ?
+                    WHERE id = ?
+                """, (ESTADO_PENDIENTE, str(error_msg)[:300], ahora_str, op_id))
+            else:
+                nuevos_intentos = int(row_i[0] or 0) + 1 if row_i else 1
+                estado_dest = ESTADO_CONFLICTO if (es_conflicto or nuevos_intentos >= MAX_INTENTOS_AUTO) else ESTADO_ERROR
+                cur.execute("""
+                    UPDATE cola_sincronizacion
+                    SET estado_sync = ?, intentos = ?, ultimo_error = ?, updated_at = ?
+                    WHERE id = ?
+                """, (estado_dest, nuevos_intentos, str(error_msg)[:300], ahora_str, op_id))
             conn.commit()
             self._ultimo_error_sync = str(error_msg)
             self._notificar_cambio()
@@ -475,12 +485,63 @@ class SyncManager:
 
             elif tipo == OP_LIQ_NOMINA:
                 resp = api.post("/nomina/liquidaciones", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
                 if self._es_duplicado_idempotente(resp):
+                    try:
+                        srv_id = resp.json().get("id") if hasattr(resp, "json") else None
+                        from interface.usuarios_db import conectar_usuarios_db
+                        cu = conectar_usuarios_db()
+                        if cu:
+                            cu.execute(
+                                "UPDATE nomina_pagos SET sync_estado = 'CONFIRMADO', sync_error = '', servidor_liquidacion_id = COALESCE(?, servidor_liquidacion_id) WHERE idempotency_key = ?",
+                                (srv_id, op_id),
+                            )
+                            cu.commit()
+                            cu.close()
+                    except Exception:
+                        pass
                     return True, "", False
                 if getattr(resp, "is_network_error", False):
                     return False, f"Fallo de conexión liquidando nómina: {resp.text}", False
                 es_conf = resp.status_code in (400, 403, 404, 409, 422)
                 return False, f"Servidor rechazó liquidación de nómina ({resp.status_code}): {resp.text}", es_conf
+
+            elif tipo == "MODIFICAR_FECHA_LIQUIDACION_PROVEEDOR":
+                tid = str(payload.get("numero_recibo") or payload.get("liquidacion_id") or "").strip()
+                resp = api.post(f"/proveedores/liquidaciones/{tid}/editar-fecha", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión editando fecha de liquidación: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó edición de fecha ({resp.status_code}): {resp.text}", es_conf
+
+            elif tipo == "DINERO_DE_MAS_PROVEEDOR":
+                tid = str(payload.get("numero_recibo") or payload.get("liquidacion_id") or "").strip()
+                resp = api.post(f"/proveedores/liquidaciones/{tid}/dinero-de-mas", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión registrando dinero de más: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó dinero de más ({resp.status_code}): {resp.text}", es_conf
+
+            elif tipo == "AJUSTAR_SALDO_PROVEEDOR":
+                pid = payload.get("proveedor_id")
+                resp = api.post(f"/proveedores/{pid}/ajustar-saldo", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión ajustando saldo de proveedor: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó ajuste de saldo ({resp.status_code}): {resp.text}", es_conf
 
             elif tipo == OP_MOV_INVENTARIO:
                 subtipo = payload.get("subtipo")

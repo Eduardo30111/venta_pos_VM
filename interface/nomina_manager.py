@@ -212,6 +212,20 @@ def inicializar_tablas_nomina() -> bool:
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_pag_usr_fecha ON nomina_pagos(usuario_id, fecha_pago)")
 
+        # Migraciones no destructivas para trazabilidad, vínculo contable y sincronización de nomina_pagos
+        cur.execute("PRAGMA table_info(nomina_pagos)")
+        cols_np = {r[1] for r in cur.fetchall()}
+        for col_n, col_d in [
+            ("gasto_id", "INTEGER DEFAULT NULL"),
+            ("idempotency_key", "TEXT DEFAULT NULL"),
+            ("sync_estado", "TEXT DEFAULT 'PENDIENTE'"),
+            ("sync_error", "TEXT DEFAULT ''"),
+            ("servidor_liquidacion_id", "INTEGER DEFAULT NULL"),
+        ]:
+            if col_n not in cols_np:
+                cur.execute(f"ALTER TABLE nomina_pagos ADD COLUMN {col_n} {col_d}")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_nomina_pagos_idem ON nomina_pagos(idempotency_key)")
+
         conn_u.commit()
     except Exception as e:
         print(f"Error inicializando tablas en usuarios.db: {e}")
@@ -1339,28 +1353,44 @@ def registrar_pago_nomina(
     comprobante: str = "",
     observaciones: str = "",
     fecha_pago: Optional[str] = None,
+    hora_pago: Optional[str] = None,
     sesion_caja_id: Optional[int] = None,
-    permitir_caja_cerrada: bool = True
+    permitir_caja_cerrada: bool = True,
+    idempotency_key: Optional[str] = None,
+    sincronizar_servidor: bool = True,
 ) -> Dict[str, Any]:
     """
-    Evento B (Fase 5): Registra un pago de nómina (liquidación total, pago parcial o anticipo).
-    - Distingue claramente valores devengados, valores pagados, anticipos y saldo pendiente.
-    - Si `metodo_pago == 'Efectivo'`:
-      - Registra UNA SOLA SALIDA en `Control de Caja` (`movimientos_caja` tipo `'EGRESO'`) y sincroniza
-        con `movimientos_financieros` (`cuenta_afectada = 'CAJA_FISICA'`, `tipo = 'GASTO_PAGADO'`).
-    - Si `metodo_pago == 'Transferencia'`:
-      - Registra el movimiento en `movimientos_financieros` (`cuenta_afectada = 'BANCO_TRANSFERENCIA'`,
-        `tipo = 'GASTO_PAGADO'`) sin descontar efectivo físico de la gaveta.
-    - Actualiza el estado de los devengos cubiertos (`Liquidado` o `Parcial`) en orden FIFO.
+    Evento B (Integración Financiera Única): Registra un pago de nómina (liquidación total, pago parcial o anticipo).
+    - Guarda en `usuarios.db:nomina_pagos` con `idempotency_key` único y actualiza `nomina_devengos` (FIFO).
+    - Guarda el gasto de personal en `ventas.db:gastos` (`tipo='Liquidacion_Nomina'`, `categoria='Nomina'`)
+      para que aparezca automáticamente en Control de Gastos sin duplicar costos en P&G.
+    - Registra UNA SOLA salida financiera en `movimientos_financieros` (`tipo='PAGO_NOMINA'`, `origen_modulo='NOMINA'`).
+    - Si `metodo_pago == 'Efectivo'`: registra UNA SOLA salida en `movimientos_caja` (`tipo='EGRESO'`).
+    - Si `metodo_pago == 'Transferencia'`: afecta `BANCO_TRANSFERENCIA`, CERO impacto en gaveta física.
+    - Si `metodo_pago == 'Otra cuenta'`: afecta `OTRA_CUENTA`, CERO impacto en caja/banco.
+    - Sincroniza de forma verificada con FastAPI (`POST /nomina/liquidaciones`) o encola `OP_LIQ_NOMINA`
+      con estado `PENDIENTE` para reconexión segura sin perder ni duplicar pagos.
     """
+    import uuid
+    import logging
+    _log_nom = logging.getLogger("vmpos.nomina")
+
     inicializar_tablas_nomina()
     monto_pagado = round(float(monto_pagado or 0.0), 2)
     if monto_pagado <= 0:
         return {"ok": False, "exito": False, "mensaje": "El monto a pagar debe ser mayor a cero."}
 
     tipo_op_solicitado = tipo_pago or tipo_operacion or "LIQUIDACION_TOTAL"
-    metodo_norm = "Transferencia" if "transf" in str(metodo_pago).lower() else "Efectivo"
-    cuenta_afectada = "BANCO_TRANSFERENCIA" if metodo_norm == "Transferencia" else "CAJA_FISICA"
+    m_low = str(metodo_pago or "Efectivo").strip().lower()
+    if m_low in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr", "transferencia bancaria") or "transf" in m_low:
+        metodo_norm = "Transferencia"
+        cuenta_afectada = "BANCO_TRANSFERENCIA"
+    elif m_low in ("otra cuenta", "otro", "otra", "cheque", "tarjeta"):
+        metodo_norm = "Otra cuenta"
+        cuenta_afectada = "OTRA_CUENTA"
+    else:
+        metodo_norm = "Efectivo"
+        cuenta_afectada = "CAJA_FISICA"
 
     try:
         from caja_manager import registrar_movimiento_caja, registrar_movimiento_financiero, obtener_sesion_activa
@@ -1382,12 +1412,15 @@ def registrar_pago_nomina(
                 conn_check.close()
 
     ahora = datetime.now()
-    fecha_str = fecha_pago or ahora.strftime("%Y-%m-%d")
-    hora_str = ahora.strftime("%H:%M:%S")
+    fecha_str = (str(fecha_pago).strip()[:10] if fecha_pago else None) or ahora.strftime("%Y-%m-%d")
+    hora_str = (str(hora_pago).strip()[:8] if hora_pago else None) or ahora.strftime("%H:%M:%S")
+    fecha_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
     if periodo_inicio and periodo_fin:
         periodo_str = f"{periodo_inicio} a {periodo_fin}" if periodo_inicio != periodo_fin else periodo_inicio[:7]
     else:
         periodo_str = fecha_str[:7]
+
+    idem_key = (str(idempotency_key).strip() if idempotency_key else "") or f"NOM-{uuid.uuid4()}"
 
     conn_u = conectar_usuarios_db()
     if not conn_u:
@@ -1397,12 +1430,42 @@ def registrar_pago_nomina(
         conn_u.row_factory = sqlite3.Row
         cur_u = conn_u.cursor()
 
+        # Idempotencia estricta local
+        cur_u.execute("SELECT * FROM nomina_pagos WHERE idempotency_key = ? LIMIT 1", (idem_key,))
+        prev_pago = cur_u.fetchone()
+        if prev_pago:
+            pd = dict(prev_pago)
+            return {
+                "ok": True,
+                "exito": True,
+                "repetido": True,
+                "pago_id": pd["id"],
+                "codigo_pago": pd["codigo_pago"],
+                "usuario_id": pd["usuario_id"],
+                "usuario": pd["usuario_nombre"],
+                "tipo_operacion": pd["tipo_operacion"],
+                "tipo_pago": pd["tipo_operacion"],
+                "monto_pagado": float(pd["monto_pagado"]),
+                "metodo_pago": pd["metodo_pago"],
+                "cuenta_afectada": pd["cuenta_afectada"],
+                "saldo_pendiente_antes": float(pd.get("saldo_pendiente_antes") or 0.0),
+                "saldo_pendiente_despues": float(pd.get("saldo_pendiente_despues") or 0.0),
+                "saldo_restante": float(pd.get("saldo_pendiente_despues") or 0.0),
+                "movimiento_caja_id": pd.get("movimiento_caja_id"),
+                "movimiento_financiero_id": pd.get("movimiento_financiero_id"),
+                "gasto_id": pd.get("gasto_id"),
+                "idempotency_key": idem_key,
+                "sync_estado": pd.get("sync_estado") or "PENDIENTE",
+                "mensaje": f"Pago de nómina {pd['codigo_pago']} ya registrado previamente (idempotencia protegida)."
+            }
+
         emp = resolver_usuario(usuario_id=usuario_id, conn_u=conn_u)
         if not emp:
             return {"ok": False, "exito": False, "mensaje": f"Empleado #{usuario_id} no encontrado."}
 
         uid = int(emp["id"])
         uname = str(emp["usuario"])
+        nombre_completo_emp = f"{emp.get('nombre') or ''} {emp.get('apellidos') or ''}".strip() or uname
         rol = str(emp.get("rol") or "")
 
         saldos_antes = recalcular_saldo_empleado(uid, conn_u=conn_u)
@@ -1426,7 +1489,16 @@ def registrar_pago_nomina(
         """, (uid,))
         pendientes = [dict(r) for r in cur_u.fetchall()]
 
-        remanente = monto_pagado
+        # Calcular ajustes negativos pendientes para cerrarlos cuando se liquida el saldo neto
+        cur_u.execute("""
+            SELECT id, monto FROM nomina_devengos
+            WHERE usuario_id = ? AND estado IN ('Pendiente', 'Parcial') AND monto < 0
+            ORDER BY fecha ASC, id ASC
+        """, (uid,))
+        negativos_pend = cur_u.fetchall()
+        total_negativos = sum(abs(float(n["monto"] or 0.0)) for n in negativos_pend)
+
+        remanente = round(monto_pagado + total_negativos, 2) if (saldo_antes - monto_pagado) <= 0.01 else monto_pagado
         sal_cubierto = 0.0
         com_cubierta = 0.0
         aju_cubierto = 0.0
@@ -1462,6 +1534,16 @@ def registrar_pago_nomina(
 
             remanente = round(remanente - abono_dev, 2)
 
+        # Cerrar ajustes negativos si el saldo neto quedó cancelado
+        if (saldo_antes - monto_pagado) <= 0.01 and negativos_pend:
+            for neg in negativos_pend:
+                cur_u.execute(
+                    "UPDATE nomina_devengos SET monto_pagado = ?, estado = 'Liquidado' WHERE id = ?",
+                    (float(neg["monto"]), neg["id"])
+                )
+                ids_tocados.append(neg["id"])
+                aju_cubierto -= abs(float(neg["monto"] or 0.0))
+
         saldo_despues = round(saldo_antes - monto_pagado, 2)
 
         # Insertar registro en nomina_pagos
@@ -1471,14 +1553,15 @@ def registrar_pago_nomina(
                 tipo_operacion, salario_pagado, comisiones_pagadas, ajustes_aplicados,
                 monto_pagado, saldo_pendiente_antes, saldo_pendiente_despues,
                 metodo_pago, cuenta_afectada, sesion_caja_id, responsable,
-                comprobante, observaciones, estado
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Completado')
+                comprobante, observaciones, estado, idempotency_key, sync_estado
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Completado', ?, 'PENDIENTE')
         """, (
-            codigo_pago, uid, uname, rol, fecha_str, hora_str, periodo_str,
+            codigo_pago, uid, nombre_completo_emp, rol, fecha_str, hora_str, periodo_str,
             tipo_op_final, round(sal_cubierto, 2), round(com_cubierta, 2), round(aju_cubierto, 2),
             monto_pagado, saldo_antes, saldo_despues,
             metodo_norm, cuenta_afectada, sesion_caja_id, responsable,
-            comprobante or "", observaciones or f"Pago de nómina ({tipo_op_final})",
+            comprobante or codigo_pago, observaciones or f"Pago de nómina ({tipo_op_final})",
+            idem_key,
         ))
         pago_id = cur_u.lastrowid
 
@@ -1493,79 +1576,221 @@ def registrar_pago_nomina(
         if saldo_despues <= 0.01:
             cur_u.execute("UPDATE usuarios SET solicitud_liquidacion = NULL WHERE id = ?", (uid,))
 
+        # Impacto en Control de Gastos, Control de Caja y Contabilidad (ventas.db) - UNA SOLA VEZ
+        mov_caja_id = None
+        mov_fin_id = None
+        gasto_id = None
+
+        conn_v = conectar_ventas_db()
+        if not conn_v:
+            conn_u.rollback()
+            return {"ok": False, "exito": False, "mensaje": "No se pudo conectar a ventas.db para contabilizar el pago de nómina."}
+
+        try:
+            cur_v = conn_v.cursor()
+            # 1. Guardar en historial_liquidaciones (compatibilidad)
+            cur_v.execute("""
+                INSERT OR IGNORE INTO historial_liquidaciones (
+                    tipo, persona_id, nombre_persona, monto, fecha, mes_anio, idempotency_key
+                ) VALUES ('Empleado', ?, ?, ?, ?, ?, ?)
+            """, (uid, nombre_completo_emp, monto_pagado, f"{fecha_str} {hora_str}", f"{fecha_str[5:7]}-{fecha_str[:4]}", f"HIST-{idem_key}"))
+
+            desc_mov = f"Pago de nómina ({tipo_op_final}) a {nombre_completo_emp}"
+            if observaciones:
+                desc_mov += f" - {observaciones}"
+
+            activa = obtener_sesion_activa(conn=conn_v)
+            ses_id_eff = sesion_caja_id or (activa["id"] if activa else None)
+
+            # 2. Registrar en gastos (tipo='Liquidacion_Nomina', categoria='Nomina') para Control de Gastos
+            cur_v.execute("PRAGMA table_info(gastos)")
+            cols_g_v = {c[1] for c in cur_v.fetchall()}
+            g_cols = [
+                "concepto", "valor", "fecha", "hora", "fecha_registro", "metodo_pago",
+                "categoria", "clasificacion", "descripcion", "fecha_pago", "estado",
+                "usuario", "proveedor", "comprobante", "observaciones", "idempotency_key"
+            ]
+            g_vals = [
+                f"Pago Nómina ({tipo_op_final}) - {nombre_completo_emp}",
+                monto_pagado, fecha_str, hora_str, fecha_reg, metodo_norm,
+                "Nomina", "Gasto de Personal",
+                f"Salarios: ${sal_cubierto:,.0f} | Comisiones: ${com_cubierta:,.0f} | Ajustes: ${aju_cubierto:,.0f}",
+                f"{fecha_str} {hora_str}", "Pagado",
+                responsable, nombre_completo_emp, comprobante or codigo_pago,
+                observaciones or desc_mov, f"GASTO-{idem_key}"
+            ]
+            if "tipo" in cols_g_v:
+                g_cols.append("tipo")
+                g_vals.append("Liquidacion_Nomina")
+            if "origen_modulo" in cols_g_v:
+                g_cols.append("origen_modulo")
+                g_vals.append("NOMINA")
+            if "sesion_caja_id" in cols_g_v:
+                g_cols.append("sesion_caja_id")
+                g_vals.append(ses_id_eff)
+            if "referencia_id" in cols_g_v:
+                g_cols.append("referencia_id")
+                g_vals.append(str(pago_id))
+
+            cur_v.execute(
+                f"INSERT OR IGNORE INTO gastos ({', '.join(g_cols)}) VALUES ({', '.join(['?']*len(g_cols))})",
+                g_vals
+            )
+            gasto_id = cur_v.lastrowid or None
+
+            # 3. Registrar UNA SOLA salida en movimientos_financieros (tipo='PAGO_NOMINA')
+            cur_v.execute("PRAGMA table_info(movimientos_financieros)")
+            cols_mf_v = {c[1] for c in cur_v.fetchall()}
+            mf_cols = [
+                "fecha", "hora", "tipo", "concepto", "monto", "metodo_pago",
+                "cuenta_afectada", "usuario", "referencia_origen", "sesion_caja_id",
+                "estado", "observaciones", "idempotency_key"
+            ]
+            mf_vals = [
+                fecha_str, hora_str, "PAGO_NOMINA", desc_mov, monto_pagado, metodo_norm,
+                cuenta_afectada, responsable, codigo_pago, ses_id_eff,
+                "Activo", observaciones or f"Pago de nómina ({tipo_op_final})", f"MF-{idem_key}"
+            ]
+            for extra_c, extra_v in [
+                ("fecha_registro", fecha_reg),
+                ("categoria", "Nomina"),
+                ("naturaleza", "EGRESO"),
+                ("origen_modulo", "NOMINA"),
+                ("entidad_origen_id", str(pago_id)),
+                ("tercero_nombre", nombre_completo_emp),
+            ]:
+                if extra_c in cols_mf_v:
+                    mf_cols.append(extra_c)
+                    mf_vals.append(extra_v)
+
+            cur_v.execute(
+                f"INSERT OR IGNORE INTO movimientos_financieros ({', '.join(mf_cols)}) VALUES ({', '.join(['?']*len(mf_cols))})",
+                mf_vals
+            )
+            mov_fin_id = cur_v.lastrowid or None
+
+            # 4. Si es Efectivo, registrar UNA SOLA salida en movimientos_caja (sin volver a escribir movimientos_financieros!)
+            if metodo_norm == "Efectivo":
+                if not ses_id_eff:
+                    cur_v.execute("""
+                        INSERT INTO sesiones_caja (
+                            fecha_apertura, hora_apertura, usuario_apertura, monto_inicial, estado
+                        ) VALUES (?, ?, ?, 0.0, 'Abierta')
+                    """, (fecha_str, hora_str, responsable))
+                    ses_id_eff = cur_v.lastrowid
+                    cur_v.execute("""
+                        INSERT INTO movimientos_caja (
+                            sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal, referencia_id, descripcion
+                        ) VALUES (?, ?, ?, 'APERTURA', 0.0, ?, 'CAJA-01', ?, 'Apertura automática para pago de nómina')
+                    """, (ses_id_eff, fecha_str, hora_str, responsable, str(ses_id_eff)))
+
+                cur_v.execute("""
+                    INSERT OR IGNORE INTO movimientos_caja (
+                        sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal,
+                        referencia_id, descripcion, idempotency_key
+                    ) VALUES (?, ?, ?, 'EGRESO', ?, ?, 'CAJA-01', ?, ?, ?)
+                """, (ses_id_eff, fecha_str, hora_str, monto_pagado, responsable, codigo_pago, desc_mov, f"MC-{idem_key}"))
+                mov_caja_id = cur_v.lastrowid or None
+
+            sesion_caja_id = ses_id_eff
+            conn_v.commit()
+        except Exception as e_v:
+            conn_v.rollback()
+            conn_u.rollback()
+            _log_nom.error("Error contabilizando pago de nómina en ventas.db: %s", e_v)
+            return {"ok": False, "exito": False, "mensaje": f"Error al contabilizar pago en ventas.db (operación revertida): {e_v}"}
+        finally:
+            conn_v.close()
+
+        # Confirmar usuarios.db sólo cuando ventas.db ya está confirmado
+        cur_u.execute("""
+            UPDATE nomina_pagos
+            SET sesion_caja_id = ?, movimiento_caja_id = ?, movimiento_financiero_id = ?, gasto_id = ?
+            WHERE id = ?
+        """, (sesion_caja_id, mov_caja_id, mov_fin_id, gasto_id, pago_id))
         conn_u.commit()
         saldos_finales = recalcular_saldo_empleado(uid, conn_u=conn_u)
         conn_u.commit()
 
-        # Impacto en Control de Caja y Contabilidad (ventas.db) - UNA SOLA VEZ
-        mov_caja_id = None
-        mov_fin_id = None
+        # 5. Sincronización verificada con servidor FastAPI (NUNCA silenciar errores con except: pass)
+        sync_estado = "PENDIENTE"
+        sync_error = ""
+        srv_liq_id = None
+        payload_srv = {
+            "usuario_id": uid,
+            "usuario_nombre": nombre_completo_emp,
+            "tipo_operacion": tipo_op_final,
+            "monto_personalizado": monto_pagado,
+            "salario_pagado": round(sal_cubierto, 2),
+            "comisiones_pagadas": round(com_cubierta, 2),
+            "metodo_pago": metodo_norm,
+            "fecha_movimiento": fecha_str,
+            "hora_movimiento": hora_str,
+            "codigo_pago": codigo_pago,
+            "comprobante": comprobante or codigo_pago,
+            "observaciones": observaciones or f"Pago de nómina ({tipo_op_final})",
+            "idempotency_key": idem_key,
+        }
+        if periodo_inicio:
+            payload_srv["periodo_inicio"] = f"{periodo_inicio[:10]}T00:00:00"
+        if periodo_fin:
+            payload_srv["periodo_fin"] = f"{periodo_fin[:10]}T23:59:59"
 
-        conn_v = conectar_ventas_db()
-        if conn_v:
+        if sincronizar_servidor:
+            api_cli = None
             try:
-                cur_v = conn_v.cursor()
-                # Guardar también en historial_liquidaciones para compatibilidad con reportes existentes
-                cur_v.execute("""
-                    INSERT INTO historial_liquidaciones (
-                        tipo, persona_id, nombre_persona, monto, fecha, mes_anio
-                    ) VALUES ('Empleado', ?, ?, ?, ?, ?)
-                """, (uid, uname, monto_pagado, f"{fecha_str} {hora_str}", fecha_str[:7]))
+                from client.api_client import api as api_cli
+            except Exception:
+                api_cli = None
 
-                desc_mov = f"Pago de nómina ({tipo_op_final}) a {uname}"
-                if observaciones:
-                    desc_mov += f" - {observaciones}"
+            sincronizado_ok = False
+            if api_cli is not None and getattr(api_cli, "token", None):
+                try:
+                    resp = api_cli.post("/nomina/liquidaciones", json=payload_srv, timeout=7.0)
+                    if resp.status_code in (200, 201):
+                        data_srv = resp.json() if hasattr(resp, "json") else {}
+                        srv_liq_id = data_srv.get("id")
+                        sync_estado = "CONFIRMADO"
+                        sincronizado_ok = True
+                    else:
+                        det = ""
+                        try:
+                            det = resp.json().get("detail", resp.text)
+                        except Exception:
+                            det = str(resp.text)[:200]
+                        sync_error = f"HTTP {resp.status_code}: {det}"
+                        sync_estado = "PENDIENTE" if resp.status_code >= 500 or resp.status_code == 401 else "ERROR"
+                        _log_nom.warning("Fallo sincronizando pago de nómina %s al servidor (%s)", codigo_pago, sync_error)
+                except Exception as e_sync:
+                    sync_error = str(e_sync)
+                    sync_estado = "PENDIENTE"
+                    _log_nom.warning("Sin conexión al sincronizar pago de nómina %s: %s", codigo_pago, e_sync)
+            else:
+                sync_estado = "PENDIENTE"
+                sync_error = "Modo local/sin sesión de servidor activa"
 
-                if metodo_norm == "Efectivo":
-                    # Registrar en caja física (afecta efectivo esperado una sola vez y sincroniza con movimientos_financieros)
-                    mov_caja_id = registrar_movimiento_caja(
-                        tipo="EGRESO",
-                        monto=monto_pagado,
+            if not sincronizado_ok:
+                try:
+                    try:
+                        from sync_manager import sync_mgr, OP_LIQ_NOMINA
+                    except ImportError:
+                        from interface.sync_manager import sync_mgr, OP_LIQ_NOMINA
+                    sync_mgr.encolar_operacion(
+                        tipo_operacion=OP_LIQ_NOMINA,
+                        payload=payload_srv,
+                        idempotency_key=idem_key,
+                        id_local=pago_id,
                         usuario=responsable,
-                        referencia_id=codigo_pago,
-                        descripcion=desc_mov,
-                        sesion_id=sesion_caja_id,
-                        conn=conn_v,
-                        sincronizar_financiero=True
                     )
-                    cur_v.execute(
-                        "SELECT id, sesion_caja_id FROM movimientos_financieros WHERE referencia_origen = ? ORDER BY id DESC LIMIT 1",
-                        (codigo_pago,)
-                    )
-                    rf = cur_v.fetchone()
-                    if rf:
-                        mov_fin_id = rf[0]
-                        sesion_caja_id = rf[1]
-                else:
-                    # Pago por Transferencia: afecta BANCO_TRANSFERENCIA, NO afecta gaveta física
-                    activa = obtener_sesion_activa(conn=conn_v)
-                    ses_id = sesion_caja_id or (activa["id"] if activa else None)
-                    mov_fin_id = registrar_movimiento_financiero(
-                        tipo="GASTO_PAGADO",
-                        concepto=desc_mov,
-                        monto=monto_pagado,
-                        metodo_pago="Transferencia",
-                        cuenta_afectada="BANCO_TRANSFERENCIA",
-                        usuario=responsable,
-                        referencia_origen=codigo_pago,
-                        sesion_id=ses_id,
-                        observaciones=observaciones or "Pago de nómina por transferencia bancaria",
-                        conn=conn_v,
-                        sincronizar_caja=False
-                    )
-                    sesion_caja_id = ses_id
+                except Exception as e_q:
+                    _log_nom.error("Error encolando pago de nómina %s en sync_mgr: %s", codigo_pago, e_q)
 
-                conn_v.commit()
-            finally:
-                conn_v.close()
-
-        # Actualizar referencias contables en nomina_pagos
-        cur_u.execute("""
-            UPDATE nomina_pagos
-            SET sesion_caja_id = ?, movimiento_caja_id = ?, movimiento_financiero_id = ?
-            WHERE id = ?
-        """, (sesion_caja_id, mov_caja_id, mov_fin_id, pago_id))
-        conn_u.commit()
+            cur_u.execute("""
+                UPDATE nomina_pagos
+                SET sync_estado = ?, sync_error = ?, servidor_liquidacion_id = ?
+                WHERE id = ?
+            """, (sync_estado, sync_error[:300], srv_liq_id, pago_id))
+            conn_u.commit()
 
         return {
             "ok": True,
@@ -1573,7 +1798,7 @@ def registrar_pago_nomina(
             "pago_id": pago_id,
             "codigo_pago": codigo_pago,
             "usuario_id": uid,
-            "usuario": uname,
+            "usuario": nombre_completo_emp,
             "tipo_operacion": tipo_op_final,
             "tipo_pago": tipo_op_final,
             "monto_pagado": monto_pagado,
@@ -1584,9 +1809,15 @@ def registrar_pago_nomina(
             "saldo_restante": saldos_finales["saldo_pendiente"],
             "movimiento_caja_id": mov_caja_id,
             "movimiento_financiero_id": mov_fin_id,
+            "gasto_id": gasto_id,
+            "idempotency_key": idem_key,
+            "sync_estado": sync_estado,
+            "sync_error": sync_error,
+            "servidor_liquidacion_id": srv_liq_id,
             "mensaje": f"Pago de nómina ({tipo_op_final}) registrado por ${monto_pagado:,.0f} COP."
         }
     except Exception as e:
+        _log_nom.error("Error en registrar_pago_nomina: %s", e)
         return {"ok": False, "exito": False, "mensaje": str(e)}
     finally:
         conn_u.close()
@@ -2452,14 +2683,14 @@ def obtener_historial_pagos_nomina(
     except Exception:
         api_client = None
 
+    api_items: List[Dict[str, Any]] = []
     if conn is None and api_client is not None:
         try:
             resp = api_client.get("/nomina/liquidaciones", timeout=5.0)
             if resp.status_code == 200:
                 raw_liqs = resp.json()
-                items = []
                 for l in raw_liqs:
-                    f_val = str(l.get("fecha_liquidacion") or l.get("created_at") or "")[:10]
+                    f_val = str(l.get("fecha_movimiento") or l.get("fecha") or l.get("fecha_liquidacion") or l.get("created_at") or "")[:10]
                     m_a = f_val[:7] if len(f_val) >= 7 else ""
                     if fecha_especifica and f_val != fecha_especifica:
                         continue
@@ -2479,26 +2710,31 @@ def obtener_historial_pagos_nomina(
                     if usuario_id is not None and str(u_id_l) != str(usuario_id):
                         continue
 
-                    items.append({
+                    met_l = l.get("metodo_pago") or "Efectivo"
+                    cta_l = l.get("cuenta_afectada") or ("BANCO_TRANSFERENCIA" if "transf" in str(met_l).lower() else "CAJA_FISICA")
+                    api_items.append({
                         "id": l.get("id"),
+                        "servidor_liquidacion_id": l.get("id"),
+                        "codigo_pago": l.get("codigo_pago") or f"NOM-{l.get('id', 0):05d}",
                         "usuario_id": u_id_l,
-                        "usuario_nombre": l.get("usuario_nombre") or f"Empleado #{u_id_l}",
-                        "rol": l.get("rol", "Vendedor"),
+                        "usuario_nombre": l.get("nombre_persona") or l.get("usuario_nombre") or f"Empleado #{u_id_l}",
+                        "rol": l.get("rol", "Empleado"),
                         "fecha": f_val,
-                        "hora": str(l.get("created_at") or "")[11:19],
-                        "tipo_pago": "LIQUIDACION_TOTAL",
-                        "metodo_pago": l.get("metodo_pago", "Efectivo"),
-                        "cuenta_afectada": "CAJA_FISICA",
+                        "fecha_pago": f_val,
+                        "hora": str(l.get("hora_movimiento") or str(l.get("created_at") or "")[11:19]),
+                        "tipo_pago": l.get("tipo_operacion") or "LIQUIDACION_TOTAL",
+                        "tipo_operacion": l.get("tipo_operacion") or "LIQUIDACION_TOTAL",
+                        "metodo_pago": met_l,
+                        "cuenta_afectada": cta_l,
                         "mes_anio": m_a,
                         "periodo_inicio": str(l.get("periodo_inicio") or "")[:10],
                         "periodo_fin": str(l.get("periodo_fin") or "")[:10],
-                        "monto_pagado": float(l.get("total_liquidado") or l.get("monto_pagado") or 0.0),
+                        "monto_pagado": float(l.get("total_liquidado") or l.get("monto") or l.get("monto_pagado") or 0.0),
                         "saldo_restante": 0.0,
                         "responsable": "Administrador",
-                        "observaciones": l.get("observaciones") or ""
+                        "observaciones": l.get("observaciones") or "",
+                        "sync_estado": "CONFIRMADO",
                     })
-                if items or fecha_especifica or (fecha_inicio and fecha_fin):
-                    return items
         except Exception as e_api_nom:
             print(f"Aviso consultando liquidaciones de nómina vía API: {e_api_nom}")
 
@@ -2511,7 +2747,7 @@ def obtener_historial_pagos_nomina(
         conn_u = conn
 
     if not conn_u:
-        return []
+        return api_items
     try:
         conn_u.row_factory = sqlite3.Row
         cur = conn_u.cursor()
@@ -2552,7 +2788,7 @@ def obtener_historial_pagos_nomina(
             WHERE {where_sql}
             ORDER BY p.fecha_pago DESC, p.id DESC
         """, params)
-        res = []
+        local_res = []
         for r in cur.fetchall():
             d = dict(r)
             d["usuario_nombre"] = d.get("emp_nombre") or d.get("usuario_nombre") or ""
@@ -2564,8 +2800,28 @@ def obtener_historial_pagos_nomina(
             d["periodo_inicio"] = d.get("periodo", "")
             d["periodo_fin"] = ""
             d["saldo_restante"] = d.get("saldo_pendiente_despues", 0.0)
-            res.append(d)
-        return res
+            local_res.append(d)
+
+        if not api_items:
+            return local_res
+
+        # Fusionar sin duplicar (API + pagos locales pendientes/parciales/anticipos)
+        vistos_cod = {str(x.get("codigo_pago") or "").strip() for x in api_items if x.get("codigo_pago")}
+        vistos_srv_id = {int(x["servidor_liquidacion_id"]) for x in api_items if x.get("servidor_liquidacion_id")}
+        vistos_firma = {
+            (str(x.get("fecha", ""))[:10], round(float(x.get("monto_pagado") or 0.0), 2), str(x.get("usuario_nombre", "")).strip().lower())
+            for x in api_items
+        }
+        combinados = list(api_items)
+        for lr in local_res:
+            cod_l = str(lr.get("codigo_pago") or "").strip()
+            srv_l = lr.get("servidor_liquidacion_id")
+            firma_l = (str(lr.get("fecha", ""))[:10], round(float(lr.get("monto_pagado") or 0.0), 2), str(lr.get("usuario_nombre", "")).strip().lower())
+            if (cod_l and cod_l in vistos_cod) or (srv_l and int(srv_l) in vistos_srv_id) or (firma_l in vistos_firma):
+                continue
+            combinados.append(lr)
+        combinados.sort(key=lambda x: (str(x.get("fecha", "")), int(x.get("id") or 0)), reverse=True)
+        return combinados
     finally:
         if cerrar_conn and conn_u:
             conn_u.close()
