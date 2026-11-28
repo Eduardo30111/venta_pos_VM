@@ -976,11 +976,20 @@ async def registrar_dinero_de_mas(
         liq.monto_ajustado = nuevo_monto_ajustado
 
         # 2. Registrar ajuste monetario (estrictamente financiero, NUNCA toca inventario ni productos)
+        prov_target_id = liq.proveedor_id
+        prov_chk = await db.get(Proveedor, prov_target_id)
+        if not prov_chk:
+            res_prov = await db.execute(select(Proveedor).where(func.lower(Proveedor.nombre) == func.lower(liq.proveedor_nombre)))
+            prov_match = res_prov.scalars().first()
+            if prov_match:
+                prov_target_id = prov_match.id
+                liq.proveedor_id = prov_target_id
+
         ajuste = AjusteLiquidacionProveedor(
             numero_ajuste=num_ajuste,
             liquidacion_id=liq.id,
             numero_recibo=recibo,
-            proveedor_id=liq.proveedor_id,
+            proveedor_id=prov_target_id,
             proveedor_nombre=liq.proveedor_nombre,
             monto_ajuste=monto_sobrante,
             fecha_movimiento=f_mov,

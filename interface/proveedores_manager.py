@@ -3087,6 +3087,21 @@ def _aplicar_dinero_de_mas_sqlite(
     nuevo_dinero_mas = round(dinero_mas_previo + monto_sobrante_flt, 2)
     nuevo_monto_ajustado = max(0.0, round(monto_liquidado - nuevo_dinero_mas, 2))
 
+    # Asegurar que prov_id exista en la tabla proveedores para respetar la clave foránea
+    try:
+        cur.execute("SELECT id FROM proveedores WHERE id = ?", (prov_id,))
+        r_chk = cur.fetchone()
+        if not r_chk:
+            cur.execute("SELECT id FROM proveedores WHERE LOWER(nombre) = LOWER(?)", (prov_nom,))
+            r_p = cur.fetchone()
+            if r_p:
+                prov_id = r_p[0]
+                cur.execute("UPDATE liquidaciones_proveedores SET proveedor_id = ? WHERE id = ?", (prov_id, id_real))
+            else:
+                cur.execute("INSERT OR IGNORE INTO proveedores (id, nombre, saldo_acumulado, total_ventas, total_pagado, estado) VALUES (?, ?, 0.0, 0.0, 0.0, 'Activo')", (prov_id, prov_nom))
+    except Exception as e_prov_chk:
+        print(f"Aviso validando integridad de proveedor: {e_prov_chk}")
+
     # 1. Registrar en tabla ajustes_liquidaciones_proveedores
     cur.execute("""
         INSERT INTO ajustes_liquidaciones_proveedores (

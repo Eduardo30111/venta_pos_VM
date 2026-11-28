@@ -646,8 +646,8 @@ class ContabilidadApp:
         f_fondos_box = tk.Frame(content, bg=self.c_card, relief="flat", bd=0, highlightbackground=self.c_border, highlightthickness=1)
         f_fondos_box.pack(fill="x", pady=(0, 10))
 
-        f_fnd_hdr = tk.Frame(f_fondos_box, bg=self.c_card, padx=14, pady=(10, 4))
-        f_fnd_hdr.pack(fill="x")
+        f_fnd_hdr = tk.Frame(f_fondos_box, bg=self.c_card, padx=14)
+        f_fnd_hdr.pack(fill="x", pady=(10, 4))
         tk.Label(
             f_fnd_hdr,
             text="🏦 DISPONIBILIDAD FINANCIERA — 3 FONDOS INDEPENDIENTES",
