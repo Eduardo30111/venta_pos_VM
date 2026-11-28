@@ -36,6 +36,8 @@ class Liquidacion(Base):
     fecha_movimiento = Column(String, nullable=True, index=True)
     hora_movimiento = Column(String, nullable=True)
     cuenta_afectada = Column(String, nullable=True)
+    origen_fondo = Column(String, default="CAJA_FISICA", nullable=True)
+    autorizado_por = Column(String, nullable=True)
     sesion_caja_id = Column(Integer, nullable=True)
     gasto_id = Column(Integer, nullable=True)
     movimiento_financiero_id = Column(Integer, nullable=True)

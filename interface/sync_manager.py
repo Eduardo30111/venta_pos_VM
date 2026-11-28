@@ -543,6 +543,40 @@ class SyncManager:
                 es_conf = resp.status_code in (400, 403, 404, 409, 422)
                 return False, f"Servidor rechazó ajuste de saldo ({resp.status_code}): {resp.text}", es_conf
 
+            elif tipo == "TRASLADO_FONDO":
+                resp = api.post("/fondos/trasladar", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión trasladando fondos: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó traslado de fondos ({resp.status_code}): {resp.text}", es_conf
+
+            elif tipo == "ASIGNAR_FONDO":
+                resp = api.post("/fondos/asignar", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión asignando fondos: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó asignación de fondos ({resp.status_code}): {resp.text}", es_conf
+
+            elif tipo == "PAGAR_GASTO":
+                gid = payload.get("id_gasto")
+                resp = api.post(f"/gastos/{gid}/pagar", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión pagando gasto: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó pago de gasto ({resp.status_code}): {resp.text}", es_conf
+
             elif tipo == OP_MOV_INVENTARIO:
                 subtipo = payload.get("subtipo")
                 if subtipo == "COMPRA_ENTRADA":

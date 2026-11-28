@@ -200,6 +200,9 @@ def obtener_gastos_db(filtro_periodo="Todos", filtro_cat="Todas", filtro_estado=
         conn.close()
 
 
+_ULTIMO_ERROR_GASTO = ""
+
+
 def registrar_nuevo_gasto(
     concepto: str,
     valor: float,
@@ -213,11 +216,27 @@ def registrar_nuevo_gasto(
     usuario: str = "Administrador",
     fecha: str = None,
     idempotency_key: str = None,
+    origen_fondo: str = None,
+    excepcion_saldo_negativo: bool = False,
+    motivo_excepcion: str = "",
 ) -> bool:
-    """Inserta un gasto. Si es Pagado en Efectivo, descuenta de la sesión física de caja; si es Pendiente no afecta caja/banco."""
+    """Inserta un gasto. Si es Pagado, descuenta únicamente del fondo elegido; si es Pendiente no afecta ningún fondo."""
+    global _ULTIMO_ERROR_GASTO
+    _ULTIMO_ERROR_GASTO = ""
     import uuid
     import logging
     _log_g = logging.getLogger("vmpos.gastos")
+
+    try:
+        from .fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+    except ImportError:
+        from fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+
+    if estado == "Pagado":
+        cuenta_fondo, metodo_norm = normalizar_origen_fondo_cliente(origen_fondo, metodo_pago)
+    else:
+        cuenta_fondo = None
+        metodo_norm = metodo_pago
 
     idem_key = (str(idempotency_key).strip() if idempotency_key else "") or f"GASTO-{uuid.uuid4()}"
     ahora = datetime.now()
@@ -230,7 +249,10 @@ def registrar_nuevo_gasto(
         "valor": float(valor),
         "categoria": categoria,
         "clasificacion": categoria,
-        "metodo_pago": metodo_pago,
+        "metodo_pago": metodo_norm,
+        "origen_fondo": cuenta_fondo,
+        "excepcion_saldo_negativo": bool(excepcion_saldo_negativo),
+        "motivo_excepcion": motivo_excepcion or "",
         "estado": estado,
         "fecha": fecha_str,
         "hora": hora_str,
@@ -247,10 +269,16 @@ def registrar_nuevo_gasto(
         if resp.status_code in (200, 201):
             return True
         if 400 <= resp.status_code < 500:
-            _log_g.warning("Servidor rechazó gasto (HTTP %s): %s", resp.status_code, resp.text[:200])
+            try:
+                _ULTIMO_ERROR_GASTO = str(resp.json().get("detail", resp.text))
+            except Exception:
+                _ULTIMO_ERROR_GASTO = str(resp.text)[:250]
+            _log_g.warning("Servidor rechazó gasto (HTTP %s): %s", resp.status_code, _ULTIMO_ERROR_GASTO)
             return False
     except Exception as e_api:
         _log_g.warning("Sin conexión al servidor registrando gasto, usando cola local SQLite: %s", e_api)
+
+    metodo_pago = metodo_norm
 
     conn = conectar_sqlite()
     if not conn:
@@ -652,24 +680,57 @@ def iniciar_gastos(parent_pid="", parent=None):
 
             est = m_est_var.get()
             venc = venc_entry.get().strip() if est == "Pendiente" else ""
+            met_elegido = m_met_var.get()
+            origen_elegido = None
+            exc_neg = False
+            mot_exc = ""
+            comp_val = comp_entry.get().strip()
+
+            # Regla: Si el gasto es Pagado, exigir selección de origen del dinero mostrando saldos en vivo.
+            # Si es Pendiente, NO abre selector ni descuenta de ningún fondo.
+            if est == "Pagado":
+                try:
+                    from .selector_fondo_dialog import solicitar_origen_dinero
+                except ImportError:
+                    from selector_fondo_dialog import solicitar_origen_dinero
+                sel_f = solicitar_origen_dinero(
+                    modal,
+                    titulo="Origen del Dinero — Registrar Gasto",
+                    concepto=conc,
+                    monto=monto,
+                    referencia_default=comp_val,
+                )
+                if not sel_f:
+                    return
+                origen_elegido = sel_f["origen_fondo"]
+                met_elegido = sel_f["metodo_pago"]
+                exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
+                mot_exc = sel_f.get("motivo_excepcion", "")
+                if sel_f.get("referencia"):
+                    comp_val = sel_f["referencia"]
 
             ok = registrar_nuevo_gasto(
                 concepto=conc,
                 valor=monto,
                 categoria=m_cat_var.get(),
-                metodo_pago=m_met_var.get(),
+                metodo_pago=met_elegido,
                 estado=est,
                 fecha_vencimiento=venc,
                 proveedor=prov_entry.get().strip(),
-                comprobante=comp_entry.get().strip(),
-                observaciones=obs_entry.get().strip()
+                comprobante=comp_val,
+                observaciones=obs_entry.get().strip(),
+                origen_fondo=origen_elegido,
+                excepcion_saldo_negativo=exc_neg,
+                motivo_excepcion=mot_exc,
             )
             if ok:
                 modal.destroy()
                 recargar_todo()
-                messagebox.showinfo("Éxito", f"Gasto registrado exitosamente:\n\n{conc} - ${monto:,.0f} ({est})")
+                origen_txt = f"\nFondo: {origen_elegido}" if origen_elegido else "\n(Obligación pendiente — sin salida de fondos)"
+                messagebox.showinfo("Éxito", f"Gasto registrado exitosamente:\n\n{conc} - ${monto:,.0f} ({est}){origen_txt}")
             else:
-                messagebox.showerror("Error", "No se pudo registrar el gasto en la base de datos.", parent=modal)
+                det_err = _ULTIMO_ERROR_GASTO or "No se pudo registrar el gasto en la base de datos."
+                messagebox.showerror("No se pudo registrar el gasto", det_err, parent=modal)
 
         btn_box = tk.Frame(box, bg=t_mod["bg_surface"])
         btn_box.grid(row=9, column=0, columnspan=2, pady=(15, 0), sticky="ew")
@@ -715,52 +776,41 @@ def iniciar_gastos(parent_pid="", parent=None):
             messagebox.showwarning("Gasto Anulado", f"El gasto #{g_id} está anulado.")
             return
 
-        # Modal de confirmación de pago
-        p_modal = tk.Toplevel(ventana)
-        p_modal.title(f"💰 Liquidar Gasto #{g_id}")
-        t_pmod = aplicar_tema(p_modal)
-        calcular_geometria_segura(p_modal, 450, 320, modal_padre=ventana)
-        p_modal.configure(bg=t_pmod["bg_app"])
-        p_modal.transient(ventana)
-        p_modal.grab_set()
+        # Selector obligatorio de origen del dinero (Caja física / Fondo de ganancias operativas / Banco)
+        try:
+            from .selector_fondo_dialog import solicitar_origen_dinero
+        except ImportError:
+            from selector_fondo_dialog import solicitar_origen_dinero
 
-        tk.Label(p_modal, text=f"💰 LIQUIDAR PAGO DE GASTO #{g_id}", font=("Segoe UI", 12, "bold"), bg=t_pmod["bg_app"], fg=t_pmod["primary"]).pack(pady=12)
-        p_box = tk.Frame(p_modal, bg=t_pmod["bg_surface"], padx=20, pady=15, relief="solid", bd=1, highlightbackground=t_pmod["border"], highlightthickness=1)
-        p_box.pack(fill="both", expand=True, padx=20, pady=(0, 15))
+        sel_f = solicitar_origen_dinero(
+            ventana,
+            titulo=f"Origen del Dinero — Pagar Gasto #{g_id}",
+            concepto=f"Gasto #{g_id}: {concepto}",
+            monto=valor,
+        )
+        if not sel_f:
+            return
 
-        tk.Label(p_box, text=f"Concepto: {concepto}", font=("Segoe UI", 10, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["text_primary"]).pack(anchor="w", pady=2)
-        tk.Label(p_box, text=f"Monto a Pagar: ${valor:,.0f}", font=("Segoe UI", 12, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["danger"]).pack(anchor="w", pady=4)
-
-        tk.Label(p_box, text="Medio con que se cancela:", font=("Segoe UI", 9, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["text_primary"]).pack(anchor="w", pady=(8, 2))
-        p_met_var = tk.StringVar(value=met_act or "Efectivo")
-        p_cb = ttk.Combobox(p_box, textvariable=p_met_var, values=["Efectivo", "Transferencia", "Otra cuenta"], state="readonly", width=25)
-        p_cb.pack(anchor="w", pady=2)
-
-        tk.Label(p_box, text="N° Comprobante / Soporte:", font=("Segoe UI", 9, "bold"), bg=t_pmod["bg_surface"], fg=t_pmod["text_primary"]).pack(anchor="w", pady=(8, 2))
-        p_comp = tk.Entry(p_box, font=("Segoe UI", 10), width=30, bg=t_pmod["input_bg"], fg=t_pmod["input_fg"])
-        p_comp.pack(anchor="w", pady=2)
-
-        def ejecutar_pago():
-            try:
-                res = pagar_gasto(
-                    id_gasto=g_id,
-                    metodo_pago=p_met_var.get(),
-                    usuario="Administrador",
-                    comprobante=p_comp.get().strip()
-                )
-                p_modal.destroy()
-                recargar_todo()
-                msg = f"Gasto #{g_id} liquidado como PAGADO.\n\nMedio: {res['metodo_pago']}\nMonto: ${res['monto']:,.0f}"
-                if res.get("movimiento_caja_id"):
-                    msg += "\n\n💵 Se generó EGRESO en la caja física activa."
-                messagebox.showinfo("Gasto Liquidado", msg)
-            except Exception as e:
-                messagebox.showerror("Error", f"Error liquidando gasto: {e}", parent=p_modal)
-
-        p_btns = tk.Frame(p_box, bg=t_pmod["bg_surface"])
-        p_btns.pack(fill="x", pady=(15, 0))
-        crear_boton(p_btns, text="❌ Cancelar", command=p_modal.destroy, bg=t_pmod["btn_secondary_bg"], fg=t_pmod["btn_secondary_fg"]).pack(side="left")
-        crear_boton(p_btns, text="✅ Confirmar Pago", command=ejecutar_pago, bg=t_pmod["success"], fg="white").pack(side="right")
+        try:
+            res = pagar_gasto(
+                id_gasto=g_id,
+                metodo_pago=sel_f["metodo_pago"],
+                usuario="Administrador",
+                comprobante=sel_f.get("referencia", ""),
+                origen_fondo=sel_f["origen_fondo"],
+                excepcion_saldo_negativo=bool(sel_f.get("excepcion_saldo_negativo", False)),
+                motivo_excepcion=sel_f.get("motivo_excepcion", ""),
+            )
+            recargar_todo()
+            msg = (
+                f"Gasto #{g_id} liquidado como PAGADO.\n\n"
+                f"• Fondo debitado: {sel_f['nombre_fondo']}\n"
+                f"• Medio: {res.get('metodo_pago', sel_f['metodo_pago'])}\n"
+                f"• Monto: ${float(res.get('monto', valor)):,.0f} COP"
+            )
+            messagebox.showinfo("Gasto Liquidado", msg)
+        except Exception as e:
+            messagebox.showerror("Error liquidando gasto", str(e))
 
     def anular_gasto():
         item = tree_gastos.focus()

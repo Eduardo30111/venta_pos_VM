@@ -167,6 +167,8 @@ $PYTHON_BIN -m PyInstaller \
     --hidden-import="interface.backup_manager" \
     --hidden-import="interface.sync_manager" \
     --hidden-import="interface.reconciliacion_financiera" \
+    --hidden-import="interface.fondos_manager" \
+    --hidden-import="interface.selector_fondo_dialog" \
     interface/inicio_sesion.py
 
 # Limpiar cualquier logo/secreto/DB accidental dentro del bundle antes de empaquetar

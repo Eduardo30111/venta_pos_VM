@@ -168,7 +168,8 @@ class TestSeguridadRBACyAuditoria(unittest.TestCase):
                 self.assertEqual(res_login.status_code, 200)
                 headers = {"Authorization": f"Bearer {res_login.json()['access_token']}"}
 
-                # Registrar un gasto
+                # Abrir caja con saldo suficiente y registrar un gasto
+                await client.post("/caja/abrir", json={"monto_inicial": 500000.0, "terminal_id": 1}, headers=headers)
                 payload_gasto = {
                     "categoria": "Servicios",
                     "concepto": "Pago de Internet Fibra Óptica Auditoría",

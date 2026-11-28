@@ -355,16 +355,9 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                     detail="El empleado no tiene comisiones ni salarios pendientes por liquidar.",
                 )
 
-            m_raw = (liq.metodo_pago or "Efectivo").strip().lower()
-            if m_raw in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr", "transferencia bancaria"):
-                metodo = "Transferencia"
-                cuenta_af = "BANCO_TRANSFERENCIA"
-            elif m_raw in ("otra cuenta", "otro", "otra", "cheque", "tarjeta"):
-                metodo = "Otra cuenta"
-                cuenta_af = "OTRA_CUENTA"
-            else:
-                metodo = "Efectivo"
-                cuenta_af = "CAJA_FISICA"
+            from ..services.fondos_service import FondosService
+            estado_sol = str(getattr(liq, "estado_pago", None) or "Liquidado").strip().capitalize()
+            es_obligacion_pendiente = (estado_sol == "Pendiente")
 
             ahora = datetime.now()
             f_mov = (getattr(liq, "fecha_movimiento", None) or "").strip()[:10] or ahora.strftime("%Y-%m-%d")
@@ -372,6 +365,28 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
             f_reg = ahora.strftime("%Y-%m-%d %H:%M:%S")
             u_admin_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
             cod_pago = (getattr(liq, "codigo_pago", None) or "").strip() or None
+
+            if es_obligacion_pendiente:
+                # REGLA: Obligación pendiente de nómina NO descuenta ningún fondo ni registra salida de dinero
+                metodo = "Pendiente"
+                cuenta_af = "NINGUNA"
+                origen_f_val = None
+            else:
+                cuenta_af, metodo = FondosService.normalizar_origen_fondo(
+                    getattr(liq, "origen_fondo", None),
+                    liq.metodo_pago,
+                )
+                origen_f_val = cuenta_af
+                # Validar saldo suficiente ANTES de crear la liquidación o modificar comisiones/asistencias
+                await FondosService.validar_saldo_suficiente(
+                    db=db,
+                    codigo_fondo=cuenta_af,
+                    monto=total_liq,
+                    excepcion_saldo_negativo=bool(getattr(liq, "excepcion_saldo_negativo", False)),
+                    es_admin=is_admin_role(current_user),
+                    autorizado_por=u_admin_nom if getattr(liq, "excepcion_saldo_negativo", False) else None,
+                    motivo_excepcion=getattr(liq, "motivo_excepcion", None) or liq.observaciones,
+                )
 
             # 3. Liquidacion
             liquidacion = Liquidacion(
@@ -388,8 +403,10 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                 fecha_movimiento=f_mov,
                 hora_movimiento=h_mov,
                 cuenta_afectada=cuenta_af,
-                sesion_caja_id=liq.sesion_caja_id,
-                estado="Liquidado",
+                origen_fondo=origen_f_val,
+                autorizado_por=u_admin_nom if getattr(liq, "excepcion_saldo_negativo", False) else None,
+                sesion_caja_id=liq.sesion_caja_id if not es_obligacion_pendiente else None,
+                estado="Pendiente" if es_obligacion_pendiente else "Liquidado",
                 liquidado_por=current_user.id,
                 observaciones=liq.observaciones,
                 idempotency_key=idem_clean,
@@ -401,84 +418,121 @@ async def create_liquidacion(liq: LiquidacionCreate, db: AsyncSession = Depends(
                 liquidacion.codigo_pago = f"NOM-{liquidacion.id:05d}"
             ref_pago = liquidacion.codigo_pago
 
-            # 4. Marcar comisiones y asistencias como liquidadas (total o FIFO hasta cubrir monto_personalizado)
-            if not es_pago_explicito or total_liq >= (total_pendiente_srv - 0.01):
-                for c in comisiones:
-                    c.estado = 'Liquidada'
-                    c.liquidacion_id = liquidacion.id
-                for a in asistencias:
-                    a.liquidacion_id = liquidacion.id
-            else:
-                rem = total_liq
-                for a in asistencias:
-                    v_a = float(a.salario_generado or 0.0)
-                    if rem >= v_a - 0.01:
-                        a.liquidacion_id = liquidacion.id
-                        rem = round(rem - v_a, 2)
-                for c in comisiones:
-                    v_c = float(c.monto_comision or 0.0)
-                    if rem >= v_c - 0.01:
+            # 4. Marcar comisiones y asistencias SOLO si se liquidó (si es Pendiente, quedan pendientes de pago)
+            if not es_obligacion_pendiente:
+                if not es_pago_explicito or total_liq >= (total_pendiente_srv - 0.01):
+                    for c in comisiones:
                         c.estado = 'Liquidada'
                         c.liquidacion_id = liquidacion.id
-                        rem = round(rem - v_c, 2)
+                    for a in asistencias:
+                        a.liquidacion_id = liquidacion.id
+                else:
+                    rem = total_liq
+                    for a in asistencias:
+                        v_a = float(a.salario_generado or 0.0)
+                        if rem >= v_a - 0.01:
+                            a.liquidacion_id = liquidacion.id
+                            rem = round(rem - v_a, 2)
+                    for c in comisiones:
+                        v_c = float(c.monto_comision or 0.0)
+                        if rem >= v_c - 0.01:
+                            c.estado = 'Liquidada'
+                            c.liquidacion_id = liquidacion.id
+                            rem = round(rem - v_c, 2)
 
-            # 5. Limpiar solicitud de liquidación del usuario
-            target_user.solicitud_liquidacion = None
+                # 5. Limpiar solicitud de liquidación del usuario
+                target_user.solicitud_liquidacion = None
 
-            # 6. Registrar salida real de dinero en Caja Física, Banco Transferencia u Otra Cuenta
-            idem_base = idem_clean or f"NOMINA-{liquidacion.id}"
-            mf = await CajaService.registrar_movimiento_financiero(
-                db=db,
-                tipo="PAGO_NOMINA",
-                categoria="Nomina",
-                naturaleza="EGRESO",
-                origen_modulo="NOMINA",
-                concepto=f"Pago Nómina ({tipo_op}) {ref_pago} - {nombre_emp}",
-                monto=total_liq,
-                metodo_pago=metodo,
-                cuenta_afectada=cuenta_af,
-                usuario=u_admin_nom,
-                referencia_origen=ref_pago,
-                entidad_origen_id=str(liquidacion.id),
-                tercero_nombre=nombre_emp,
-                sesion_id=liq.sesion_caja_id,
-                observaciones=liq.observaciones or f"Comisiones: {com_liq:,.0f} | Salarios: {sal_liq:,.0f}",
-                sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
-                fecha_str=f_mov,
-                hora_str=h_mov,
-                idempotency_key=f"MF-{idem_base}",
-            )
+                # 6. Registrar salida real de dinero desde el fondo elegido (CAJA_FISICA / FONDO_GANANCIAS / BANCO)
+                idem_base = idem_clean or f"NOMINA-{liquidacion.id}"
+                mf = await CajaService.registrar_movimiento_financiero(
+                    db=db,
+                    tipo="PAGO_NOMINA",
+                    categoria="Nomina",
+                    naturaleza="EGRESO",
+                    origen_modulo="NOMINA",
+                    concepto=f"Pago Nómina ({tipo_op}) {ref_pago} - {nombre_emp}",
+                    monto=total_liq,
+                    metodo_pago=metodo,
+                    cuenta_afectada=cuenta_af,
+                    usuario=u_admin_nom,
+                    referencia_origen=ref_pago,
+                    entidad_origen_id=str(liquidacion.id),
+                    tercero_nombre=nombre_emp,
+                    sesion_id=liq.sesion_caja_id,
+                    observaciones=liq.observaciones or f"Comisiones: {com_liq:,.0f} | Salarios: {sal_liq:,.0f}",
+                    sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
+                    fecha_str=f_mov,
+                    hora_str=h_mov,
+                    idempotency_key=f"MF-{idem_base}",
+                    validar_saldo=False,  # Ya validado arriba con lock
+                    excepcion_saldo_negativo=bool(getattr(liq, "excepcion_saldo_negativo", False)),
+                    es_admin=is_admin_role(current_user),
+                    autorizado_por=u_admin_nom if getattr(liq, "excepcion_saldo_negativo", False) else None,
+                    motivo_excepcion=getattr(liq, "motivo_excepcion", None),
+                )
 
-            # 7. Registro vinculado en tabla Gasto (tipo='Liquidacion_Nomina' para Control de Gastos sin doble conteo en P&G)
-            gasto = Gasto(
-                concepto=f"Pago Nómina ({tipo_op}) - {nombre_emp}",
-                categoria="Nomina",
-                clasificacion="Gasto de Personal",
-                descripcion=f"Comisiones: ${com_liq:,.0f} | Salario: ${sal_liq:,.0f}",
-                valor=total_liq,
-                fecha=f_mov,
-                hora=h_mov,
-                fecha_pago=f"{f_mov} {h_mov}",
-                fecha_registro=f_reg,
-                metodo_pago=metodo,
-                estado="Pagado",
-                tipo="Liquidacion_Nomina",
-                origen_modulo="NOMINA",
-                proveedor=nombre_emp,
-                comprobante=(getattr(liq, "comprobante", None) or ref_pago),
-                referencia_id=liquidacion.id,
-                usuario_id=current_user.id,
-                usuario_nombre=u_admin_nom,
-                sesion_caja_id=mf.sesion_caja_id,
-                observacion=liq.observaciones or "",
-                idempotency_key=f"GASTO-{idem_base}",
-            )
-            db.add(gasto)
-            await db.flush()
+                # 7. Registro vinculado en tabla Gasto (tipo='Liquidacion_Nomina' para Control de Gastos sin doble conteo en P&G)
+                gasto = Gasto(
+                    concepto=f"Pago Nómina ({tipo_op}) - {nombre_emp}",
+                    categoria="Nomina",
+                    clasificacion="Gasto de Personal",
+                    descripcion=f"Comisiones: ${com_liq:,.0f} | Salario: ${sal_liq:,.0f}",
+                    valor=total_liq,
+                    fecha=f_mov,
+                    hora=h_mov,
+                    fecha_pago=f"{f_mov} {h_mov}",
+                    fecha_registro=f_reg,
+                    metodo_pago=metodo,
+                    estado="Pagado",
+                    tipo="Liquidacion_Nomina",
+                    origen_modulo="NOMINA",
+                    origen_fondo=cuenta_af,
+                    autorizado_por=u_admin_nom if getattr(liq, "excepcion_saldo_negativo", False) else None,
+                    proveedor=nombre_emp,
+                    comprobante=(getattr(liq, "comprobante", None) or ref_pago),
+                    referencia_id=liquidacion.id,
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_admin_nom,
+                    sesion_caja_id=mf.sesion_caja_id,
+                    observacion=liq.observaciones or "",
+                    idempotency_key=f"GASTO-{idem_base}",
+                )
+                db.add(gasto)
+                await db.flush()
 
-            liquidacion.sesion_caja_id = mf.sesion_caja_id
-            liquidacion.movimiento_financiero_id = mf.id
-            liquidacion.gasto_id = gasto.id
+                liquidacion.sesion_caja_id = mf.sesion_caja_id
+                liquidacion.movimiento_financiero_id = mf.id
+                liquidacion.gasto_id = gasto.id
+            else:
+                # Obligación pendiente: crear gasto en estado Pendiente para trazabilidad sin tocar fondos
+                idem_base = idem_clean or f"NOMINA-{liquidacion.id}"
+                gasto_pend = Gasto(
+                    concepto=f"Obligación Nómina Pendiente ({tipo_op}) - {nombre_emp}",
+                    categoria="Nomina",
+                    clasificacion="Gasto de Personal",
+                    descripcion=f"Comisiones: ${com_liq:,.0f} | Salario: ${sal_liq:,.0f} (Pendiente de pago)",
+                    valor=total_liq,
+                    fecha=f_mov,
+                    hora=h_mov,
+                    fecha_pago=None,
+                    fecha_registro=f_reg,
+                    metodo_pago="Pendiente",
+                    estado="Pendiente",
+                    tipo="Liquidacion_Nomina",
+                    origen_modulo="NOMINA",
+                    origen_fondo=None,
+                    proveedor=nombre_emp,
+                    comprobante=(getattr(liq, "comprobante", None) or ref_pago),
+                    referencia_id=liquidacion.id,
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_admin_nom,
+                    observacion=liq.observaciones or "Obligación registrada como pendiente",
+                    idempotency_key=f"GASTO-{idem_base}",
+                )
+                db.add(gasto_pend)
+                await db.flush()
+                liquidacion.gasto_id = gasto_pend.id
 
             await log_audit(
                 db=db,
@@ -649,6 +703,224 @@ async def list_historial_proveedores(mes_anio: Optional[str] = None, db: AsyncSe
             "concepto": g.concepto
         })
     return historial
+
+@router.post("/liquidaciones/{liq_id}/pagar")
+async def pagar_liquidacion_nomina_pendiente(
+    liq_id: int,
+    payload: Optional[dict] = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+):
+    """Liquida y paga una obligación de nómina previamente registrada en estado Pendiente desde el fondo seleccionado."""
+    from ..services.fondos_service import FondosService
+    data = payload or {}
+    async with _LIQ_NOMINA_LOCK:
+        res_l = await db.execute(select(Liquidacion).with_for_update().where(Liquidacion.id == liq_id))
+        liq = res_l.scalars().first()
+        if not liq:
+            raise HTTPException(status_code=404, detail=f"No existe la liquidación #{liq_id}.")
+        if liq.estado == "Liquidado":
+            raise HTTPException(status_code=400, detail=f"La liquidación #{liq_id} ya fue pagada.")
+        if liq.estado == "Anulado":
+            raise HTTPException(status_code=400, detail=f"La liquidación #{liq_id} está anulada.")
+
+        total_liq = round(float(liq.total_liquidado or 0.0), 2)
+        cuenta_af, metodo = FondosService.normalizar_origen_fondo(
+            data.get("origen_fondo"),
+            data.get("metodo_pago") or "Efectivo",
+        )
+        u_admin_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+        exc_neg = bool(data.get("excepcion_saldo_negativo", False))
+        mot_exc = data.get("motivo_excepcion")
+
+        await FondosService.validar_saldo_suficiente(
+            db=db,
+            codigo_fondo=cuenta_af,
+            monto=total_liq,
+            excepcion_saldo_negativo=exc_neg,
+            es_admin=is_admin_role(current_user),
+            autorizado_por=u_admin_nom if exc_neg else None,
+            motivo_excepcion=mot_exc,
+        )
+
+        usr_res = await db.execute(select(Usuario).where(Usuario.id == liq.usuario_id))
+        target_user = usr_res.scalars().first()
+        nombre_emp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() if target_user else f"Usuario {liq.usuario_id}"
+
+        ahora = datetime.now()
+        f_mov = str(data.get("fecha_movimiento") or liq.fecha_movimiento or ahora.strftime("%Y-%m-%d"))[:10]
+        h_mov = str(data.get("hora_movimiento") or liq.hora_movimiento or ahora.strftime("%H:%M:%S"))[:8]
+        ref_pago = liq.codigo_pago or f"NOM-{liq.id:05d}"
+
+        mf = await CajaService.registrar_movimiento_financiero(
+            db=db,
+            tipo="PAGO_NOMINA",
+            categoria="Nomina",
+            naturaleza="EGRESO",
+            origen_modulo="NOMINA",
+            concepto=f"Pago Nómina {ref_pago} - {nombre_emp}",
+            monto=total_liq,
+            metodo_pago=metodo,
+            cuenta_afectada=cuenta_af,
+            usuario=u_admin_nom,
+            referencia_origen=ref_pago,
+            entidad_origen_id=str(liq.id),
+            tercero_nombre=nombre_emp,
+            sesion_id=data.get("sesion_caja_id"),
+            observaciones=str(data.get("observaciones") or liq.observaciones or ""),
+            sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
+            fecha_str=f_mov,
+            hora_str=h_mov,
+            idempotency_key=str(data.get("idempotency_key") or f"MF-PAGAR-NOM-{liq.id}"),
+            validar_saldo=False,
+            excepcion_saldo_negativo=exc_neg,
+            es_admin=is_admin_role(current_user),
+            autorizado_por=u_admin_nom if exc_neg else None,
+            motivo_excepcion=mot_exc,
+        )
+
+        liq.estado = "Liquidado"
+        liq.metodo_pago = metodo
+        liq.cuenta_afectada = cuenta_af
+        liq.origen_fondo = cuenta_af
+        liq.fecha_movimiento = f_mov
+        liq.hora_movimiento = h_mov
+        liq.sesion_caja_id = mf.sesion_caja_id
+        liq.movimiento_financiero_id = mf.id
+        if exc_neg:
+            liq.autorizado_por = u_admin_nom
+
+        if liq.gasto_id:
+            res_g = await db.execute(select(Gasto).where(Gasto.id == liq.gasto_id))
+            g = res_g.scalars().first()
+            if g:
+                g.estado = "Pagado"
+                g.metodo_pago = metodo
+                g.origen_fondo = cuenta_af
+                g.fecha_pago = f"{f_mov} {h_mov}"
+                g.sesion_caja_id = mf.sesion_caja_id
+
+        await log_audit(
+            db=db,
+            modulo="NOMINA",
+            accion="PAGAR_LIQUIDACION_PENDIENTE",
+            entidad_id=liq.id,
+            usuario_id=current_user.id,
+            usuario_nombre=u_admin_nom,
+            valor_nuevo={"liquidacion_id": liq.id, "monto": total_liq, "origen_fondo": cuenta_af, "metodo_pago": metodo},
+            auto_commit=False,
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "liquidacion_id": liq.id,
+            "codigo_pago": ref_pago,
+            "estado": "Liquidado",
+            "monto": total_liq,
+            "origen_fondo": cuenta_af,
+            "metodo_pago": metodo,
+            "movimiento_financiero_id": mf.id,
+        }
+
+
+@router.post("/liquidaciones/{liq_id}/revertir")
+async def revertir_liquidacion_nomina(
+    liq_id: int,
+    payload: Optional[dict] = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+):
+    """Anula/revierte una liquidación de nómina mediante contra-asiento auditable restituyendo el fondo original."""
+    from ..models.caja import MovimientoFondo, MovimientoFinanciero
+    from ..services.fondos_service import FondosService
+
+    data = payload or {}
+    motivo = str(data.get("motivo") or "").strip()
+    if len(motivo) < 5:
+        raise HTTPException(status_code=400, detail="Debe indicar un motivo detallado para revertir la liquidación (mínimo 5 caracteres).")
+
+    async with _LIQ_NOMINA_LOCK:
+        res_l = await db.execute(select(Liquidacion).with_for_update().where(Liquidacion.id == liq_id))
+        liq = res_l.scalars().first()
+        if not liq:
+            raise HTTPException(status_code=404, detail=f"No existe la liquidación #{liq_id}.")
+        if liq.estado == "Anulado":
+            raise HTTPException(status_code=400, detail=f"La liquidación #{liq_id} ya fue anulada/revertida.")
+
+        u_admin_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+        estaba_pagada = (liq.estado == "Liquidado")
+        liq.estado = "Anulado"
+        liq.observaciones = f"{liq.observaciones or ''} | Revertida: {motivo}".strip(" |")
+
+        # Reabrir comisiones y asistencias asociadas
+        res_coms = await db.execute(select(Comision).where(Comision.liquidacion_id == liq.id))
+        for c in res_coms.scalars().all():
+            c.estado = "Pendiente"
+            c.liquidacion_id = None
+        res_asist = await db.execute(select(Asistencia).where(Asistencia.liquidacion_id == liq.id))
+        for a in res_asist.scalars().all():
+            a.liquidacion_id = None
+
+        # Anular gasto vinculado
+        if liq.gasto_id:
+            res_g = await db.execute(select(Gasto).where(Gasto.id == liq.gasto_id))
+            g = res_g.scalars().first()
+            if g:
+                g.estado = "Anulado"
+                g.observacion = f"{g.observacion or ''} | Revertida: {motivo}".strip(" |")
+
+        reverso_info = None
+        if estaba_pagada:
+            ref_pago = liq.codigo_pago or f"NOM-{liq.id:05d}"
+            # Buscar movimiento de fondo original para revertirlo auditadamente
+            res_mfnd = await db.execute(
+                select(MovimientoFondo).where(
+                    MovimientoFondo.modulo_origen == "NOMINA",
+                    MovimientoFondo.estado == "Aplicado",
+                    (MovimientoFondo.referencia_documento == ref_pago) | (MovimientoFondo.entidad_origen_id == str(liq.id)),
+                ).order_by(MovimientoFondo.id.desc())
+            )
+            mfnd = res_mfnd.scalars().first()
+            if mfnd:
+                reverso_info = await FondosService.revertir_movimiento_fondo(
+                    db=db,
+                    movimiento_id=mfnd.id,
+                    motivo=f"Reverso liquidación nómina {ref_pago}: {motivo}",
+                    usuario=u_admin_nom,
+                    autorizado_por=u_admin_nom,
+                )
+            if liq.movimiento_financiero_id:
+                res_mf = await db.execute(select(MovimientoFinanciero).where(MovimientoFinanciero.id == liq.movimiento_financiero_id))
+                mf_orig = res_mf.scalars().first()
+                if mf_orig:
+                    mf_orig.estado = "Anulado"
+
+        await log_audit(
+            db=db,
+            modulo="NOMINA",
+            accion="REVERTIR_LIQUIDACION",
+            entidad_id=liq.id,
+            usuario_id=current_user.id,
+            usuario_nombre=u_admin_nom,
+            valor_nuevo={
+                "liquidacion_id": liq.id,
+                "monto": float(liq.total_liquidado or 0.0),
+                "origen_fondo": liq.origen_fondo or liq.cuenta_afectada,
+                "motivo": motivo,
+                "reverso_fondo_id": reverso_info.get("reverso_id") if reverso_info else None,
+            },
+            auto_commit=False,
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "liquidacion_id": liq.id,
+            "estado": "Anulado",
+            "autorizado_por": u_admin_nom,
+            "motivo": motivo,
+            "reverso_fondo": reverso_info,
+        }
+
 
 @router.post("/proveedores/{id}/liquidar")
 async def liquidar_proveedor_nomina_proxy(

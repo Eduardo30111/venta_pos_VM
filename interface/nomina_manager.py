@@ -1358,18 +1358,17 @@ def registrar_pago_nomina(
     permitir_caja_cerrada: bool = True,
     idempotency_key: Optional[str] = None,
     sincronizar_servidor: bool = True,
+    origen_fondo: Optional[str] = None,
+    estado_pago: str = "Liquidado",
+    excepcion_saldo_negativo: bool = False,
+    motivo_excepcion: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Evento B (Integración Financiera Única): Registra un pago de nómina (liquidación total, pago parcial o anticipo).
-    - Guarda en `usuarios.db:nomina_pagos` con `idempotency_key` único y actualiza `nomina_devengos` (FIFO).
-    - Guarda el gasto de personal en `ventas.db:gastos` (`tipo='Liquidacion_Nomina'`, `categoria='Nomina'`)
-      para que aparezca automáticamente en Control de Gastos sin duplicar costos en P&G.
-    - Registra UNA SOLA salida financiera en `movimientos_financieros` (`tipo='PAGO_NOMINA'`, `origen_modulo='NOMINA'`).
-    - Si `metodo_pago == 'Efectivo'`: registra UNA SOLA salida en `movimientos_caja` (`tipo='EGRESO'`).
-    - Si `metodo_pago == 'Transferencia'`: afecta `BANCO_TRANSFERENCIA`, CERO impacto en gaveta física.
-    - Si `metodo_pago == 'Otra cuenta'`: afecta `OTRA_CUENTA`, CERO impacto en caja/banco.
-    - Sincroniza de forma verificada con FastAPI (`POST /nomina/liquidaciones`) o encola `OP_LIQ_NOMINA`
-      con estado `PENDIENTE` para reconexión segura sin perder ni duplicar pagos.
+    Evento B (Integración Financiera Única con Control de Fondos):
+    Registra un pago de nómina (liquidación total, pago parcial o anticipo) o una obligación pendiente.
+    - Si `estado_pago == 'Pendiente'`: registra la obligación sin descontar ningún fondo ni tocar caja/banco.
+    - Si `estado_pago == 'Liquidado'`: descuenta EXCLUSIVAMENTE del fondo elegido
+      (`CAJA_FISICA`, `FONDO_GANANCIAS` o `BANCO_TRANSFERENCIA` / cuenta bancaria).
     """
     import uuid
     import logging
@@ -1381,23 +1380,25 @@ def registrar_pago_nomina(
         return {"ok": False, "exito": False, "mensaje": "El monto a pagar debe ser mayor a cero."}
 
     tipo_op_solicitado = tipo_pago or tipo_operacion or "LIQUIDACION_TOTAL"
-    m_low = str(metodo_pago or "Efectivo").strip().lower()
-    if m_low in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr", "transferencia bancaria") or "transf" in m_low:
-        metodo_norm = "Transferencia"
-        cuenta_afectada = "BANCO_TRANSFERENCIA"
-    elif m_low in ("otra cuenta", "otro", "otra", "cheque", "tarjeta"):
-        metodo_norm = "Otra cuenta"
-        cuenta_afectada = "OTRA_CUENTA"
+    es_pendiente = str(estado_pago or "Liquidado").strip().lower() == "pendiente"
+
+    try:
+        from .fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+    except ImportError:
+        from fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+
+    if es_pendiente:
+        cuenta_afectada = "NINGUNA"
+        metodo_norm = "Pendiente"
     else:
-        metodo_norm = "Efectivo"
-        cuenta_afectada = "CAJA_FISICA"
+        cuenta_afectada, metodo_norm = normalizar_origen_fondo_cliente(origen_fondo, metodo_pago)
 
     try:
         from caja_manager import registrar_movimiento_caja, registrar_movimiento_financiero, obtener_sesion_activa
     except ImportError:
         from interface.caja_manager import registrar_movimiento_caja, registrar_movimiento_financiero, obtener_sesion_activa
 
-    if metodo_norm == "Efectivo" and not permitir_caja_cerrada:
+    if (not es_pendiente) and cuenta_afectada == "CAJA_FISICA" and not permitir_caja_cerrada:
         conn_check = conectar_ventas_db()
         if conn_check:
             try:
@@ -1663,34 +1664,55 @@ def registrar_pago_nomina(
                     mf_cols.append(extra_c)
                     mf_vals.append(extra_v)
 
-            cur_v.execute(
-                f"INSERT OR IGNORE INTO movimientos_financieros ({', '.join(mf_cols)}) VALUES ({', '.join(['?']*len(mf_cols))})",
-                mf_vals
-            )
-            mov_fin_id = cur_v.lastrowid or None
+            if not es_pendiente:
+                # Actualizar fondo independiente local (solo el fondo elegido)
+                try:
+                    aplicar_movimiento_fondo_local(
+                        conn_v,
+                        codigo_fondo=cuenta_afectada,
+                        direccion="SALIDA",
+                        monto=monto_pagado,
+                        tipo_movimiento="PAGO_NOMINA",
+                        concepto=desc_mov,
+                        modulo_origen="NOMINA",
+                        usuario=responsable,
+                        referencia_documento=codigo_pago,
+                        motivo=motivo_excepcion or observaciones or "",
+                        autorizado_por=responsable if excepcion_saldo_negativo else None,
+                        idempotency_key=f"FND-{idem_key}",
+                        validar_saldo=False,  # El servidor aplica validación estricta; en offline el selector ya validó
+                    )
+                except Exception as e_fl:
+                    _log_nom.warning("Aviso actualizando fondo local en nómina: %s", e_fl)
 
-            # 4. Si es Efectivo, registrar UNA SOLA salida en movimientos_caja (sin volver a escribir movimientos_financieros!)
-            if metodo_norm == "Efectivo":
-                if not ses_id_eff:
-                    cur_v.execute("""
-                        INSERT INTO sesiones_caja (
-                            fecha_apertura, hora_apertura, usuario_apertura, monto_inicial, estado
-                        ) VALUES (?, ?, ?, 0.0, 'Abierta')
-                    """, (fecha_str, hora_str, responsable))
-                    ses_id_eff = cur_v.lastrowid
-                    cur_v.execute("""
-                        INSERT INTO movimientos_caja (
-                            sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal, referencia_id, descripcion
-                        ) VALUES (?, ?, ?, 'APERTURA', 0.0, ?, 'CAJA-01', ?, 'Apertura automática para pago de nómina')
-                    """, (ses_id_eff, fecha_str, hora_str, responsable, str(ses_id_eff)))
+                cur_v.execute(
+                    f"INSERT OR IGNORE INTO movimientos_financieros ({', '.join(mf_cols)}) VALUES ({', '.join(['?']*len(mf_cols))})",
+                    mf_vals
+                )
+                mov_fin_id = cur_v.lastrowid or None
 
-                cur_v.execute("""
-                    INSERT OR IGNORE INTO movimientos_caja (
-                        sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal,
-                        referencia_id, descripcion, idempotency_key
-                    ) VALUES (?, ?, ?, 'EGRESO', ?, ?, 'CAJA-01', ?, ?, ?)
-                """, (ses_id_eff, fecha_str, hora_str, monto_pagado, responsable, codigo_pago, desc_mov, f"MC-{idem_key}"))
-                mov_caja_id = cur_v.lastrowid or None
+                # 4. SOLO si el origen elegido es CAJA_FISICA, registrar UNA SOLA salida en movimientos_caja
+                if cuenta_afectada == "CAJA_FISICA":
+                    if not ses_id_eff:
+                        cur_v.execute("""
+                            INSERT INTO sesiones_caja (
+                                fecha_apertura, hora_apertura, usuario_apertura, monto_inicial, estado
+                            ) VALUES (?, ?, ?, 0.0, 'Abierta')
+                        """, (fecha_str, hora_str, responsable))
+                        ses_id_eff = cur_v.lastrowid
+                        cur_v.execute("""
+                            INSERT INTO movimientos_caja (
+                                sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal, referencia_id, descripcion
+                            ) VALUES (?, ?, ?, 'APERTURA', 0.0, ?, 'CAJA-01', ?, 'Apertura automática para pago de nómina')
+                        """, (ses_id_eff, fecha_str, hora_str, responsable, str(ses_id_eff)))
+
+                    cur_v.execute("""
+                        INSERT OR IGNORE INTO movimientos_caja (
+                            sesion_caja_id, fecha, hora, tipo, monto, usuario, terminal,
+                            referencia_id, descripcion, idempotency_key
+                        ) VALUES (?, ?, ?, 'EGRESO', ?, ?, 'CAJA-01', ?, ?, ?)
+                    """, (ses_id_eff, fecha_str, hora_str, monto_pagado, responsable, codigo_pago, desc_mov, f"MC-{idem_key}"))
+                    mov_caja_id = cur_v.lastrowid or None
 
             sesion_caja_id = ses_id_eff
             conn_v.commit()
@@ -1724,6 +1746,10 @@ def registrar_pago_nomina(
             "salario_pagado": round(sal_cubierto, 2),
             "comisiones_pagadas": round(com_cubierta, 2),
             "metodo_pago": metodo_norm,
+            "origen_fondo": None if es_pendiente else cuenta_afectada,
+            "estado_pago": "Pendiente" if es_pendiente else "Liquidado",
+            "excepcion_saldo_negativo": bool(excepcion_saldo_negativo),
+            "motivo_excepcion": motivo_excepcion or "",
             "fecha_movimiento": fecha_str,
             "hora_movimiento": hora_str,
             "codigo_pago": codigo_pago,

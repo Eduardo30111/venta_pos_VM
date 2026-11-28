@@ -39,6 +39,8 @@ class LiquidacionProveedor(Base):
     fecha_registro = Column(String, nullable=True)
     dinero_de_mas = Column(Float, default=0.0)
     monto_ajustado = Column(Float, default=0.0)
+    origen_fondo = Column(String, default="CAJA_FISICA", nullable=True)
+    autorizado_por = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 

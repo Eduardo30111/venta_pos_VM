@@ -29,6 +29,9 @@ _LIQUIDACION_PROV_LOCK = LazyAsyncLock()
 class LiquidarProveedorRequest(BaseModel):
     monto: Optional[float] = None
     metodo_pago: str = "Efectivo"
+    origen_fondo: Optional[str] = None
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     comprobante: Optional[str] = ""
     referencia: Optional[str] = ""
     observaciones: Optional[str] = ""
@@ -542,7 +545,13 @@ async def liquidar_proveedor(
             if monto_pagar > saldo_total + 0.01:
                 raise HTTPException(status_code=400, detail=f"El monto excede el saldo pendiente (${saldo_total:,.0f}).")
 
-            metodo = "Efectivo" if (req.metodo_pago or "").strip().lower() == "efectivo" else "Transferencia"
+            from ..services.fondos_service import FondosService
+            from ..middleware.auth import is_admin_role
+
+            cuenta_af, metodo = FondosService.normalizar_origen_fondo(
+                getattr(req, "origen_fondo", None),
+                req.metodo_pago,
+            )
             ahora = datetime.now()
             f_mov = req.fecha_movimiento or req.fecha
             h_mov = req.hora_movimiento or req.hora
@@ -550,6 +559,19 @@ async def liquidar_proveedor(
             h_str = h_mov.strip()[:8] if h_mov else ahora.strftime("%H:%M:%S")
             fecha_registro_str = ahora.strftime("%Y-%m-%d %H:%M:%S")
             u_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+            exc_neg = bool(getattr(req, "excepcion_saldo_negativo", False))
+            mot_exc = getattr(req, "motivo_excepcion", None)
+
+            # Validar saldo disponible en el fondo seleccionado ANTES de afectar CxP
+            await FondosService.validar_saldo_suficiente(
+                db=db,
+                codigo_fondo=cuenta_af,
+                monto=monto_pagar,
+                excepcion_saldo_negativo=exc_neg,
+                es_admin=is_admin_role(current_user),
+                autorizado_por=u_nom if exc_neg else None,
+                motivo_excepcion=mot_exc or req.observaciones,
+            )
 
             remanente = monto_pagar
             cuentas_afectadas = 0
@@ -584,6 +606,8 @@ async def liquidar_proveedor(
                 metodo_pago=metodo,
                 tipo="Pago_Proveedor",
                 origen_modulo="PROVEEDORES",
+                origen_fondo=cuenta_af,
+                autorizado_por=u_nom if exc_neg else None,
                 proveedor=prov.nombre,
                 comprobante=num_liq,
                 usuario_id=current_user.id,
@@ -594,7 +618,6 @@ async def liquidar_proveedor(
             db.add(gasto)
             await db.flush()
 
-            cuenta_af = "CAJA_FISICA" if metodo == "Efectivo" else "BANCO_TRANSFERENCIA"
             mf = await CajaService.registrar_movimiento_financiero(
                 db=db,
                 tipo="PAGO_PROVEEDOR",
@@ -610,10 +633,15 @@ async def liquidar_proveedor(
                 entidad_origen_id=str(prov.id),
                 tercero_nombre=prov.nombre,
                 observaciones=req.observaciones or "",
-                sincronizar_caja=(metodo == "Efectivo"),
+                sincronizar_caja=(cuenta_af == "CAJA_FISICA"),
                 fecha_str=f_str,
                 hora_str=h_str,
                 idempotency_key=f"MF-{idem_clean or num_liq}",
+                validar_saldo=False,
+                excepcion_saldo_negativo=exc_neg,
+                es_admin=is_admin_role(current_user),
+                autorizado_por=u_nom if exc_neg else None,
+                motivo_excepcion=mot_exc,
             )
             gasto.sesion_caja_id = mf.sesion_caja_id
 
@@ -636,6 +664,8 @@ async def liquidar_proveedor(
                 fecha_registro=fecha_registro_str,
                 dinero_de_mas=0.0,
                 monto_ajustado=monto_pagar,
+                origen_fondo=cuenta_af,
+                autorizado_por=u_nom if exc_neg else None,
             )
             db.add(liq)
             await db.flush()
@@ -972,11 +1002,12 @@ async def registrar_dinero_de_mas(
             fecha=f_mov,
             hora=h_mov,
             fecha_pago=f"{f_mov} {h_mov}",
-            fecha_registro=fecha_reg_str,
+            fecha_registro=f_reg,
             estado="Pagado",
             metodo_pago=liq.metodo_pago or "Efectivo",
             tipo="Pago_Proveedor",
             origen_modulo="PROVEEDORES",
+            origen_fondo=getattr(liq, "origen_fondo", None),
             proveedor=liq.proveedor_nombre,
             comprobante=num_ajuste,
             usuario_id=current_user.id,
@@ -985,9 +1016,12 @@ async def registrar_dinero_de_mas(
         )
         db.add(contra_gasto)
 
-        # 4. Reingresar a Caja Física (vinculado a sesión activa) o a Banco Transferencia según método original
-        es_efectivo_aj = (liq.metodo_pago or "Efectivo").strip().lower() == "efectivo"
-        cuenta_aj = "CAJA_FISICA" if es_efectivo_aj else "BANCO_TRANSFERENCIA"
+        # 4. Reingresar exactamente al fondo original (CAJA_FISICA, FONDO_GANANCIAS o BANCO)
+        from ..services.fondos_service import FondosService
+        cuenta_aj, met_aj = FondosService.normalizar_origen_fondo(
+            getattr(liq, "origen_fondo", None),
+            liq.metodo_pago or "Efectivo",
+        )
         await CajaService.registrar_movimiento_financiero(
             db=db,
             tipo="AJUSTE_AUTORIZADO",
@@ -996,14 +1030,14 @@ async def registrar_dinero_de_mas(
             origen_modulo="PROVEEDORES",
             concepto=f"Dinero de más recuperado {recibo} - {liq.proveedor_nombre}",
             monto=monto_sobrante,
-            metodo_pago="Efectivo" if es_efectivo_aj else "Transferencia",
+            metodo_pago=met_aj,
             cuenta_afectada=cuenta_aj,
             usuario=u_nom,
             referencia_origen=num_ajuste,
             entidad_origen_id=str(liq.id),
             tercero_nombre=liq.proveedor_nombre,
             observaciones=req.motivo or "Ajuste por dinero de más",
-            sincronizar_caja=es_efectivo_aj,
+            sincronizar_caja=(cuenta_aj == "CAJA_FISICA"),
             fecha_str=f_mov,
             hora_str=h_mov,
             idempotency_key=f"MF-{num_ajuste}",
@@ -1101,6 +1135,134 @@ async def get_ajustes_liquidacion(
         }
         for a in res.scalars().all()
     ]
+
+
+@router.post("/liquidaciones/{id}/revertir")
+async def revertir_liquidacion_proveedor_endpoint(
+    id: str,
+    payload: Optional[dict] = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    """Anula/revierte una liquidación de proveedor mediante contra-asiento auditable restituyendo el fondo original y reabriendo CxP."""
+    from ..models.caja import MovimientoFondo
+    from ..services.fondos_service import FondosService
+
+    data = payload or {}
+    motivo = str(data.get("motivo") or "Reversión administrativa de liquidación").strip()
+    if len(motivo) < 5:
+        raise HTTPException(status_code=400, detail="Debe indicar un motivo detallado para revertir (mínimo 5 caracteres).")
+
+    async with _LIQUIDACION_PROV_LOCK:
+        liq = await _buscar_liquidacion_servidor_flexible(db, id)
+        if not liq:
+            raise HTTPException(status_code=404, detail="Liquidación de proveedor no encontrada.")
+        if (liq.estado or "") == "Revertida":
+            raise HTTPException(status_code=400, detail="Esta liquidación ya fue revertida anteriormente.")
+
+        u_nom = f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario
+        monto_neto = round(max(0.0, float(liq.monto_pagado or 0.0) - float(liq.dinero_de_mas or 0.0)), 2)
+        liq.estado = "Revertida"
+        liq.observaciones = f"{liq.observaciones or ''} | Revertida: {motivo}".strip(" |")
+
+        # Reabrir CxP (LIFO)
+        p_str = str(liq.proveedor_id)
+        res_cxp = await db.execute(
+            select(CuentaPorPagar)
+            .where(
+                (CuentaPorPagar.proveedor_id == liq.proveedor_id) |
+                (cast(CuentaPorPagar.proveedor_id, String) == p_str) |
+                (cast(CuentaPorPagar.proveedor_id, String).like(f"{p_str} - %")),
+                CuentaPorPagar.estado.in_(["Pagada", "Parcial"]),
+            )
+            .order_by(CuentaPorPagar.id.desc())
+        )
+        rem = monto_neto
+        for c in res_cxp.scalars().all():
+            if rem <= 0.001:
+                break
+            pag_c = float(c.monto_pagado or 0.0)
+            if pag_c <= 0:
+                continue
+            rest = min(pag_c, rem)
+            c.monto_pagado = round(pag_c - rest, 2)
+            c.saldo_pendiente = round(float(c.saldo_pendiente or 0.0) + rest, 2)
+            c.estado = "Parcial" if c.saldo_pendiente < float(c.monto or 0.0) else "Pendiente"
+            rem = round(rem - rest, 2)
+
+        await VentaService._recalcular_acumulados_proveedor(db, liq.proveedor_id)
+
+        # Anular gasto vinculado
+        res_g = await db.execute(select(Gasto).where(Gasto.comprobante == liq.numero_liquidacion))
+        for g in res_g.scalars().all():
+            g.estado = "Anulado"
+            g.observacion = f"{g.observacion or ''} | Revertida: {motivo}".strip(" |")
+
+        # Revertir movimiento de fondo original para restituir el fondo exacto
+        reverso_fondo = None
+        res_mfnd = await db.execute(
+            select(MovimientoFondo).where(
+                MovimientoFondo.referencia_documento == liq.numero_liquidacion,
+                MovimientoFondo.estado == "Aplicado",
+            ).order_by(MovimientoFondo.id.desc())
+        )
+        mfnd = res_mfnd.scalars().first()
+        if mfnd:
+            reverso_fondo = await FondosService.revertir_movimiento_fondo(
+                db=db,
+                movimiento_id=mfnd.id,
+                motivo=f"Reverso pago proveedor {liq.proveedor_nombre} ({liq.numero_liquidacion}): {motivo}",
+                usuario=u_nom,
+                autorizado_por=u_nom,
+            )
+
+        res_mf = await db.execute(
+            select(MovimientoFinanciero).where(MovimientoFinanciero.referencia_origen == liq.numero_liquidacion)
+        )
+        for mf in res_mf.scalars().all():
+            mf.estado = "Anulado"
+
+        aud = AuditoriaLiquidacion(
+            liquidacion_id=liq.id,
+            numero_recibo=liq.numero_liquidacion or f"LQ-{liq.id:05d}",
+            proveedor_id=liq.proveedor_id,
+            proveedor_nombre=liq.proveedor_nombre,
+            accion="REVERTIR",
+            fecha_anterior=liq.fecha,
+            fecha_nueva=datetime.now().strftime("%Y-%m-%d"),
+            monto=monto_neto,
+            usuario=u_nom,
+            motivo=motivo,
+            fecha_registro=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        db.add(aud)
+        await log_audit(
+            db=db,
+            modulo="PROVEEDORES",
+            accion="REVERTIR_LIQUIDACION",
+            entidad_id=liq.id,
+            usuario_id=current_user.id,
+            usuario_nombre=u_nom,
+            valor_nuevo={
+                "liquidacion_id": liq.id,
+                "monto_restituido": monto_neto,
+                "origen_fondo": liq.origen_fondo,
+                "motivo": motivo,
+                "reverso_fondo_id": reverso_fondo.get("reverso_id") if reverso_fondo else None,
+            },
+            auto_commit=False,
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "exito": True,
+            "liquidacion_id": liq.id,
+            "estado": "Revertida",
+            "monto_restituido": monto_neto,
+            "autorizado_por": u_nom,
+            "motivo": motivo,
+            "reverso_fondo": reverso_fondo,
+        }
 
 
 @router.post("/{proveedor_id}/ajustar-saldo")

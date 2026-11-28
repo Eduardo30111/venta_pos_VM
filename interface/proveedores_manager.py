@@ -1500,6 +1500,15 @@ def liquidar_proveedor_db(
     h_mov_raw = kwargs.get("hora_movimiento") or kwargs.get("hora") or kwargs.get("hora_operativa") or kwargs.get("hora_real")
     f_mov_norm = normalizar_fecha(f_mov_raw) if f_mov_raw else None
     h_mov_norm = normalizar_hora(h_mov_raw) if h_mov_raw else None
+    origen_fondo_arg = kwargs.get("origen_fondo")
+    excepcion_neg_arg = bool(kwargs.get("excepcion_saldo_negativo", False))
+    motivo_exc_arg = kwargs.get("motivo_excepcion") or ""
+
+    try:
+        from .fondos_manager import normalizar_origen_fondo_cliente
+    except ImportError:
+        from fondos_manager import normalizar_origen_fondo_cliente
+    cuenta_fondo_norm, metodo_pago = normalizar_origen_fondo_cliente(origen_fondo_arg, metodo_pago)
 
     if conn is None and api is not None:
         import uuid
@@ -1515,6 +1524,9 @@ def liquidar_proveedor_db(
                     json={
                         "monto": float(monto) if (monto is not None and float(monto) > 0) else None,
                         "metodo_pago": metodo_pago,
+                        "origen_fondo": cuenta_fondo_norm,
+                        "excepcion_saldo_negativo": excepcion_neg_arg,
+                        "motivo_excepcion": motivo_exc_arg,
                         "comprobante": referencia or "",
                         "referencia": referencia or "",
                         "observaciones": observaciones or "",
@@ -1834,6 +1846,7 @@ def liquidar_proveedor_db(
                             s_caja_id = cur.lastrowid
 
             # Registrar en movimientos_financieros (estandarizado como PAGO_PROVEEDOR)
+            cuenta_afectada = cuenta_fondo_norm
             cur.execute("PRAGMA table_info(movimientos_financieros)")
             cols_mf_p = {c[1] for c in cur.fetchall()}
             mf_cols_p = [
@@ -1843,7 +1856,7 @@ def liquidar_proveedor_db(
             mf_vals_p = [
                 fecha_str, hora_str, "PAGO_PROVEEDOR", f"Pago a Proveedor {prov_nom} ({numero_recibo})",
                 monto_flt, metodo_pago, cuenta_afectada, usuario,
-                numero_recibo, s_caja_id, "Activo", observaciones
+                numero_recibo, s_caja_id if cuenta_afectada == "CAJA_FISICA" else None, "Activo", observaciones
             ]
             for extra_c, extra_v in [
                 ("fecha_registro", fecha_registro),
@@ -1861,8 +1874,32 @@ def liquidar_proveedor_db(
                 mf_vals_p
             )
 
-            # Si es en Efectivo y hay sesión de caja abierta, registrar egreso en movimientos_caja
-            if metodo_pago == "Efectivo" and s_caja_id:
+            # Actualizar fondo local independiente
+            try:
+                from .fondos_manager import aplicar_movimiento_fondo_local
+            except ImportError:
+                from fondos_manager import aplicar_movimiento_fondo_local
+            try:
+                aplicar_movimiento_fondo_local(
+                    conn,
+                    codigo_fondo=cuenta_afectada,
+                    direccion="SALIDA",
+                    monto=monto_flt,
+                    tipo_movimiento="PAGO_PROVEEDOR",
+                    concepto=f"Pago a Proveedor {prov_nom} ({numero_recibo})",
+                    modulo_origen="PROVEEDORES",
+                    usuario=usuario,
+                    referencia_documento=numero_recibo,
+                    motivo=motivo_exc_arg or observaciones,
+                    autorizado_por=usuario if excepcion_neg_arg else None,
+                    idempotency_key=f"FND-PROV-{numero_recibo}",
+                    validar_saldo=False,
+                )
+            except Exception:
+                pass
+
+            # SOLO si el origen elegido es CAJA_FISICA y hay sesión de caja abierta, registrar egreso en movimientos_caja
+            if cuenta_afectada == "CAJA_FISICA" and s_caja_id:
                 cur.execute("""
                     INSERT INTO movimientos_caja (
                         sesion_caja_id, fecha, hora, tipo, monto, usuario,
@@ -1889,6 +1926,9 @@ def liquidar_proveedor_db(
                     "documento_nit": doc_nit_arg,
                     "monto": monto_flt,
                     "metodo_pago": metodo_pago,
+                    "origen_fondo": cuenta_fondo_norm,
+                    "excepcion_saldo_negativo": excepcion_neg_arg,
+                    "motivo_excepcion": motivo_exc_arg,
                     "referencia": referencia,
                     "observaciones": observaciones,
                     "numero_recibo": numero_recibo,

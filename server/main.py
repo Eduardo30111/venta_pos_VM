@@ -27,6 +27,7 @@ from .routers import (
     configuracion,
     inventario_central,
     caja,
+    fondos,
     contabilidad,
 )
 from . import database as db_mod
@@ -65,6 +66,7 @@ app.include_router(categorias.router)
 app.include_router(clientes.router)
 app.include_router(ventas.router)
 app.include_router(caja.router)
+app.include_router(fondos.router)
 app.include_router(contabilidad.router)
 app.include_router(nomina.router)
 app.include_router(gastos.router)
@@ -206,6 +208,7 @@ async def startup():
 
     _is_sqlite = "sqlite" in str(db_mod.engine.url).lower()
     _bool_false = "0" if _is_sqlite else "FALSE"
+    _bool_true = "1" if _is_sqlite else "TRUE"
     _pk_auto = "INTEGER PRIMARY KEY AUTOINCREMENT" if _is_sqlite else "SERIAL PRIMARY KEY"
 
     # Migraciones incrementales compatibles con SQLite y PostgreSQL
@@ -441,13 +444,25 @@ async def startup():
         "ALTER TABLE movimientos_financieros ADD COLUMN destino_cuenta VARCHAR;",
         "ALTER TABLE movimientos_financieros ADD COLUMN entidad_origen_id VARCHAR;",
         "ALTER TABLE movimientos_financieros ADD COLUMN tercero_nombre VARCHAR;",
+        "ALTER TABLE movimientos_financieros ADD COLUMN saldo_anterior FLOAT;",
+        "ALTER TABLE movimientos_financieros ADD COLUMN saldo_posterior FLOAT;",
+        "ALTER TABLE movimientos_financieros ADD COLUMN autorizado_por VARCHAR;",
+        "ALTER TABLE movimientos_financieros ADD COLUMN reverso_de_id INTEGER;",
+        "ALTER TABLE sesiones_caja ADD COLUMN monto_trasladado_fondo FLOAT DEFAULT 0.0;",
+        "ALTER TABLE sesiones_caja ADD COLUMN monto_retirado_cierre FLOAT DEFAULT 0.0;",
+        "ALTER TABLE sesiones_caja ADD COLUMN destino_retiro_cierre VARCHAR;",
+        "ALTER TABLE sesiones_caja ADD COLUMN monto_reservado_cambio FLOAT DEFAULT 0.0;",
         "ALTER TABLE gastos ADD COLUMN origen_modulo VARCHAR DEFAULT 'GASTOS';",
+        "ALTER TABLE gastos ADD COLUMN origen_fondo VARCHAR;",
+        "ALTER TABLE gastos ADD COLUMN autorizado_por VARCHAR;",
         "ALTER TABLE gastos ADD COLUMN fecha_registro VARCHAR;",
         "ALTER TABLE liquidaciones ADD COLUMN tipo_operacion VARCHAR DEFAULT 'LIQUIDACION_TOTAL';",
         "ALTER TABLE liquidaciones ADD COLUMN codigo_pago VARCHAR;",
         "ALTER TABLE liquidaciones ADD COLUMN fecha_movimiento VARCHAR;",
         "ALTER TABLE liquidaciones ADD COLUMN hora_movimiento VARCHAR;",
         "ALTER TABLE liquidaciones ADD COLUMN cuenta_afectada VARCHAR;",
+        "ALTER TABLE liquidaciones ADD COLUMN origen_fondo VARCHAR DEFAULT 'CAJA_FISICA';",
+        "ALTER TABLE liquidaciones ADD COLUMN autorizado_por VARCHAR;",
         "ALTER TABLE liquidaciones ADD COLUMN sesion_caja_id INTEGER;",
         "ALTER TABLE liquidaciones ADD COLUMN gasto_id INTEGER;",
         "ALTER TABLE liquidaciones ADD COLUMN movimiento_financiero_id INTEGER;",
@@ -459,6 +474,49 @@ async def startup():
         "ALTER TABLE liquidaciones_proveedores ADD COLUMN dinero_de_mas FLOAT DEFAULT 0.0;",
         "ALTER TABLE liquidaciones_proveedores ADD COLUMN monto_ajustado FLOAT DEFAULT 0.0;",
         "ALTER TABLE liquidaciones_proveedores ADD COLUMN fecha_registro VARCHAR;",
+        "ALTER TABLE liquidaciones_proveedores ADD COLUMN origen_fondo VARCHAR DEFAULT 'CAJA_FISICA';",
+        "ALTER TABLE liquidaciones_proveedores ADD COLUMN autorizado_por VARCHAR;",
+        f"""CREATE TABLE IF NOT EXISTS fondos_financieros (
+            id {_pk_auto},
+            codigo VARCHAR UNIQUE NOT NULL,
+            nombre VARCHAR NOT NULL,
+            tipo_fondo VARCHAR NOT NULL,
+            saldo_actual FLOAT NOT NULL DEFAULT 0.0,
+            numero_cuenta VARCHAR,
+            entidad_bancaria VARCHAR,
+            es_principal BOOLEAN DEFAULT {_bool_true},
+            activo BOOLEAN DEFAULT {_bool_true},
+            descripcion VARCHAR,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );""",
+        f"""CREATE TABLE IF NOT EXISTS movimientos_fondos (
+            id {_pk_auto},
+            codigo_movimiento VARCHAR UNIQUE NOT NULL,
+            fecha VARCHAR NOT NULL,
+            hora VARCHAR NOT NULL,
+            fecha_registro VARCHAR,
+            tipo_movimiento VARCHAR NOT NULL,
+            fondo_id INTEGER NOT NULL,
+            fondo_codigo VARCHAR NOT NULL,
+            fondo_destino_codigo VARCHAR,
+            direccion VARCHAR NOT NULL,
+            monto FLOAT NOT NULL DEFAULT 0.0,
+            saldo_anterior FLOAT NOT NULL DEFAULT 0.0,
+            saldo_posterior FLOAT NOT NULL DEFAULT 0.0,
+            concepto VARCHAR NOT NULL,
+            motivo VARCHAR,
+            referencia_documento VARCHAR,
+            modulo_origen VARCHAR NOT NULL,
+            entidad_origen_id VARCHAR,
+            usuario VARCHAR NOT NULL,
+            autorizado_por VARCHAR,
+            estado VARCHAR DEFAULT 'Aplicado',
+            reverso_de_id INTEGER,
+            estado_sincronizacion VARCHAR DEFAULT 'SINCRONIZADO',
+            idempotency_key VARCHAR UNIQUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );""",
         f"""CREATE TABLE IF NOT EXISTS ajustes_liquidaciones_proveedores (
             id {_pk_auto},
             numero_ajuste VARCHAR UNIQUE NOT NULL,
@@ -662,7 +720,7 @@ async def pagina_descargas():
     </head>
     <body>
         <div class="card">
-            <h1>🚀 Descargas VmPOS (v4.1.6)</h1>
+            <h1>🚀 Descargas VmPOS (v4.1.7)</h1>
             <p>Selecciona tu sistema operativo para descargar el instalador directo.</p>
             <a class="btn" href="/descargar/windows">🪟 Descargar Instalador Windows (.exe) <span class="badge">Oficial</span></a>
             <a class="btn btn-sec" href="/descargar/windows-portable">📦 Descargar Windows Portátil (.zip) <span class="badge">Portable</span></a>
@@ -677,7 +735,7 @@ async def pagina_descargas():
 @app.get("/descargar/windows")
 async def descargar_windows():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for f_nom in ("VmPOS_Setup_v4.1.6.exe", "VmPOS_Setup_v4.1.5.exe", "VmPOS_Setup_v4.1.4.exe", "VmPOS_Setup_v4.1.3.exe", "VmPOS_Setup_v4.1.2.exe", "VmPOS_Setup_v4.1.0.exe"):
+    for f_nom in ("VmPOS_Setup_v4.1.7.exe", "VmPOS_Setup_v4.1.6.exe", "VmPOS_Setup_v4.1.5.exe", "VmPOS_Setup_v4.1.4.exe", "VmPOS_Setup_v4.1.3.exe", "VmPOS_Setup_v4.1.2.exe", "VmPOS_Setup_v4.1.0.exe"):
         path = os.path.join(root, "dist", f_nom)
         if os.path.exists(path):
             return FileResponse(path, filename=f_nom, media_type="application/vnd.microsoft.portable-executable")

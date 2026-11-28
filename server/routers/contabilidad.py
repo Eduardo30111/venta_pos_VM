@@ -868,12 +868,17 @@ async def get_metricas_contables(
         "J_valor_inventario": valor_inventario,
     }
 
+    # 12. Disponibilidad real de los 3 fondos independientes (NO es utilidad neta contable)
+    from ..services.fondos_service import FondosService
+    resumen_fondos = await FondosService.obtener_resumen_fondos(db)
+
     return {
         "periodo": {"inicio": f_ini, "fin": f_fin},
         "kpis": tarjetas_kpi,
         "valor_inventario": valor_inventario,
         "conceptos_22": conceptos_22,
         "ventas_diarias": ventas_diarias,
+        "disponibilidad_fondos": resumen_fondos,
         "analisis_negocio": {
             "dia_mejor": dia_mejor,
             "dia_peor": dia_peor,

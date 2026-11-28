@@ -800,6 +800,80 @@ def inicializar_base_datos(db_path=None):
             _safe_alter_column(cursor, f"ALTER TABLE compras_inventario ADD COLUMN {col_def}", f"compras_inventario.{col_def.split()[0]}")
 
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS fondos_financieros (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                codigo TEXT UNIQUE NOT NULL,
+                nombre TEXT NOT NULL,
+                tipo_fondo TEXT NOT NULL,
+                saldo_actual REAL NOT NULL DEFAULT 0.0,
+                numero_cuenta TEXT,
+                entidad_bancaria TEXT,
+                es_principal INTEGER DEFAULT 1,
+                activo INTEGER DEFAULT 1,
+                descripcion TEXT,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS movimientos_fondos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                codigo_movimiento TEXT UNIQUE NOT NULL,
+                fecha TEXT NOT NULL,
+                hora TEXT NOT NULL,
+                fecha_registro TEXT,
+                tipo_movimiento TEXT NOT NULL,
+                fondo_id INTEGER NOT NULL,
+                fondo_codigo TEXT NOT NULL,
+                fondo_destino_codigo TEXT,
+                direccion TEXT NOT NULL,
+                monto REAL NOT NULL DEFAULT 0.0,
+                saldo_anterior REAL NOT NULL DEFAULT 0.0,
+                saldo_posterior REAL NOT NULL DEFAULT 0.0,
+                concepto TEXT NOT NULL,
+                motivo TEXT,
+                referencia_documento TEXT,
+                modulo_origen TEXT NOT NULL,
+                entidad_origen_id TEXT,
+                usuario TEXT NOT NULL,
+                autorizado_por TEXT,
+                estado TEXT DEFAULT 'Aplicado',
+                reverso_de_id INTEGER,
+                estado_sincronizacion TEXT DEFAULT 'LOCAL',
+                idempotency_key TEXT UNIQUE,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_mov_fondos_fecha ON movimientos_fondos(fecha)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_mov_fondos_codigo ON movimientos_fondos(fondo_codigo)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_mov_fondos_tipo ON movimientos_fondos(tipo_movimiento)")
+
+        for col_def in (
+            "saldo_anterior REAL",
+            "saldo_posterior REAL",
+            "autorizado_por TEXT",
+            "reverso_de_id INTEGER",
+        ):
+            _safe_alter_column(cursor, f"ALTER TABLE movimientos_financieros ADD COLUMN {col_def}", f"movimientos_financieros.{col_def.split()[0]}")
+        for col_def in (
+            "monto_trasladado_fondo REAL DEFAULT 0.0",
+            "monto_retirado_cierre REAL DEFAULT 0.0",
+            "destino_retiro_cierre TEXT",
+            "monto_reservado_cambio REAL DEFAULT 0.0",
+        ):
+            _safe_alter_column(cursor, f"ALTER TABLE sesiones_caja ADD COLUMN {col_def}", f"sesiones_caja.{col_def.split()[0]}")
+        for col_def in (
+            "origen_fondo TEXT",
+            "autorizado_por TEXT",
+        ):
+            _safe_alter_column(cursor, f"ALTER TABLE gastos ADD COLUMN {col_def}", f"gastos.{col_def.split()[0]}")
+        for col_def in (
+            "origen_fondo TEXT DEFAULT 'CAJA_FISICA'",
+            "autorizado_por TEXT",
+        ):
+            _safe_alter_column(cursor, f"ALTER TABLE liquidaciones_proveedores ADD COLUMN {col_def}", f"liquidaciones_proveedores.{col_def.split()[0]}")
+
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS auditoria_reconciliacion_financiera (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 fecha_ejecucion TEXT NOT NULL,

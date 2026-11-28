@@ -224,6 +224,16 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
     btn_retiro = crear_boton(acciones_panel, "🏦 Registrar Retiro Efectivo", lambda: modal_egreso_retiro("RETIRO"), tipo="warning", icono="📤", tam_fuente=9)
     btn_retiro.pack(fill="x", padx=12, pady=4)
 
+    def _abrir_traslado():
+        try:
+            from .selector_fondo_dialog import abrir_modal_traslado_fondos
+        except ImportError:
+            from selector_fondo_dialog import abrir_modal_traslado_fondos
+        abrir_modal_traslado_fondos(ventana, usuario=usuario_actual, on_success=lambda _r: refrescar_vista())
+
+    btn_traslado_f = crear_boton(acciones_panel, "⇄ Trasladar entre Fondos", _abrir_traslado, tipo="info", icono="⇄", tam_fuente=9)
+    btn_traslado_f.pack(fill="x", padx=12, pady=4)
+
     btn_cerrar_caja = crear_boton(acciones_panel, "🔒 Realizar Cierre y Arqueo", lambda: modal_cierre_caja(), tipo="danger", icono="🔐", tam_fuente=9)
     btn_cerrar_caja.pack(fill="x", padx=12, pady=8)
 
@@ -846,6 +856,25 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
         )
         lbl_total_contado.pack(side="left")
 
+        # Mostrar referencia de la base reservada para cambio en el último cierre (Sección 6)
+        try:
+            try:
+                from .fondos_manager import obtener_ultima_base_cambio
+            except ImportError:
+                from fondos_manager import obtener_ultima_base_cambio
+            info_base = obtener_ultima_base_cambio()
+            base_ant = float(info_base.get("monto_reservado_cambio", 0.0) or 0.0)
+            if info_base.get("tiene_cierre_previo"):
+                tk.Label(
+                    total_card,
+                    text=f"💡 Cambio reservado en último cierre (#{info_base.get('sesion_anterior_id')}): ${base_ant:,.0f} COP",
+                    font=("Segoe UI", 8, "bold"),
+                    bg=t_dlg["bg_card"],
+                    fg="#0369A1",
+                ).pack(anchor="w", pady=(4, 0))
+        except Exception:
+            pass
+
         # Barra inferior de acciones (se empaqueta PRIMERO al fondo para garantizar visibilidad siempre)
         btn_f = tk.Frame(dlg, bg=t_dlg["bg_surface"], padx=15, pady=12)
         btn_f.pack(side="bottom", fill="x")
@@ -995,21 +1024,43 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                 return
 
             try:
+                from .selector_fondo_dialog import solicitar_origen_dinero
+            except ImportError:
+                from selector_fondo_dialog import solicitar_origen_dinero
+
+            sel_f = solicitar_origen_dinero(
+                dlg,
+                titulo=f"Origen del Dinero — {tipo}",
+                concepto=f"{tipo}: {obs}",
+                monto=val,
+                fondo_sugerido="CAJA_FISICA",
+            )
+            if not sel_f:
+                return
+
+            try:
                 tipo_fin = "GASTO_PAGADO" if tipo == "EGRESO" else "RETIRO_CAJA"
                 registrar_movimiento_financiero(
                     tipo=tipo_fin,
                     concepto=f"{tipo}: {obs}",
                     monto=val,
-                    metodo_pago="Efectivo",
-                    cuenta_afectada="CAJA_FISICA",
+                    metodo_pago=sel_f["metodo_pago"],
+                    cuenta_afectada=sel_f["origen_fondo"],
+                    origen_fondo=sel_f["origen_fondo"],
+                    excepcion_saldo_negativo=bool(sel_f.get("excepcion_saldo_negativo", False)),
+                    motivo_excepcion=sel_f.get("motivo_excepcion", ""),
                     usuario=usuario_actual,
-                    referencia_origen="OPERACION_MANUAL",
+                    referencia_origen=sel_f.get("referencia") or "OPERACION_MANUAL",
                     sesion_id=sesion_actual_id[0],
                     observaciones=obs
                 )
                 dlg.destroy()
                 refrescar_vista()
-                messagebox.showinfo("Operación Exitosa", f"Movimiento de {tipo} por ${val:,.0f} registrado.", parent=ventana)
+                messagebox.showinfo(
+                    "Operación Exitosa",
+                    f"Movimiento de {tipo} por ${val:,.0f} registrado.\nFondo debitado: {sel_f['nombre_fondo']}",
+                    parent=ventana,
+                )
             except Exception as e:
                 messagebox.showerror("Error", f"Error al registrar movimiento: {e}", parent=dlg)
 
@@ -1100,6 +1151,28 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             dif_ef = total_contado - esperado_efectivo
             dif_bk = verif_banco - esperado_transf
 
+            m_trasladar = float(entry_trasladar_fondo.get_value() or 0)
+            m_retirar = float(entry_retirar_cierre.get_value() or 0)
+            dest_ret = entry_destino_retiro.get().strip()
+            m_reservado = round(total_contado - m_trasladar - m_retirar, 2)
+
+            if m_trasladar + m_retirar > total_contado + 0.01:
+                messagebox.showerror(
+                    "Distribución Inválida",
+                    f"El dinero a trasladar (${m_trasladar:,.0f}) + retirar (${m_retirar:,.0f}) "
+                    f"supera el efectivo físico contado (${total_contado:,.0f}).",
+                    parent=dlg,
+                )
+                return
+            if m_retirar > 0 and not dest_ret:
+                messagebox.showwarning(
+                    "Destino del Retiro Requerido",
+                    "Indique el destino del dinero retirado al cierre (ej. Banco, Retiro propietario).",
+                    parent=dlg,
+                )
+                entry_destino_retiro.focus()
+                return
+
             if total_contado <= 0:
                 proceder = messagebox.askyesno(
                     "Efectivo Contado en $0",
@@ -1128,6 +1201,10 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                 f"   • Esperado en Sistema: ${esperado_efectivo:,.0f} COP\n"
                 f"   • Físico Contado:      ${total_contado:,.0f} COP\n"
                 f"   • Diferencia:          {('+' if dif_ef > 0 else '')}${dif_ef:,.0f} COP\n\n"
+                f"📦 DISTRIBUCIÓN DEL EFECTIVO CONTADO:\n"
+                f"   • Reservado para cambio sig. turno: ${m_reservado:,.0f} COP\n"
+                f"   • Trasladado a Fondo Operativo:     ${m_trasladar:,.0f} COP\n"
+                f"   • Retirado de caja ({dest_ret or 'N/A'}): ${m_retirar:,.0f} COP\n\n"
                 f"💳 BANCOS / TRANSFERENCIAS:\n"
                 f"   • Esperado en Sistema: ${esperado_transf:,.0f} COP\n"
                 f"   • Verificado en Banco: ${verif_banco:,.0f} COP\n"
@@ -1149,16 +1226,23 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                     monto_real_contado=float(total_contado),
                     observaciones=obs,
                     monto_transferencias_verificado=float(verif_banco),
-                    arqueo_cierre_detalle=desglose
+                    arqueo_cierre_detalle=desglose,
+                    monto_reservado_cambio=float(m_reservado),
+                    monto_trasladado_fondo=float(m_trasladar),
+                    monto_retirado_cierre=float(m_retirar),
+                    destino_retiro_cierre=dest_ret,
                 )
                 dlg.destroy()
                 refrescar_vista()
                 messagebox.showinfo(
                     "Cierre Exitoso",
                     f"Turno de caja #{sesion_actual_id[0]} cerrado exitosamente.\n\n"
-                    f"Efectivo Contado: ${total_contado:,.0f} COP\n"
-                    f"Diferencia:       {('+' if dif_ef > 0 else '')}${dif_ef:,.0f} COP ({res.get('tipo_diferencia', 'Registrada')})\n"
-                    f"Estado Bancos:    {res.get('estado_banco', 'Verificada')}\n\n"
+                    f"Efectivo Contado:     ${total_contado:,.0f} COP\n"
+                    f"Diferencia:           {('+' if dif_ef > 0 else '')}${dif_ef:,.0f} COP ({res.get('tipo_diferencia', 'Registrada')})\n"
+                    f"Base Cambio Sig. Día: ${m_reservado:,.0f} COP\n"
+                    f"Traslado Fondo Op.:   ${m_trasladar:,.0f} COP\n"
+                    f"Retiro al Cierre:     ${m_retirar:,.0f} COP\n"
+                    f"Estado Bancos:        {res.get('estado_banco', 'Verificada')}\n\n"
                     f"El detalle por billetes y monedas quedó archivado en el arqueo del cierre.",
                     parent=ventana
                 )
@@ -1204,10 +1288,67 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             relief="solid",
             bd=1
         )
-        entry_cierre_obs.pack(fill="x", pady=(2, 0))
+        entry_cierre_obs.pack(fill="x", pady=(2, 4))
+
+        # Distribución del efectivo físico contado al cierre (Sección 6)
+        dist_box = tk.Frame(extra_card, bg=t_dlg["bg_card"])
+        dist_box.pack(fill="x", pady=(4, 2))
+        tk.Label(
+            dist_box,
+            text="📦 Distribución del efectivo contado (Traslado a Fondo Operativo / Retiro / Base cambio sig. turno):",
+            font=("Segoe UI", 8, "bold"),
+            bg=t_dlg["bg_card"],
+            fg=t_dlg["primary"],
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 3))
+
+        lbl_reservado_auto = tk.Label(
+            dist_box,
+            text="Base cambio sig. turno: $0 COP",
+            font=("Segoe UI", 8, "bold"),
+            bg=t_dlg["bg_card"],
+            fg="#059669",
+        )
+        lbl_reservado_auto.grid(row=2, column=0, columnspan=4, sticky="w", pady=(3, 0))
+
+        def _recalc_dist(*_args):
+            tot_c = panel_arqueo.obtener_total() if "panel_arqueo" in locals() or "panel_arqueo" in dir() else 0
+            try:
+                tot_c = _ultimo_total_contado[0]
+            except Exception:
+                tot_c = 0
+            tr_v = float(entry_trasladar_fondo.get_value() or 0)
+            rt_v = float(entry_retirar_cierre.get_value() or 0)
+            res_v = tot_c - tr_v - rt_v
+            if res_v < -0.01:
+                lbl_reservado_auto.config(
+                    text=f"⚠ Excede el contado por ${abs(res_v):,.0f} COP (revise traslado/retiro)",
+                    fg="#DC2626",
+                )
+            else:
+                lbl_reservado_auto.config(
+                    text=f"✅ Queda reservado para cambio del siguiente turno: ${max(0.0, res_v):,.0f} COP",
+                    fg="#059669",
+                )
+
+        _ultimo_total_contado = [0.0]
+
+        tk.Label(dist_box, text="A Fondo Operativo:", font=("Segoe UI", 8), bg=t_dlg["bg_card"], fg=t_dlg["text_main"]).grid(row=1, column=0, sticky="w")
+        entry_trasladar_fondo = CurrencyEntry(dist_box, initial_value=0, show_symbol=True, font=("Segoe UI", 9, "bold"), width=13, bg=t_dlg["input_bg"], fg=t_dlg["input_fg"], relief="solid", bd=1, on_change=lambda _v: _recalc_dist())
+        entry_trasladar_fondo.grid(row=1, column=1, padx=(4, 10), sticky="w")
+
+        tk.Label(dist_box, text="Retiro / Destino:", font=("Segoe UI", 8), bg=t_dlg["bg_card"], fg=t_dlg["text_main"]).grid(row=1, column=2, sticky="w")
+        ret_f = tk.Frame(dist_box, bg=t_dlg["bg_card"])
+        ret_f.grid(row=1, column=3, sticky="w")
+        entry_retirar_cierre = CurrencyEntry(ret_f, initial_value=0, show_symbol=True, font=("Segoe UI", 9, "bold"), width=12, bg=t_dlg["input_bg"], fg=t_dlg["input_fg"], relief="solid", bd=1, on_change=lambda _v: _recalc_dist())
+        entry_retirar_cierre.pack(side="left", padx=(2, 4))
+        entry_destino_retiro = tk.Entry(ret_f, font=("Segoe UI", 8), width=18, bg=t_dlg["input_bg"], fg=t_dlg["input_fg"], relief="solid", bd=1)
+        entry_destino_retiro.insert(0, "Retiro propietario")
+        entry_destino_retiro.pack(side="left")
 
         # 5. Panel Central de Denominaciones (Billetes y Monedas idéntico al de Apertura)
         def al_cambiar_contado(total):
+            _ultimo_total_contado[0] = float(total or 0.0)
+            _recalc_dist()
             lbl_contado.config(text=f"${total:,.0f} COP")
             dif = total - esperado_efectivo
             if abs(dif) < 0.01:

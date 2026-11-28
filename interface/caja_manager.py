@@ -157,23 +157,23 @@ def registrar_movimiento_financiero(
     concepto: str,
     monto: float,
     metodo_pago: str = "Efectivo",
-    cuenta_afectada: str = "CAJA_FISICA", # 'CAJA_FISICA', 'BANCO_TRANSFERENCIA', 'CARTERA_CLIENTES', 'NINGUNA'
+    cuenta_afectada: str = "CAJA_FISICA", # 'CAJA_FISICA', 'FONDO_GANANCIAS', 'BANCO_TRANSFERENCIA', 'CARTERA_CLIENTES', 'NINGUNA'
     usuario: str = "Administrador",
     referencia_origen: str = "",
     sesion_id: Optional[int] = None,
     observaciones: str = "",
     estado: str = "Activo",
     conn: Optional[sqlite3.Connection] = None,
-    sincronizar_caja: bool = True
+    sincronizar_caja: bool = True,
+    origen_fondo: Optional[str] = None,
+    excepcion_saldo_negativo: bool = False,
+    motivo_excepcion: Optional[str] = None,
 ) -> int:
     """
     Registra un movimiento en el Libro Mayor Central Multicuenta (movimientos_financieros).
-    Tipos permitidos:
-    'VENTA_EFECTIVO', 'VENTA_TRANSFERENCIA', 'VENTA_CREDITO',
-    'ABONO_EFECTIVO', 'ABONO_TRANSFERENCIA',
-    'GASTO_PAGADO', 'PAGO_PROVEEDOR', 'RETIRO_CAJA',
-    'INGRESO_EXTRAORDINARIO', 'DEVOLUCION_VENTA', 'AJUSTE_AUTORIZADO', 'APERTURA_CAJA'
+    Soporta CAJA_FISICA, FONDO_GANANCIAS y BANCO_TRANSFERENCIA (y cuentas bancarias personalizadas).
     """
+    cta_final = (origen_fondo or cuenta_afectada or "CAJA_FISICA").strip().upper()
     if conn is None and api is not None:
         try:
             resp = api.post(
@@ -183,15 +183,18 @@ def registrar_movimiento_financiero(
                     "concepto": concepto,
                     "monto": float(monto),
                     "metodo_pago": metodo_pago,
-                    "cuenta_afectada": cuenta_afectada,
+                    "cuenta_afectada": cta_final,
+                    "origen_fondo": cta_final,
+                    "excepcion_saldo_negativo": bool(excepcion_saldo_negativo),
+                    "motivo_excepcion": motivo_excepcion or "",
                     "usuario": usuario,
                     "referencia_origen": str(referencia_origen or ""),
                     "sesion_id": sesion_id,
                     "observaciones": observaciones or "",
                     "estado": estado,
-                    "sincronizar_caja": sincronizar_caja,
+                    "sincronizar_caja": bool(sincronizar_caja and cta_final == "CAJA_FISICA"),
                 },
-                timeout=4.0,
+                timeout=5.0,
             )
             if resp.status_code in (200, 201):
                 return int(resp.json().get("id", 1))
@@ -205,6 +208,8 @@ def registrar_movimiento_financiero(
             raise
         except Exception:
             pass
+
+    cuenta_afectada = cta_final
 
     owns_connection = conn is None
     if conn is None:
@@ -1032,9 +1037,13 @@ def cerrar_sesion_caja(
     terminal: str = "Terminal-1",
     monto_transferencias_verificado: Optional[float] = None,
     arqueo_cierre_detalle: Optional[Dict[str, Any]] = None,
-    arqueo_cierre_json: Optional[str] = None
+    arqueo_cierre_json: Optional[str] = None,
+    monto_reservado_cambio: Optional[float] = None,
+    monto_trasladado_fondo: Optional[float] = None,
+    monto_retirado_cierre: Optional[float] = None,
+    destino_retiro_cierre: Optional[str] = "",
 ) -> Dict[str, Any]:
-    """Cierra formalmente el turno de caja, registrando el arqueo y la diferencia (faltante/sobrante)."""
+    """Cierra formalmente el turno de caja, registrando el arqueo, la diferencia y la distribución al cierre."""
     if monto_real_contado is None:
         monto_real_contado = monto_real_efectivo if monto_real_efectivo is not None else 0.0
 
@@ -1047,21 +1056,36 @@ def cerrar_sesion_caja(
 
     if api is not None:
         try:
+            payload_c = {
+                "usuario": usuario,
+                "monto_real_contado": float(monto_real_contado),
+                "observaciones": observaciones or "",
+                "terminal": terminal,
+                "monto_transferencias_verificado": monto_transferencias_verificado,
+                "arqueo_cierre": arqueo_cierre_detalle,
+                "arqueo_cierre_json": arq_cierre_str,
+            }
+            if monto_reservado_cambio is not None:
+                payload_c["monto_reservado_cambio"] = float(monto_reservado_cambio)
+            if monto_trasladado_fondo is not None:
+                payload_c["monto_trasladado_fondo"] = float(monto_trasladado_fondo)
+            if monto_retirado_cierre is not None:
+                payload_c["monto_retirado_cierre"] = float(monto_retirado_cierre)
+            if destino_retiro_cierre:
+                payload_c["destino_retiro_cierre"] = destino_retiro_cierre
+
             resp = api.post(
                 f"/caja/sesiones/{sesion_id}/cerrar",
-                json={
-                    "usuario": usuario,
-                    "monto_real_contado": float(monto_real_contado),
-                    "observaciones": observaciones or "",
-                    "terminal": terminal,
-                    "monto_transferencias_verificado": monto_transferencias_verificado,
-                    "arqueo_cierre": arqueo_cierre_detalle,
-                    "arqueo_cierre_json": arq_cierre_str,
-                },
-                timeout=5.0,
+                json=payload_c,
+                timeout=8.0,
             )
             if resp.status_code == 200:
                 return resp.json()
+            if 400 <= resp.status_code < 500:
+                det = resp.json().get("detail", resp.text) if hasattr(resp, "json") else resp.text
+                raise ValueError(det)
+        except ValueError:
+            raise
         except Exception:
             pass
 
@@ -2192,27 +2216,39 @@ def pagar_gasto(
     metodo_pago: str = "Efectivo",
     usuario: str = "Administrador",
     comprobante: str = "",
-    terminal: str = "Terminal-1"
+    terminal: str = "Terminal-1",
+    origen_fondo: Optional[str] = None,
+    excepcion_saldo_negativo: bool = False,
+    motivo_excepcion: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Liquida contablemente un gasto en estado 'Pendiente' o 'Vencido'.
-    Si se paga en 'Efectivo', genera el movimiento 'EGRESO' en movimientos_caja para descontar
-    el dinero real de la gaveta de caja física de la sesión activa.
+    Liquida contablemente un gasto en estado 'Pendiente' o 'Vencido' descontando el fondo seleccionado
+    (CAJA_FISICA, FONDO_GANANCIAS o BANCO_TRANSFERENCIA / cuenta bancaria).
     """
+    try:
+        from .fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+    except ImportError:
+        from fondos_manager import normalizar_origen_fondo_cliente, aplicar_movimiento_fondo_local
+
+    cuenta_af, met_norm = normalizar_origen_fondo_cliente(origen_fondo, metodo_pago)
+
     if api is not None:
         try:
             resp = api.post(
                 f"/gastos/{id_gasto}/pagar",
                 json={
-                    "metodo_pago": metodo_pago,
+                    "metodo_pago": met_norm,
+                    "origen_fondo": cuenta_af,
+                    "excepcion_saldo_negativo": bool(excepcion_saldo_negativo),
+                    "motivo_excepcion": motivo_excepcion or "",
                     "comprobante": comprobante or "",
                     "terminal": terminal,
                 },
-                timeout=5.0,
+                timeout=6.0,
             )
             if resp.status_code == 200:
                 return resp.json()
-            elif resp.status_code in (400, 404):
+            elif 400 <= resp.status_code < 500:
                 raise ValueError(resp.json().get("detail", "Error al pagar gasto en servidor"))
         except ValueError:
             raise
@@ -2243,6 +2279,23 @@ def pagar_gasto(
         fecha_str = ahora.strftime("%Y-%m-%d")
         hora_str = ahora.strftime("%H:%M:%S")
 
+        # Validar y debitar el fondo local correspondiente
+        aplicar_movimiento_fondo_local(
+            conn,
+            codigo_fondo=cuenta_af,
+            direccion="SALIDA",
+            monto=monto,
+            tipo_movimiento="GASTO_PAGADO",
+            concepto=f"Pago de Gasto #{id_gasto}: {concepto}",
+            modulo_origen="GASTOS",
+            usuario=usuario,
+            referencia_documento=f"GASTO-{id_gasto}",
+            motivo=motivo_excepcion or "",
+            autorizado_por=usuario if excepcion_saldo_negativo else None,
+            idempotency_key=f"FND-PAGAR-GASTO-{id_gasto}",
+            validar_saldo=(not excepcion_saldo_negativo),
+        )
+
         # Actualizar gasto
         cur.execute("""
             UPDATE gastos SET
@@ -2252,11 +2305,10 @@ def pagar_gasto(
                 usuario = ?,
                 comprobante = CASE WHEN ? != '' THEN ? ELSE comprobante END
             WHERE id_gasto = ?
-        """, (metodo_pago, f"{fecha_str} {hora_str}", usuario, comprobante, comprobante, id_gasto))
+        """, (met_norm, f"{fecha_str} {hora_str}", usuario, comprobante, comprobante, id_gasto))
 
-        # Si el método de pago es Efectivo, registrar egreso en caja física
         movimiento_caja_id = None
-        if metodo_pago == "Efectivo":
+        if cuenta_af == "CAJA_FISICA":
             movimiento_caja_id = registrar_movimiento_caja(
                 tipo="EGRESO",
                 monto=monto,
@@ -2266,13 +2318,13 @@ def pagar_gasto(
                 descripcion=f"Pago de Gasto #{id_gasto}: {concepto}",
                 conn=conn
             )
-        elif metodo_pago == "Transferencia":
+        else:
             registrar_movimiento_financiero(
                 tipo="GASTO_PAGADO",
-                concepto=f"Pago bancario Gasto #{id_gasto}: {concepto}",
+                concepto=f"Pago ({cuenta_af}) Gasto #{id_gasto}: {concepto}",
                 monto=monto,
-                metodo_pago="Transferencia",
-                cuenta_afectada="BANCO_TRANSFERENCIA",
+                metodo_pago=met_norm,
+                cuenta_afectada=cuenta_af,
                 usuario=usuario,
                 referencia_origen=f"GASTO-{id_gasto}",
                 conn=conn,
@@ -2285,7 +2337,8 @@ def pagar_gasto(
             "id_gasto": id_gasto,
             "concepto": concepto,
             "monto": monto,
-            "metodo_pago": metodo_pago,
+            "metodo_pago": met_norm,
+            "origen_fondo": cuenta_af,
             "movimiento_caja_id": movimiento_caja_id,
             "fecha_pago": f"{fecha_str} {hora_str}"
         }

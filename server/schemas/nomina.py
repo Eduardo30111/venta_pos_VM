@@ -41,6 +41,10 @@ class LiquidacionCreate(BaseModel):
     periodo_fin: Optional[datetime] = None
     observaciones: Optional[str] = None
     metodo_pago: Optional[str] = "Efectivo"
+    origen_fondo: Optional[str] = None
+    estado_pago: Optional[str] = "Liquidado"  # Liquidado / Pendiente (Pendiente no descuenta ningún fondo)
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     tipo_operacion: Optional[str] = "LIQUIDACION_TOTAL"
     monto_personalizado: Optional[float] = None
     salario_pagado: Optional[float] = None
@@ -62,10 +66,16 @@ class LiquidacionResponse(BaseModel):
     total_salario_fijo: float
     total_liquidado: float
     metodo_pago: Optional[str] = "Efectivo"
+    origen_fondo: Optional[str] = None
+    estado_pago: Optional[str] = "Liquidado"  # Liquidado / Pendiente (Pendiente no descuenta ningún fondo)
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     tipo_operacion: Optional[str] = "LIQUIDACION_TOTAL"
     codigo_pago: Optional[str] = None
     fecha_movimiento: Optional[str] = None
     cuenta_afectada: Optional[str] = None
+    origen_fondo: Optional[str] = None
+    autorizado_por: Optional[str] = None
     gasto_id: Optional[int] = None
     movimiento_financiero_id: Optional[int] = None
     estado: str

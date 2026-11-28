@@ -74,6 +74,10 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     ("monto_esperado_efectivo", "REAL DEFAULT 0.0"),
                     ("monto_real_contado", "REAL DEFAULT 0.0"),
                     ("diferencia", "REAL DEFAULT 0.0"),
+                    ("monto_trasladado_fondo", "REAL DEFAULT 0.0"),
+                    ("monto_retirado_cierre", "REAL DEFAULT 0.0"),
+                    ("destino_retiro_cierre", "TEXT"),
+                    ("monto_reservado_cambio", "REAL DEFAULT 0.0"),
                     ("created_at", "TIMESTAMP"),
                 ]
                 for c_nom, c_def in cols_sesion:
@@ -517,6 +521,18 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                 _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mf_cat ON movimientos_financieros(categoria);", "idx_mf_cat")
                 _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mf_ent ON movimientos_financieros(entidad_origen_id);", "idx_mf_ent")
 
+            cur.execute("PRAGMA table_info(movimientos_financieros);")
+            cols_mf_extra = {r[1] for r in cur.fetchall()}
+            if cols_mf_extra:
+                for c_nom, c_def in [
+                    ("saldo_anterior", "REAL"),
+                    ("saldo_posterior", "REAL"),
+                    ("autorizado_por", "TEXT"),
+                    ("reverso_de_id", "INTEGER"),
+                ]:
+                    if c_nom not in cols_mf_extra:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE movimientos_financieros ADD COLUMN {c_nom} {c_def};", f"movimientos_financieros.{c_nom}")
+
             cur.execute("PRAGMA table_info(gastos);")
             cols_gst = {r[1] for r in cur.fetchall()}
             if cols_gst:
@@ -530,6 +546,8 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     ("sesion_caja_id", "INTEGER"),
                     ("referencia_id", "TEXT"),
                     ("origen_modulo", "TEXT DEFAULT 'GASTOS'"),
+                    ("origen_fondo", "TEXT"),
+                    ("autorizado_por", "TEXT"),
                     ("usuario_id", "INTEGER"),
                     ("usuario_nombre", "TEXT"),
                     ("es_recurrente", "INTEGER DEFAULT 0"),
@@ -550,6 +568,8 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     ("fecha_movimiento", "TEXT"),
                     ("hora_movimiento", "TEXT"),
                     ("cuenta_afectada", "TEXT"),
+                    ("origen_fondo", "TEXT DEFAULT 'CAJA_FISICA'"),
+                    ("autorizado_por", "TEXT"),
                     ("sesion_caja_id", "INTEGER"),
                     ("gasto_id", "INTEGER"),
                     ("movimiento_financiero_id", "INTEGER"),
@@ -559,6 +579,65 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                         _safe_alter_column_direct(cur, f"ALTER TABLE liquidaciones ADD COLUMN {c_nom} {c_def};", f"liquidaciones.{c_nom}")
                 _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_liq_nom_fmov ON liquidaciones(fecha_movimiento);", "idx_liq_nom_fmov")
                 _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_liq_nom_cod ON liquidaciones(codigo_pago);", "idx_liq_nom_cod")
+
+            cur.execute("PRAGMA table_info(liquidaciones_proveedores);")
+            cols_lp = {r[1] for r in cur.fetchall()}
+            if cols_lp:
+                for c_nom, c_def in [
+                    ("origen_fondo", "TEXT DEFAULT 'CAJA_FISICA'"),
+                    ("autorizado_por", "TEXT"),
+                ]:
+                    if c_nom not in cols_lp:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE liquidaciones_proveedores ADD COLUMN {c_nom} {c_def};", f"liquidaciones_proveedores.{c_nom}")
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS fondos_financieros (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    codigo TEXT UNIQUE NOT NULL,
+                    nombre TEXT NOT NULL,
+                    tipo_fondo TEXT NOT NULL,
+                    saldo_actual REAL NOT NULL DEFAULT 0.0,
+                    numero_cuenta TEXT,
+                    entidad_bancaria TEXT,
+                    es_principal INTEGER DEFAULT 1,
+                    activo INTEGER DEFAULT 1,
+                    descripcion TEXT,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS movimientos_fondos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    codigo_movimiento TEXT UNIQUE NOT NULL,
+                    fecha TEXT NOT NULL,
+                    hora TEXT NOT NULL,
+                    fecha_registro TEXT,
+                    tipo_movimiento TEXT NOT NULL,
+                    fondo_id INTEGER NOT NULL,
+                    fondo_codigo TEXT NOT NULL,
+                    fondo_destino_codigo TEXT,
+                    direccion TEXT NOT NULL,
+                    monto REAL NOT NULL DEFAULT 0.0,
+                    saldo_anterior REAL NOT NULL DEFAULT 0.0,
+                    saldo_posterior REAL NOT NULL DEFAULT 0.0,
+                    concepto TEXT NOT NULL,
+                    motivo TEXT,
+                    referencia_documento TEXT,
+                    modulo_origen TEXT NOT NULL,
+                    entidad_origen_id TEXT,
+                    usuario TEXT NOT NULL,
+                    autorizado_por TEXT,
+                    estado TEXT DEFAULT 'Aplicado',
+                    reverso_de_id INTEGER,
+                    estado_sincronizacion TEXT DEFAULT 'SINCRONIZADO',
+                    idempotency_key TEXT UNIQUE,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mov_fondos_fecha ON movimientos_fondos(fecha);", "idx_mov_fondos_fecha")
+            _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mov_fondos_codigo ON movimientos_fondos(fondo_codigo);", "idx_mov_fondos_codigo")
+            _safe_alter_column_direct(cur, "CREATE INDEX IF NOT EXISTS idx_mov_fondos_tipo ON movimientos_fondos(tipo_movimiento);", "idx_mov_fondos_tipo")
 
             cur.execute("PRAGMA table_info(compras_inventario);")
             cols_ci = {r[1] for r in cur.fetchall()}

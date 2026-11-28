@@ -41,6 +41,10 @@ class CerrarCajaRequest(BaseModel):
     monto_transferencias_verificado: Optional[float] = None
     arqueo_cierre: Optional[Dict[str, Any]] = None
     arqueo_cierre_json: Optional[str] = None
+    monto_reservado_cambio: Optional[float] = None
+    monto_trasladado_fondo: Optional[float] = None
+    monto_retirado_cierre: Optional[float] = None
+    destino_retiro_cierre: Optional[str] = ""
 
 
 class MovimientoCajaCreateRequest(BaseModel):
@@ -61,6 +65,9 @@ class MovimientoFinancieroCreateRequest(BaseModel):
     monto: float
     metodo_pago: str = "Efectivo"
     cuenta_afectada: str = "CAJA_FISICA"
+    origen_fondo: Optional[str] = None
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     usuario: Optional[str] = None
     referencia_origen: Optional[str] = ""
     sesion_id: Optional[int] = None
@@ -150,6 +157,10 @@ async def post_cerrar_sesion(
         monto_transferencias_verificado=req.monto_transferencias_verificado,
         arqueo_cierre=req.arqueo_cierre,
         arqueo_cierre_json=req.arqueo_cierre_json,
+        monto_reservado_cambio=req.monto_reservado_cambio,
+        monto_trasladado_fondo=req.monto_trasladado_fondo,
+        monto_retirado_cierre=req.monto_retirado_cierre,
+        destino_retiro_cierre=req.destino_retiro_cierre or "",
     )
     await log_audit(
         db=db,
@@ -162,6 +173,10 @@ async def post_cerrar_sesion(
             "efectivo_esperado": res.get("efectivo_esperado"),
             "monto_real_contado": res.get("monto_real_contado"),
             "diferencia": res.get("diferencia"),
+            "monto_reservado_cambio": res.get("monto_reservado_cambio"),
+            "monto_trasladado_fondo": res.get("monto_trasladado_fondo"),
+            "monto_retirado_cierre": res.get("monto_retirado_cierre"),
+            "destino_retiro_cierre": res.get("destino_retiro_cierre"),
             "transferencias_esperadas": res.get("transferencias_esperadas"),
             "transferencias_verificadas": res.get("transferencias_verificadas"),
         },
@@ -207,6 +222,10 @@ async def get_cierres_anteriores(
                 "estado_banco": s.estado_banco or "Pendiente",
                 "arqueo_apertura_json": getattr(s, "arqueo_apertura_json", "") or "",
                 "arqueo_cierre_json": getattr(s, "arqueo_cierre_json", "") or "",
+                "monto_trasladado_fondo": float(getattr(s, "monto_trasladado_fondo", 0.0) or 0.0),
+                "monto_retirado_cierre": float(getattr(s, "monto_retirado_cierre", 0.0) or 0.0),
+                "destino_retiro_cierre": getattr(s, "destino_retiro_cierre", "") or "",
+                "monto_reservado_cambio": float(getattr(s, "monto_reservado_cambio", 0.0) or 0.0),
             }
         )
     return salida
@@ -347,6 +366,25 @@ async def post_movimiento_financiero(
             ref_orig = (req.referencia_origen or "").strip()
             gasto_vinculado_id = None
 
+            from ..services.fondos_service import FondosService, TIPOS_SALIDA_FONDO
+            cuenta_norm, metodo_norm = FondosService.normalizar_origen_fondo(
+                req.origen_fondo or req.cuenta_afectada,
+                req.metodo_pago,
+            )
+            es_salida_monetaria = tipo_up in TIPOS_SALIDA_FONDO and float(req.monto or 0.0) > 0
+
+            # Validar saldo del fondo ANTES de crear gasto vinculado si es un desembolso real
+            if es_salida_monetaria:
+                await FondosService.validar_saldo_suficiente(
+                    db=db,
+                    codigo_fondo=cuenta_norm,
+                    monto=float(req.monto),
+                    excepcion_saldo_negativo=bool(req.excepcion_saldo_negativo),
+                    es_admin=is_admin_role(current_user),
+                    autorizado_por=u_nom if req.excepcion_saldo_negativo else None,
+                    motivo_excepcion=req.motivo_excepcion or req.observaciones,
+                )
+
             # Si se registra un GASTO_PAGADO manual desde Caja sin gasto asociado, crear su Gasto vinculado
             # para evitar gastos "fantasma" que salen de caja pero desaparecen de Control de Gastos y Contabilidad.
             if tipo_up == "GASTO_PAGADO" and not ref_orig.startswith("GASTO-"):
@@ -365,9 +403,11 @@ async def post_movimiento_financiero(
                     fecha_pago=f"{f_g} {h_g}",
                     fecha_registro=f"{f_g} {h_g}",
                     estado="Pagado",
-                    metodo_pago=req.metodo_pago or "Efectivo",
+                    metodo_pago=metodo_norm,
                     tipo="Manual",
                     origen_modulo="CAJA",
+                    origen_fondo=cuenta_norm,
+                    autorizado_por=u_nom if req.excepcion_saldo_negativo else None,
                     usuario_id=current_user.id,
                     usuario_nombre=u_nom,
                     observacion=req.observaciones or "",
@@ -383,17 +423,22 @@ async def post_movimiento_financiero(
                 tipo=req.tipo,
                 concepto=req.concepto,
                 monto=req.monto,
-                metodo_pago=req.metodo_pago,
-                cuenta_afectada=req.cuenta_afectada,
+                metodo_pago=metodo_norm,
+                cuenta_afectada=cuenta_norm,
                 usuario=u_nom,
                 referencia_origen=ref_orig,
                 entidad_origen_id=str(gasto_vinculado_id) if gasto_vinculado_id else ref_orig,
                 sesion_id=req.sesion_id,
                 observaciones=req.observaciones or "",
                 estado=req.estado,
-                sincronizar_caja=req.sincronizar_caja,
+                sincronizar_caja=(req.sincronizar_caja and cuenta_norm == "CAJA_FISICA"),
                 terminal=req.terminal or "CAJA-01",
                 idempotency_key=idem_clean,
+                validar_saldo=False,  # Ya validado arriba con lock
+                excepcion_saldo_negativo=bool(req.excepcion_saldo_negativo),
+                es_admin=is_admin_role(current_user),
+                autorizado_por=u_nom if req.excepcion_saldo_negativo else None,
+                motivo_excepcion=req.motivo_excepcion,
             )
             if gasto_vinculado_id and mf.sesion_caja_id:
                 db_g.sesion_caja_id = mf.sesion_caja_id

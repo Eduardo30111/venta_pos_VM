@@ -195,6 +195,13 @@ class TestAuditoriaContableIntegral(unittest.TestCase):
     # PRUEBA 2: Nómina por transferencia ($40.000)
     # ------------------------------------------------------------------
     def test_02_nomina_por_transferencia_40000(self):
+        # Fondear cuenta bancaria con saldo real disponible antes de pagar por transferencia
+        r_fnd = self.client.post(
+            "/fondos/asignar",
+            json={"codigo_fondo": "BANCO_TRANSFERENCIA", "monto": 200000.0, "motivo": "Saldo inicial bancario prueba 2"},
+            headers=self.headers,
+        )
+        self.assertEqual(r_fnd.status_code, 200, r_fnd.text)
         arq_antes = self._get_arqueo()
         ef_antes = float(arq_antes["efectivo_esperado"])
         bc_antes = float(arq_antes["transferencias_esperadas"])

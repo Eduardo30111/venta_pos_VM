@@ -641,6 +641,89 @@ class ContabilidadApp:
         tk.Label(b_in, text="• Activos y créditos comerciales del negocio", font=("Segoe UI", 8, "italic"), bg=self.c_card, fg=self.c_text_muted).pack(side="right")
 
         # ======================================================================
+        # BLOQUE 1B: DISPONIBILIDAD FINANCIERA — 3 FONDOS INDEPENDIENTES (≠ UTILIDAD NETA)
+        # ======================================================================
+        f_fondos_box = tk.Frame(content, bg=self.c_card, relief="flat", bd=0, highlightbackground=self.c_border, highlightthickness=1)
+        f_fondos_box.pack(fill="x", pady=(0, 10))
+
+        f_fnd_hdr = tk.Frame(f_fondos_box, bg=self.c_card, padx=14, pady=(10, 4))
+        f_fnd_hdr.pack(fill="x")
+        tk.Label(
+            f_fnd_hdr,
+            text="🏦 DISPONIBILIDAD FINANCIERA — 3 FONDOS INDEPENDIENTES",
+            font=("Segoe UI", 10, "bold"),
+            bg=self.c_card,
+            fg=self.c_text,
+        ).pack(side="left")
+        tk.Label(
+            f_fnd_hdr,
+            text="  (Liquidez real disponible por origen — NO es la utilidad neta contable)",
+            font=("Segoe UI", 8, "italic"),
+            bg=self.c_card,
+            fg=self.c_text_muted,
+        ).pack(side="left")
+
+        def _abrir_traslado_cont():
+            try:
+                from interface.selector_fondo_dialog import abrir_modal_traslado_fondos
+            except ImportError:
+                from selector_fondo_dialog import abrir_modal_traslado_fondos
+            abrir_modal_traslado_fondos(self.root, usuario="Administrador", on_success=lambda _r: self.actualizar_todo())
+
+        def _abrir_asignar_cont():
+            try:
+                from interface.selector_fondo_dialog import abrir_modal_asignar_fondo
+            except ImportError:
+                from selector_fondo_dialog import abrir_modal_asignar_fondo
+            abrir_modal_asignar_fondo(self.root, usuario="Administrador", on_success=lambda _r: self.actualizar_todo())
+
+        tk.Button(
+            f_fnd_hdr,
+            text="➕ Asignar / Bancos",
+            font=("Segoe UI", 8, "bold"),
+            bg="#0F766E",
+            fg="white",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=_abrir_asignar_cont,
+        ).pack(side="right", padx=(6, 0))
+
+        tk.Button(
+            f_fnd_hdr,
+            text="⇄ Trasladar entre Fondos",
+            font=("Segoe UI", 8, "bold"),
+            bg="#2563EB",
+            fg="white",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=_abrir_traslado_cont,
+        ).pack(side="right")
+
+        f_fnd_grid = tk.Frame(f_fondos_box, bg=self.c_card, padx=14, pady=8)
+        f_fnd_grid.pack(fill="x", pady=(0, 6))
+
+        self.lbl_fondos_cards = {}
+        fondos_defs = [
+            ("caja_fisica", "💵 CAJA FÍSICA DISPONIBLE", "#059669", "#F0FDF4", "#86EFAC", "Efectivo en gaveta para cambio y pagos"),
+            ("fondo_ganancias", "💰 FONDO GANANCIAS OPERATIVAS", "#7C3AED", "#F5F3FF", "#C4B5FD", "Reservado por traslado explícito (≠ utilidad)"),
+            ("banco_disponible", "🏦 BANCO / TRANSFERENCIA", "#0284C7", "#EFF6FF", "#93C5FD", "Saldo disponible en cuentas bancarias"),
+            ("total_disponible", "📊 TOTAL FONDOS DISPONIBLES", "#0F172A", "#F8FAFC", "#CBD5E1", "Suma de liquidez real (NO es utilidad neta)"),
+        ]
+        for idx_f, (k_f, tit_f, fg_c, bg_c, bd_c, sub_f) in enumerate(fondos_defs):
+            fc = tk.Frame(f_fnd_grid, bg=bg_c, highlightbackground=bd_c, highlightthickness=1, padx=12, pady=8)
+            fc.pack(side="left", fill="both", expand=True, padx=(0 if idx_f == 0 else 6, 0))
+            tk.Label(fc, text=tit_f, font=("Segoe UI", 8, "bold"), bg=bg_c, fg=fg_c).pack(anchor="w")
+            lv = tk.Label(fc, text="$0", font=("Segoe UI", 15, "bold"), bg=bg_c, fg=fg_c)
+            lv.pack(anchor="w", pady=(2, 1))
+            ls = tk.Label(fc, text=sub_f, font=("Segoe UI", 7), bg=bg_c, fg=self.c_text_muted)
+            ls.pack(anchor="w")
+            self.lbl_fondos_cards[k_f] = (lv, ls)
+
+        # ======================================================================
         # BLOQUE 2: ¿CÓMO SE MOVIÓ EL DINERO? Y ESTADO DE RESULTADOS COMPACTO
         # ======================================================================
         f_mov_container = tk.Frame(content, bg=self.c_card, relief="flat", bd=0, highlightbackground=self.c_border, highlightthickness=1)
@@ -992,11 +1075,13 @@ class ContabilidadApp:
         tab_op = tk.Frame(nb, bg=self.c_bg)
         tab_top = tk.Frame(nb, bg=self.c_bg)
         tab_cli = tk.Frame(nb, bg=self.c_bg)
+        tab_fondos = tk.Frame(nb, bg=self.c_bg)
 
         nb.add(tab_22, text="📋 22 Conceptos Oficiales")
         nb.add(tab_op, text="👨‍💼 Rendimiento Operarios")
         nb.add(tab_top, text="⭐ Productos y Rentabilidad")
         nb.add(tab_cli, text="💳 Cartera y Fiados")
+        nb.add(tab_fondos, text="🏦 Movimientos de Fondos")
 
         # 1. TABLA 22 CONCEPTOS
         f22 = tk.Frame(tab_22, bg=self.c_card, highlightbackground=self.c_border, highlightthickness=1)
@@ -1046,6 +1131,168 @@ class ContabilidadApp:
             self.tree_cli.heading(c, text=c)
             self.tree_cli.column(c, width=180, anchor="e" if "Saldo" in c else "w")
         self.tree_cli.pack(fill="both", expand=True)
+
+        # 5. TABLA HISTORIAL DE MOVIMIENTOS DE FONDOS CON FILTROS Y REVERSO AUTORIZADO (Sección 8 y 9)
+        f_flt_fnd = tk.Frame(tab_fondos, bg=self.c_card, padx=10, pady=8, highlightbackground=self.c_border, highlightthickness=1)
+        f_flt_fnd.pack(fill="x", padx=8, pady=(8, 4))
+
+        tk.Label(f_flt_fnd, text="Fuente:", font=("Segoe UI", 8, "bold"), bg=self.c_card, fg=self.c_text).pack(side="left")
+        self.filtro_fnd_fuente = tk.StringVar(value="Todos")
+        cb_ff = ttk.Combobox(
+            f_flt_fnd,
+            textvariable=self.filtro_fnd_fuente,
+            values=["Todos", "CAJA_FISICA", "FONDO_GANANCIAS", "BANCO_TRANSFERENCIA"],
+            state="readonly",
+            width=22,
+        )
+        cb_ff.pack(side="left", padx=(4, 10))
+        cb_ff.bind("<<ComboboxSelected>>", lambda _e: self._cargar_movimientos_fondos())
+
+        tk.Label(f_flt_fnd, text="Tipo:", font=("Segoe UI", 8, "bold"), bg=self.c_card, fg=self.c_text).pack(side="left")
+        self.filtro_fnd_tipo = tk.StringVar(value="Todos")
+        cb_ft = ttk.Combobox(
+            f_flt_fnd,
+            textvariable=self.filtro_fnd_tipo,
+            values=[
+                "Todos",
+                "PAGO_NOMINA",
+                "PAGO_PROVEEDOR",
+                "GASTO_PAGADO",
+                "TRASLADO_SALIDA",
+                "TRASLADO_ENTRADA",
+                "ASIGNACION_FONDO",
+                "REVERSO_PAGO",
+                "RETIRO_CAJA",
+                "VENTA_EFECTIVO",
+                "VENTA_TRANSFERENCIA",
+            ],
+            state="readonly",
+            width=22,
+        )
+        cb_ft.pack(side="left", padx=(4, 10))
+        cb_ft.bind("<<ComboboxSelected>>", lambda _e: self._cargar_movimientos_fondos())
+
+        tk.Button(
+            f_flt_fnd,
+            text="🔄 Filtrar",
+            font=("Segoe UI", 8, "bold"),
+            bg="#2563EB",
+            fg="white",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=self._cargar_movimientos_fondos,
+        ).pack(side="left", padx=4)
+
+        tk.Button(
+            f_flt_fnd,
+            text="↩ Revertir Movimiento",
+            font=("Segoe UI", 8, "bold"),
+            bg="#DC2626",
+            fg="white",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=self._revertir_movimiento_fondo_seleccionado,
+        ).pack(side="right", padx=4)
+
+        f_tbl_fnd = tk.Frame(tab_fondos, bg=self.c_card, highlightbackground=self.c_border, highlightthickness=1)
+        f_tbl_fnd.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        cols_fnd = ("ID", "Fecha", "Tipo", "Concepto", "Fuente", "Destino", "Valor", "Usuario", "Estado", "Documento")
+        w_fnd = [45, 115, 125, 220, 145, 130, 105, 100, 75, 125]
+        self.tree_fondos = ttk.Treeview(f_tbl_fnd, columns=cols_fnd, show="headings", height=12)
+        for c, w in zip(cols_fnd, w_fnd):
+            self.tree_fondos.heading(c, text=c)
+            self.tree_fondos.column(c, width=w, anchor="e" if c == "Valor" else ("center" if c in ("ID", "Estado", "Fecha") else "w"))
+        sb_fnd = ttk.Scrollbar(f_tbl_fnd, orient="vertical", command=self.tree_fondos.yview)
+        self.tree_fondos.configure(yscrollcommand=sb_fnd.set)
+        self.tree_fondos.pack(side="left", fill="both", expand=True)
+        sb_fnd.pack(side="right", fill="y")
+
+    def _cargar_movimientos_fondos(self):
+        if not hasattr(self, "tree_fondos"):
+            return
+        try:
+            try:
+                from interface.fondos_manager import listar_movimientos_fondos
+            except ImportError:
+                from fondos_manager import listar_movimientos_fondos
+            f_ini = self.fecha_ini_var.get().strip() if hasattr(self, "fecha_ini_var") else None
+            f_fin = self.fecha_fin_var.get().strip() if hasattr(self, "fecha_fin_var") else None
+            movs = listar_movimientos_fondos(
+                fecha_inicio=f_ini or None,
+                fecha_fin=f_fin or None,
+                tipo_movimiento=self.filtro_fnd_tipo.get(),
+                fondo_codigo=self.filtro_fnd_fuente.get(),
+                limit=300,
+            )
+            self.tree_fondos.delete(*self.tree_fondos.get_children())
+            for m in movs:
+                sgn = "+" if m.get("direccion") == "ENTRADA" else "-"
+                val_txt = f"{sgn}${float(m.get('monto', 0.0)):,.0f}"
+                f_txt = f"{m.get('fecha', '')} {str(m.get('hora', ''))[:5]}".strip()
+                self.tree_fondos.insert(
+                    "",
+                    "end",
+                    values=(
+                        m.get("id", ""),
+                        f_txt,
+                        m.get("tipo_movimiento", ""),
+                        m.get("concepto", ""),
+                        m.get("fondo_nombre", m.get("fondo_codigo", "")),
+                        m.get("fondo_destino_nombre", "") or "—",
+                        val_txt,
+                        m.get("usuario", ""),
+                        m.get("estado", "Aplicado"),
+                        m.get("referencia_documento", ""),
+                    ),
+                )
+        except Exception:
+            pass
+
+    def _revertir_movimiento_fondo_seleccionado(self):
+        sel = self.tree_fondos.selection() if hasattr(self, "tree_fondos") else ()
+        if not sel:
+            messagebox.showwarning("Selección Requerida", "Seleccione un movimiento de fondo para revertir.", parent=self.root)
+            return
+        vals = self.tree_fondos.item(sel[0], "values")
+        if not vals:
+            return
+        mov_id = int(vals[0])
+        estado = str(vals[8])
+        if estado == "Revertido":
+            messagebox.showinfo("Ya Revertido", f"El movimiento #{mov_id} ya fue revertido anteriormente.", parent=self.root)
+            return
+        from tkinter import simpledialog
+        motivo = simpledialog.askstring(
+            "Autorización de Reverso",
+            f"¿Motivo obligatorio para revertir el movimiento #{mov_id} ({vals[3]} — {vals[6]})?\n(Mínimo 5 caracteres):",
+            parent=self.root,
+        )
+        if not motivo or len(motivo.strip()) < 5:
+            if motivo is not None:
+                messagebox.showwarning("Motivo Insuficiente", "El motivo debe tener al menos 5 caracteres.", parent=self.root)
+            return
+        try:
+            try:
+                from interface.fondos_manager import revertir_movimiento_fondo
+            except ImportError:
+                from fondos_manager import revertir_movimiento_fondo
+            res = revertir_movimiento_fondo(mov_id, motivo.strip())
+            messagebox.showinfo(
+                "Reverso Exitoso",
+                f"✅ Movimiento #{mov_id} revertido auditadamente.\n"
+                f"• Fondo restituido: {res.get('fondo_codigo')}\n"
+                f"• Valor restituido: ${float(res.get('monto_restituido', 0.0)):,.0f} COP\n"
+                f"• Código reverso: {res.get('codigo_reverso')}",
+                parent=self.root,
+            )
+            self.actualizar_todo()
+        except Exception as exc:
+            messagebox.showerror("Error en Reverso", str(exc), parent=self.root)
 
     # --------------------------------------------------------------------------
     # 4. PANTALLA 3: CIERRE DE CAJA (DOS BLOQUES CLAROS: EFECTIVO Y BANCOS)
@@ -1352,6 +1599,31 @@ class ContabilidadApp:
 
         val_inv = self.metricas_actuales.get("valor_inventario", kpis.get("J_valor_inventario", 0.0))
         self.lbl_inventario_banner.config(text=f"${val_inv:,.0f}")
+
+        # 2B. Disponibilidad real de los 3 fondos independientes (NO es utilidad neta)
+        if hasattr(self, "lbl_fondos_cards"):
+            disp_f = self.metricas_actuales.get("disponibilidad_fondos")
+            if not isinstance(disp_f, dict):
+                try:
+                    try:
+                        from interface.fondos_manager import obtener_saldos_fondos
+                    except ImportError:
+                        from fondos_manager import obtener_saldos_fondos
+                    disp_f = obtener_saldos_fondos()
+                except Exception:
+                    disp_f = {}
+            s_caja = float(disp_f.get("caja_fisica", 0.0) or 0.0)
+            s_gan = float(disp_f.get("fondo_ganancias_operativas", 0.0) or 0.0)
+            s_ban = float(disp_f.get("banco_disponible", 0.0) or 0.0)
+            s_tot = float(disp_f.get("total_fondos_disponibles", s_caja + s_gan + s_ban) or 0.0)
+            self.lbl_fondos_cards["caja_fisica"][0].config(text=f"${s_caja:,.0f}")
+            self.lbl_fondos_cards["fondo_ganancias"][0].config(text=f"${s_gan:,.0f}")
+            self.lbl_fondos_cards["banco_disponible"][0].config(text=f"${s_ban:,.0f}")
+            self.lbl_fondos_cards["total_disponible"][0].config(text=f"${s_tot:,.0f}")
+            cuentas_b = disp_f.get("cuentas_bancarias") or []
+            if len(cuentas_b) > 1:
+                self.lbl_fondos_cards["banco_disponible"][1].config(text=f"{len(cuentas_b)} cuentas bancarias activas")
+        self._cargar_movimientos_fondos()
 
         # 3. Sección "¿Cómo se movió el dinero?"
         ef_ventas = rv.get("efectivo", 0.0)

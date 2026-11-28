@@ -9,7 +9,7 @@ from .proveedor import Proveedor, LiquidacionProveedor, AjusteLiquidacionProveed
 from .cliente import Cliente
 from .venta import Venta, DetalleVenta, Pago
 from .inventario import MovimientoInventario, TrasladoInventario, CompraInventario, DetalleCompra
-from .caja import SesionCaja, MovimientoCaja, MovimientoFinanciero
+from .caja import FondoFinanciero, MovimientoFondo, SesionCaja, MovimientoCaja, MovimientoFinanciero
 from .nomina import Comision, Liquidacion, Asistencia
 from .finanzas import CuentaPorCobrar, Abono, CuentaPorPagar, Gasto, GastoRecurrente, MovimientoCuentaCliente, AuditoriaReconciliacionFinanciera
 from .auditoria import AuditLog

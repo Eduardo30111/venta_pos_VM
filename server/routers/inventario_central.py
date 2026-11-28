@@ -1539,18 +1539,17 @@ async def registrar_compra_endpoint(
                 await db.flush()
                 cxp_id_generada = cxp_cmp.id
                 await VentaService._recalcular_acumulados_proveedor(db, prov_id)
-            elif (not es_credito_compra) and met_compra_raw and total_compra > 0:
+            elif (not es_credito_compra) and (met_compra_raw or getattr(req, "origen_fondo", None)) and total_compra > 0:
                 from ..services.caja_service import CajaService
-                m_low = met_compra_raw.lower()
-                if m_low in ("transferencia", "nequi", "daviplata", "bancolombia", "banco", "qr"):
-                    m_norm = "Transferencia"
-                    cta_af = "BANCO_TRANSFERENCIA"
-                elif m_low in ("otra cuenta", "otro", "otra"):
-                    m_norm = "Otra cuenta"
-                    cta_af = "OTRA_CUENTA"
-                else:
-                    m_norm = "Efectivo"
-                    cta_af = "CAJA_FISICA"
+                from ..services.fondos_service import FondosService
+                from ..middleware.auth import is_admin_role
+
+                cta_af, m_norm = FondosService.normalizar_origen_fondo(
+                    getattr(req, "origen_fondo", None),
+                    met_compra_raw or "Efectivo",
+                )
+                exc_neg = bool(getattr(req, "excepcion_saldo_negativo", False))
+                mot_exc = getattr(req, "motivo_excepcion", None)
                 mf_cmp = await CajaService.registrar_movimiento_financiero(
                     db=db,
                     tipo="COMPRA_INVENTARIO",
@@ -1571,6 +1570,11 @@ async def registrar_compra_endpoint(
                     fecha_str=f_str,
                     hora_str=h_str,
                     idempotency_key=f"MF-COMPRA-{idem_key or compra.id}",
+                    validar_saldo=True,
+                    excepcion_saldo_negativo=exc_neg,
+                    es_admin=is_admin_role(current_user),
+                    autorizado_por=usuario_nom if exc_neg else None,
+                    motivo_excepcion=mot_exc,
                 )
                 mf_compra_id = mf_cmp.id
                 compra.sesion_caja_id = mf_cmp.sesion_caja_id

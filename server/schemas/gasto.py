@@ -16,6 +16,9 @@ class GastoBase(BaseModel):
     frecuencia: Optional[str] = "Único"
     estado: Optional[str] = "Pagado"
     metodo_pago: str = "Efectivo"
+    origen_fondo: Optional[str] = None
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     tipo: str = "Manual"
     proveedor: Optional[str] = ""
     comprobante: Optional[str] = ""
@@ -53,6 +56,9 @@ class GastoUpdate(BaseModel):
 
 class PagarGastoRequest(BaseModel):
     metodo_pago: str = "Efectivo"
+    origen_fondo: Optional[str] = None
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     comprobante: Optional[str] = ""
     terminal_id: Optional[int] = 1
     terminal: Optional[str] = None

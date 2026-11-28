@@ -164,6 +164,9 @@ class CompraCreate(BaseModel):
     observaciones: Optional[str] = ""
     tipo_pago: Optional[str] = None
     metodo_pago: Optional[str] = None
+    origen_fondo: Optional[str] = None
+    excepcion_saldo_negativo: bool = False
+    motivo_excepcion: Optional[str] = None
     generar_cuenta_por_pagar: bool = False
     sesion_caja_id: Optional[int] = None
     idempotency_key: Optional[str] = None

@@ -75,6 +75,8 @@ class Gasto(Base):
     sesion_caja_id = Column(Integer, nullable=True)
     referencia_id = Column(Integer, nullable=True)
     origen_modulo = Column(String, default="GASTOS", nullable=True)
+    origen_fondo = Column(String, nullable=True)
+    autorizado_por = Column(String, nullable=True)
     fecha_registro = Column(String, nullable=True)
     usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=False)
     usuario_nombre = Column(String, nullable=True)

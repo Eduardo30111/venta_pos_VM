@@ -789,13 +789,19 @@ def iniciar_nomina(parent_pid="", parent=None):
 
         cb_tipo.bind("<<ComboboxSelected>>", on_tipo_change)
 
-        tk.Label(body, text="Método de Pago (Afectación de Tesorería):", font=("Segoe UI", 9, "bold"), bg=t_d["bg_surface"], fg=t_d["text_primary"]).pack(anchor="w")
-        metodo_var = tk.StringVar(value="Efectivo")
-        cb_metodo = ttk.Combobox(body, textvariable=metodo_var, values=["Efectivo", "Transferencia"], state="readonly", width=28)
-        cb_metodo.pack(anchor="w", pady=(2, 4))
+        tk.Label(body, text="Estado del Registro:", font=("Segoe UI", 9, "bold"), bg=t_d["bg_surface"], fg=t_d["text_primary"]).pack(anchor="w")
+        estado_pago_var = tk.StringVar(value="Liquidado")
+        cb_estado_p = ttk.Combobox(
+            body,
+            textvariable=estado_pago_var,
+            values=["Liquidado", "Pendiente"],
+            state="readonly",
+            width=28,
+        )
+        cb_estado_p.pack(anchor="w", pady=(2, 4))
         tk.Label(
             body,
-            text="• Efectivo: descuenta de Caja Física (Control de Caja)\n• Transferencia: registra salida por Banco sin restar efectivo físico",
+            text="• Liquidado: preguntará de qué fondo sale el dinero (Caja física / Fondo de ganancias operativas / Banco)\n• Pendiente: registra la obligación laboral sin descontar ningún fondo",
             font=("Segoe UI", 8), bg=t_d["bg_surface"], fg=t_d["text_muted"], justify="left"
         ).pack(anchor="w", pady=(0, 8))
 
@@ -830,11 +836,44 @@ def iniciar_nomina(parent_pid="", parent=None):
                 messagebox.showerror("Error", "El monto a pagar debe ser mayor a $0 COP.", parent=dlg)
                 return
 
+            est_p = estado_pago_var.get()
+            origen_f = None
+            met_f = "Pendiente"
+            ref_f = ""
+            exc_neg = False
+            mot_exc = ""
+            nom_fondo_txt = "Ninguno (Obligación Pendiente)"
+
+            if est_p != "Pendiente":
+                try:
+                    from .selector_fondo_dialog import solicitar_origen_dinero
+                except ImportError:
+                    from selector_fondo_dialog import solicitar_origen_dinero
+                sel_f = solicitar_origen_dinero(
+                    dlg,
+                    titulo="Origen del Dinero — Pago de Nómina",
+                    concepto=f"{tipo_var.get()} a {nombre_emp}",
+                    monto=m_limpio,
+                )
+                if not sel_f:
+                    return
+                origen_f = sel_f["origen_fondo"]
+                met_f = sel_f["metodo_pago"]
+                ref_f = sel_f.get("referencia", "")
+                exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
+                mot_exc = sel_f.get("motivo_excepcion", "")
+                nom_fondo_txt = sel_f["nombre_fondo"]
+
             res = registrar_pago_nomina(
                 usuario_id=id_emp,
                 monto_pagado=m_limpio,
                 tipo_pago=tipo_var.get(),
-                metodo_pago=metodo_var.get(),
+                metodo_pago=met_f,
+                origen_fondo=origen_f,
+                estado_pago=est_p,
+                excepcion_saldo_negativo=exc_neg,
+                motivo_excepcion=mot_exc,
+                comprobante=ref_f,
                 periodo_inicio=p_ini_var.get().strip(),
                 periodo_fin=p_fin_var.get().strip(),
                 responsable=resp_var.get().strip() or "Administrador",
@@ -851,7 +890,7 @@ def iniciar_nomina(parent_pid="", parent=None):
             messagebox.showinfo(
                 "✅ Pago de Nómina Registrado",
                 f"{res.get('mensaje')}\n\n"
-                f"• Cuenta afectada: {res.get('cuenta_afectada')}\n"
+                f"• Fondo debitado: {nom_fondo_txt}\n"
                 f"• Saldo pendiente restante: {_fmt_cop(res.get('saldo_restante', 0.0))}\n"
                 f"• Estado de sincronización: {sync_txt}",
                 parent=dlg
@@ -1976,17 +2015,28 @@ def iniciar_nomina(parent_pid="", parent=None):
             ref = e_ref.get().strip()
             notas = e_notas.get().strip()
 
-            msg_confirm = (
-                f"¿Confirmar pago a '{nombre}'?\n\n"
-                f"• Monto a pagar: {_fmt_cop(monto_val)}\n"
-                f"• Fecha real del movimiento: {f_norm} {h_norm}\n"
-                f"• Método: {metodo}\n"
-                f"• Saldo que quedará pendiente: {_fmt_cop(max(0.0, saldo_actual - monto_val))}\n\n"
-                f"Esta operación afectará la contabilidad operativa del día {f_norm}."
-            )
+            # Selección obligatoria de origen del dinero mostrando los 3 saldos disponibles en vivo
+            try:
+                from .selector_fondo_dialog import solicitar_origen_dinero
+            except ImportError:
+                from selector_fondo_dialog import solicitar_origen_dinero
 
-            if not messagebox.askyesno("Confirmar Pago", msg_confirm, parent=modal):
+            sel_f = solicitar_origen_dinero(
+                modal,
+                titulo=f"Origen del Dinero — Pago a Proveedor",
+                concepto=f"Liquidación / Abono a '{nombre}' (Fecha contable: {f_norm})",
+                monto=monto_val,
+                referencia_default=ref,
+            )
+            if not sel_f:
                 return
+
+            origen_f = sel_f["origen_fondo"]
+            metodo = sel_f["metodo_pago"]
+            if sel_f.get("referencia"):
+                ref = sel_f["referencia"]
+            exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
+            mot_exc = sel_f.get("motivo_excepcion", "")
 
             # Protección contra doble clic
             btn_confirmar.config(state="disabled", text="⏳ Procesando pago...")
@@ -2001,6 +2051,9 @@ def iniciar_nomina(parent_pid="", parent=None):
                     saldo_actual=saldo_actual,
                     monto_abono=monto_val,
                     metodo_pago=metodo,
+                    origen_fondo=origen_f,
+                    excepcion_saldo_negativo=exc_neg,
+                    motivo_excepcion=mot_exc,
                     referencia_comprobante=ref,
                     usuario_nombre="Administrador",
                     notas=notas,
@@ -2017,9 +2070,9 @@ def iniciar_nomina(parent_pid="", parent=None):
                         f"Se registró correctamente el pago a '{nombre}'.\n\n"
                         f"• Recibo: {recibo}\n"
                         f"• Monto Pagado: {_fmt_cop(res.get('monto_pagado', monto_val))}\n"
+                        f"• Fondo debitado: {sel_f['nombre_fondo']}\n"
                         f"• Fecha Contable: {f_norm} {h_norm}\n"
                         f"• Saldo Restante: {_fmt_cop(res.get('saldo_restante', 0.0))}\n"
-                        f"• Medio: {metodo}\n"
                         f"• Facturas liquidadas: {res.get('cuentas_afectadas', 0)}",
                         parent=ventana
                     )

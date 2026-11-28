@@ -54,7 +54,8 @@ class TestAuditoriaIdempotenciaExhaustiva(unittest.TestCase):
                 numeros_compra = {r.json()["numero_compra"] for r in respuestas_cmp}
                 self.assertEqual(len(numeros_compra), 1, f"Se crearon múltiples números de compra: {numeros_compra}")
 
-                # 2. GASTOS: 10 peticiones concurrentes simultáneas
+                # 2. GASTOS: 10 peticiones concurrentes simultáneas (con caja fondeada para validar fondos reales)
+                await client.post("/caja/abrir", json={"monto_inicial": 500000.0, "terminal_id": 1}, headers=headers)
                 idem_gasto = f"idem-concurrente-gasto-{ts}"
                 payload_gasto = {
                     "categoria": "Servicios",
