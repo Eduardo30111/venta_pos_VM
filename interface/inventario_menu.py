@@ -55,20 +55,10 @@ try:
         obtener_kardex, obtener_historial_traslados, obtener_historial_compras,
         obtener_detalle_compra, editar_compra, eliminar_compra,
         obtener_alertas_inventario, obtener_resumen_indicadores,
+        obtener_historial_ventas_producto,
         TODAS_LAS_UNIDADES, UNIDADES_DISCRETAS
     )
     from interface.database_manager import conectar_db
-except ImportError:
-    pass
-
-try:
-    from table_filter_sorter import (
-        TreeviewSortManager, normalizar_texto, coincide_busqueda, insertar_estado_vacio
-    )
-except ImportError:
-    from interface.table_filter_sorter import (
-        TreeviewSortManager, normalizar_texto, coincide_busqueda, insertar_estado_vacio
-    )
 except ImportError:
     from inventario_manager import (
         obtener_catalogo, obtener_articulo_por_codigo, sugerir_proximo_codigo,
@@ -78,9 +68,19 @@ except ImportError:
         obtener_kardex, obtener_historial_traslados, obtener_historial_compras,
         obtener_detalle_compra, editar_compra, eliminar_compra,
         obtener_alertas_inventario, obtener_resumen_indicadores,
+        obtener_historial_ventas_producto,
         TODAS_LAS_UNIDADES, UNIDADES_DISCRETAS
     )
     from database_manager import conectar_db
+
+try:
+    from table_filter_sorter import (
+        TreeviewSortManager, normalizar_texto, coincide_busqueda, insertar_estado_vacio
+    )
+except ImportError:
+    from interface.table_filter_sorter import (
+        TreeviewSortManager, normalizar_texto, coincide_busqueda, insertar_estado_vacio
+    )
 
 # 💵 Formateadores
 def formato_peso(valor):
@@ -751,6 +751,611 @@ def modal_productos_distribuidor(parent_modal, proveedor_id, proveedor_nombre, o
     cargar_articulos()
     var_filtro_dist.trace_add("write", lambda *a: cargar_articulos(var_filtro_dist.get()))
 
+
+# ==============================================================================
+# HISTORIAL DE VENTAS POR PRODUCTO EN CATÁLOGOS (SOLO CONSULTA)
+# ==============================================================================
+
+def _abrir_selector_fecha_calendario(parent_win, var_fecha, titulo="Seleccionar Fecha"):
+    """Selector de fecha emergente nativo en Tkinter (compatible con macOS y Windows)."""
+    import calendar
+
+    pop = tk.Toplevel(parent_win)
+    pop.title(titulo)
+    t_p = aplicar_tema(pop)
+    calcular_geometria_segura(pop, 290, 275, 270, 255)
+    pop.configure(bg=t_p["bg_surface"])
+    pop.transient(parent_win)
+    pop.grab_set()
+
+    hoy = datetime.now()
+    anio_sel = hoy.year
+    mes_sel = hoy.month
+    val_actual = (var_fecha.get() or "").strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            dt_parsed = datetime.strptime(val_actual[:10], fmt)
+            anio_sel = dt_parsed.year
+            mes_sel = dt_parsed.month
+            break
+        except Exception:
+            pass
+
+    estado_cal = {"year": anio_sel, "month": mes_sel}
+    nombres_meses = [
+        "", "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
+        "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre",
+    ]
+
+    nav_bar = tk.Frame(pop, bg=t_p["bg_header"], padx=8, pady=6)
+    nav_bar.pack(fill="x")
+
+    lbl_mes = tk.Label(
+        nav_bar,
+        text="",
+        font=("Segoe UI", 10, "bold"),
+        bg=t_p["bg_header"],
+        fg=t_p["text_header"],
+    )
+
+    grid_dias = tk.Frame(pop, bg=t_p["bg_surface"], padx=8, pady=6)
+    grid_dias.pack(fill="both", expand=True)
+
+    def _elegir_dia(d_num):
+        f_iso = f"{estado_cal['year']:04d}-{estado_cal['month']:02d}-{d_num:02d}"
+        var_fecha.set(f_iso)
+        pop.destroy()
+
+    def _renderizar_mes():
+        for w in grid_dias.winfo_children():
+            w.destroy()
+        y = estado_cal["year"]
+        m = estado_cal["month"]
+        lbl_mes.config(text=f"{nombres_meses[m]} {y}")
+
+        dias_sem = ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"]
+        for col_i, d_nom in enumerate(dias_sem):
+            tk.Label(
+                grid_dias,
+                text=d_nom,
+                font=("Segoe UI", 8, "bold"),
+                bg=t_p["bg_surface"],
+                fg=t_p["text_muted"],
+                width=3,
+            ).grid(row=0, column=col_i, padx=1, pady=2)
+
+        cal = calendar.Calendar(firstweekday=0)
+        semanas = cal.monthdayscalendar(y, m)
+        for r_idx, sem in enumerate(semanas, start=1):
+            for c_idx, dia in enumerate(sem):
+                if dia == 0:
+                    tk.Label(grid_dias, text="", bg=t_p["bg_surface"], width=3).grid(row=r_idx, column=c_idx)
+                else:
+                    es_hoy = (y == hoy.year and m == hoy.month and dia == hoy.day)
+                    bg_btn = t_p["btn_primary_bg"] if es_hoy else t_p["bg_surface_alt"]
+                    fg_btn = t_p["btn_primary_fg"] if es_hoy else t_p["text_main"]
+                    btn_d = tk.Button(
+                        grid_dias,
+                        text=str(dia),
+                        width=3,
+                        font=("Segoe UI", 8, "bold" if es_hoy else "normal"),
+                        bg=bg_btn,
+                        fg=fg_btn,
+                        relief="flat",
+                        cursor="hand2",
+                        command=lambda dn=dia: _elegir_dia(dn),
+                    )
+                    btn_d.grid(row=r_idx, column=c_idx, padx=1, pady=1, sticky="nsew")
+        for ci in range(7):
+            grid_dias.columnconfigure(ci, weight=1)
+
+    def _mes_ant():
+        if estado_cal["month"] == 1:
+            estado_cal["month"] = 12
+            estado_cal["year"] -= 1
+        else:
+            estado_cal["month"] -= 1
+        _renderizar_mes()
+
+    def _mes_sig():
+        if estado_cal["month"] == 12:
+            estado_cal["month"] = 1
+            estado_cal["year"] += 1
+        else:
+            estado_cal["month"] += 1
+        _renderizar_mes()
+
+    crear_boton(nav_bar, "◀", _mes_ant, tipo="secondary", tam_fuente=8, padx=6, pady=1).pack(side="left")
+    crear_boton(nav_bar, "▶", _mes_sig, tipo="secondary", tam_fuente=8, padx=6, pady=1).pack(side="right")
+    lbl_mes.pack(side="left", expand=True)
+
+    foot_cal = tk.Frame(pop, bg=t_p["bg_surface_alt"], padx=8, pady=6)
+    foot_cal.pack(fill="x", side="bottom")
+    crear_boton(
+        foot_cal,
+        "Hoy",
+        lambda: (var_fecha.set(hoy.strftime("%Y-%m-%d")), pop.destroy()),
+        tipo="primary",
+        tam_fuente=8,
+        padx=8,
+        pady=2,
+    ).pack(side="left")
+    crear_boton(foot_cal, "Cerrar", pop.destroy, tipo="secondary", tam_fuente=8, padx=8, pady=2).pack(side="right")
+
+    pop.bind("<Escape>", lambda e: pop.destroy())
+    _renderizar_mes()
+    return pop
+
+
+def abrir_modal_historial_ventas_producto(
+    parent_win,
+    codigo,
+    producto_id=None,
+    tipo_producto=None,
+    info_inicial=None,
+    conn=None,
+):
+    """
+    Ventana emergente (modal) de solo consulta que muestra el historial de ventas
+    exclusivo del producto seleccionado en Gestión de inventarios -> Catálogos.
+    """
+    info_base = info_inicial if isinstance(info_inicial, dict) else {}
+    cod_str = str(codigo if codigo is not None else info_base.get("codigo", "")).strip()
+    nom_init = str(info_base.get("nombre", "") or "").strip()
+    cat_init = str(info_base.get("categoria", "") or "").strip()
+    unid_init = str(info_base.get("unidad_medida", "Unidad") or "Unidad").strip()
+
+    modal = tk.Toplevel(parent_win)
+    modal.title(f"Historial de venta — {cod_str} {nom_init}".strip())
+    t_m = aplicar_tema(modal)
+    calcular_geometria_segura(modal, 1100, 660, 880, 520)
+    modal.configure(bg=t_m["bg_app"])
+    modal.transient(parent_win)
+    modal.grab_set()
+
+    def _fmt_moneda_hist(valor):
+        try:
+            v = float(valor or 0.0)
+            if v < -0.004:
+                return f"-${abs(v):,.0f} COP"
+            return f"${v:,.0f} COP"
+        except Exception:
+            return "$0 COP"
+
+    # 1. Encabezado con identificación clara del producto seleccionado
+    hdr = tk.Frame(modal, bg=t_m["bg_header"], padx=20, pady=12)
+    hdr.pack(fill="x")
+
+    tk.Label(
+        hdr,
+        text="🧾 HISTORIAL DE VENTAS DEL PRODUCTO",
+        font=("Segoe UI", 14, "bold"),
+        bg=t_m["bg_header"],
+        fg=t_m["text_header"],
+    ).pack(anchor="w")
+
+    f_ident = tk.Frame(hdr, bg=t_m["bg_header"])
+    f_ident.pack(fill="x", pady=(6, 0))
+
+    lbl_prod_cod = tk.Label(
+        f_ident,
+        text=f"Código: {cod_str or '—'}",
+        font=("Segoe UI", 10, "bold"),
+        bg=t_m["bg_badge"],
+        fg=t_m["text_header"],
+        padx=10,
+        pady=3,
+    )
+    lbl_prod_cod.pack(side="left", padx=(0, 10))
+
+    lbl_prod_nom = tk.Label(
+        f_ident,
+        text=f"Producto: {nom_init or 'Consultando...'}",
+        font=("Segoe UI", 10, "bold"),
+        bg=t_m["bg_header"],
+        fg=t_m["text_header"],
+    )
+    lbl_prod_nom.pack(side="left", padx=(0, 14))
+
+    lbl_prod_cat = tk.Label(
+        f_ident,
+        text=f"Categoría: {cat_init}" if cat_init else "",
+        font=("Segoe UI", 10),
+        bg=t_m["bg_header"],
+        fg=t_m["text_header_sub"],
+    )
+    lbl_prod_cat.pack(side="left")
+
+    # 2. Pie inferior fijo: Totales del período consultado + Botón Cerrar
+    footer = tk.Frame(modal, bg=t_m["bg_surface_alt"], bd=1, relief="solid", padx=16, pady=10)
+    footer.pack(fill="x", side="bottom")
+
+    f_totales_cards = tk.Frame(footer, bg=t_m["bg_surface_alt"])
+    f_totales_cards.pack(side="left", fill="x", expand=True)
+
+    es_osc = theme_mgr.es_oscuro()
+    col_unid = "#38BDF8" if es_osc else "#0284C7"
+    col_din = "#34D399" if es_osc else "#047857"
+    col_trx = "#A78BFA" if es_osc else "#7C3AED"
+    col_anul = "#F87171" if es_osc else "#DC2626"
+    col_dev = "#FBBF24" if es_osc else "#D97706"
+
+    def _crear_card_total(parent_f, etiqueta, valor_inicial, color_valor):
+        card = tk.Frame(parent_f, bg=t_m["bg_surface"], bd=1, relief="solid", padx=12, pady=6)
+        card.pack(side="left", padx=(0, 10))
+        tk.Label(
+            card,
+            text=etiqueta,
+            font=("Segoe UI", 8, "bold"),
+            bg=t_m["bg_surface"],
+            fg=t_m["text_muted"],
+        ).pack(anchor="w")
+        lbl_v = tk.Label(
+            card,
+            text=valor_inicial,
+            font=("Segoe UI", 11, "bold"),
+            bg=t_m["bg_surface"],
+            fg=color_valor,
+        )
+        lbl_v.pack(anchor="w")
+        return lbl_v
+
+    lbl_tot_unidades = _crear_card_total(f_totales_cards, "📦 UNIDADES VENDIDAS", "0", col_unid)
+    lbl_tot_dinero = _crear_card_total(f_totales_cards, "💰 TOTAL DINERO VENDIDO", "$0 COP", col_din)
+    lbl_tot_transacciones = _crear_card_total(f_totales_cards, "🧾 TRANSACCIONES", "0", col_trx)
+
+    lbl_nota_anuladas = tk.Label(
+        f_totales_cards,
+        text="",
+        font=("Segoe UI", 8, "italic"),
+        bg=t_m["bg_surface_alt"],
+        fg=col_anul,
+    )
+    lbl_nota_anuladas.pack(side="left", padx=(4, 0))
+
+    crear_boton(
+        footer,
+        "Cerrar",
+        modal.destroy,
+        tipo="secondary",
+        icono="✖",
+        tam_fuente=9,
+        padx=14,
+        pady=5,
+    ).pack(side="right", padx=(10, 0))
+
+    # 3. Barra superior de filtros por fecha
+    bar_filtros = tk.Frame(modal, bg=t_m["bg_surface"], bd=1, relief="solid", padx=14, pady=10)
+    bar_filtros.pack(fill="x", padx=15, pady=(12, 8))
+
+    hoy_iso = datetime.now().strftime("%Y-%m-%d")
+    var_fecha_ini = tk.StringVar(master=modal, value=hoy_iso)
+    var_fecha_fin = tk.StringVar(master=modal, value=hoy_iso)
+
+    tk.Label(
+        bar_filtros,
+        text="Fecha inicial:",
+        font=("Segoe UI", 9, "bold"),
+        bg=t_m["bg_surface"],
+        fg=t_m["text_main"],
+    ).pack(side="left", padx=(0, 4))
+
+    e_fecha_ini = tk.Entry(
+        bar_filtros,
+        textvariable=var_fecha_ini,
+        width=12,
+        font=("Segoe UI", 9),
+        bg=t_m["input_bg"],
+        fg=t_m["input_fg"],
+        insertbackground=t_m["input_insert"],
+        relief="solid",
+        bd=1,
+    )
+    e_fecha_ini.pack(side="left", padx=(0, 2), ipady=2)
+
+    crear_boton(
+        bar_filtros,
+        "📅",
+        lambda: _abrir_selector_fecha_calendario(modal, var_fecha_ini, "Fecha inicial"),
+        tipo="secondary",
+        tam_fuente=8,
+        padx=5,
+        pady=2,
+    ).pack(side="left", padx=(0, 12))
+
+    tk.Label(
+        bar_filtros,
+        text="Fecha final:",
+        font=("Segoe UI", 9, "bold"),
+        bg=t_m["bg_surface"],
+        fg=t_m["text_main"],
+    ).pack(side="left", padx=(0, 4))
+
+    e_fecha_fin = tk.Entry(
+        bar_filtros,
+        textvariable=var_fecha_fin,
+        width=12,
+        font=("Segoe UI", 9),
+        bg=t_m["input_bg"],
+        fg=t_m["input_fg"],
+        insertbackground=t_m["input_insert"],
+        relief="solid",
+        bd=1,
+    )
+    e_fecha_fin.pack(side="left", padx=(0, 2), ipady=2)
+
+    crear_boton(
+        bar_filtros,
+        "📅",
+        lambda: _abrir_selector_fecha_calendario(modal, var_fecha_fin, "Fecha final"),
+        tipo="secondary",
+        tam_fuente=8,
+        padx=5,
+        pady=2,
+    ).pack(side="left", padx=(0, 12))
+
+    lbl_estado_periodo = tk.Label(
+        bar_filtros,
+        text="",
+        font=("Segoe UI", 8, "italic"),
+        bg=t_m["bg_surface"],
+        fg=t_m["text_muted"],
+    )
+    lbl_estado_periodo.pack(side="right", padx=4)
+
+    # 4. Banner informativo cuando no existen ventas en el período seleccionado
+    f_aviso_vacio = tk.Frame(modal, bg=t_m["bg_surface"], bd=1, relief="solid", padx=12, pady=6)
+    lbl_aviso_vacio = tk.Label(
+        f_aviso_vacio,
+        text="",
+        font=("Segoe UI", 9, "bold"),
+        bg=t_m["bg_surface"],
+        fg=t_m["text_secondary"],
+    )
+    lbl_aviso_vacio.pack(anchor="w")
+
+    # 5. Tabla desplazable de historial de ventas
+    frame_tabla = tk.Frame(modal, bg=t_m["bg_surface"], bd=1, relief="solid")
+    frame_tabla.pack(fill="both", expand=True, padx=15, pady=(0, 12))
+
+    cols_hist = (
+        "Fecha de venta",
+        "Hora",
+        "Factura / Comprobante",
+        "Cantidad vendida",
+        "Precio unitario",
+        "Descuento",
+        "Total vendido",
+        "Método de pago",
+        "Vendedor responsable",
+        "Estado",
+    )
+    tree_hist = ttk.Treeview(frame_tabla, columns=cols_hist, show="headings", selectmode="browse")
+    for col_name in cols_hist:
+        tree_hist.heading(col_name, text=col_name)
+
+    tree_hist.column("Fecha de venta", width=100, anchor="center")
+    tree_hist.column("Hora", width=78, anchor="center")
+    tree_hist.column("Factura / Comprobante", width=130, anchor="center")
+    tree_hist.column("Cantidad vendida", width=110, anchor="center")
+    tree_hist.column("Precio unitario", width=110, anchor="e")
+    tree_hist.column("Descuento", width=95, anchor="e")
+    tree_hist.column("Total vendido", width=115, anchor="e")
+    tree_hist.column("Método de pago", width=125, anchor="center")
+    tree_hist.column("Vendedor responsable", width=135, anchor="w")
+    tree_hist.column("Estado", width=90, anchor="center")
+
+    tree_hist.tag_configure("Anulada", foreground=col_anul, font=("Segoe UI", 9, "italic"))
+    tree_hist.tag_configure("Devolucion", foreground=col_dev, font=("Segoe UI", 9, "bold"))
+
+    sort_mgr_hist = TreeviewSortManager(tree_hist)
+
+    sc_y = ttk.Scrollbar(frame_tabla, orient="vertical", command=tree_hist.yview)
+    sc_x = ttk.Scrollbar(frame_tabla, orient="horizontal", command=tree_hist.xview)
+    tree_hist.configure(yscrollcommand=sc_y.set, xscrollcommand=sc_x.set)
+    tree_hist.grid(row=0, column=0, sticky="nsew")
+    sc_y.grid(row=0, column=1, sticky="ns")
+    sc_x.grid(row=1, column=0, sticky="ew")
+    frame_tabla.rowconfigure(0, weight=1)
+    frame_tabla.columnconfigure(0, weight=1)
+
+    estado_modal = {"unidad": unid_init, "ultimo_resultado": None}
+
+    def ejecutar_consulta(*_args):
+        f_ini_raw = var_fecha_ini.get().strip()
+        f_fin_raw = var_fecha_fin.get().strip()
+        try:
+            res = obtener_historial_ventas_producto(
+                codigo=cod_str if cod_str else None,
+                producto_id=producto_id,
+                tipo_producto=tipo_producto,
+                fecha_inicio=f_ini_raw if f_ini_raw else None,
+                fecha_fin=f_fin_raw if f_fin_raw else None,
+                conn=conn,
+            )
+        except ValueError as ve:
+            messagebox.showwarning("Filtro de Fecha Inválido", str(ve), parent=modal)
+            return
+        except Exception as ex:
+            messagebox.showerror("Error de Consulta", f"No se pudo consultar el historial de ventas:\n{ex}", parent=modal)
+            return
+
+        estado_modal["ultimo_resultado"] = res
+        prod_db = res.get("producto") or {}
+        filtros_ap = res.get("filtros") or {}
+        ventas_list = res.get("ventas") or []
+        totales = res.get("totales") or {}
+
+        # Actualizar identificación oficial del producto desde base de datos
+        c_db = prod_db.get("codigo") or cod_str or "—"
+        n_db = prod_db.get("nombre") or nom_init or "—"
+        cat_db = (prod_db.get("categoria") or cat_init or "").strip()
+        u_db = prod_db.get("unidad_medida") or unid_init or "Unidad"
+        estado_modal["unidad"] = u_db
+
+        lbl_prod_cod.config(text=f"Código: {c_db}")
+        lbl_prod_nom.config(text=f"Producto: {n_db}")
+        lbl_prod_cat.config(text=f"Categoría: {cat_db}" if cat_db else "")
+        modal.title(f"Historial de venta — {c_db} | {n_db}")
+
+        fi_norm = filtros_ap.get("fecha_inicio") or ""
+        ff_norm = filtros_ap.get("fecha_fin") or ""
+        if fi_norm:
+            var_fecha_ini.set(fi_norm)
+        if ff_norm:
+            var_fecha_fin.set(ff_norm)
+
+        if fi_norm and ff_norm:
+            if fi_norm == ff_norm:
+                txt_per = f"Período: {fi_norm}"
+                desc_vacio = f"el día {fi_norm}"
+            else:
+                txt_per = f"Período: {fi_norm} al {ff_norm}"
+                desc_vacio = f"el período {fi_norm} al {ff_norm}"
+        elif fi_norm:
+            txt_per = f"Desde: {fi_norm}"
+            desc_vacio = f"fechas desde {fi_norm}"
+        elif ff_norm:
+            txt_per = f"Hasta: {ff_norm}"
+            desc_vacio = f"fechas hasta {ff_norm}"
+        else:
+            txt_per = "Período: Todas las fechas"
+            desc_vacio = "el historial registrado"
+        lbl_estado_periodo.config(text=txt_per)
+
+        for iid in tree_hist.get_children():
+            tree_hist.delete(iid)
+
+        if not ventas_list:
+            msg_sin_ventas = f"📭 No existen ventas registradas para este producto en {desc_vacio}."
+            lbl_aviso_vacio.config(text=msg_sin_ventas)
+            f_aviso_vacio.pack(fill="x", padx=15, pady=(0, 8), before=frame_tabla)
+            insertar_estado_vacio(tree_hist, msg_sin_ventas, col_mensaje_idx=2)
+        else:
+            f_aviso_vacio.pack_forget()
+            for v in ventas_list:
+                tipo_op = str(v.get("tipo_operacion") or "VENTA").upper()
+                est_v = str(v.get("estado") or "Completada")
+                u_item = v.get("unidad_medida") or u_db
+                cant_val = float(v.get("cantidad") or 0.0)
+                pu_val = float(v.get("precio_unitario") or 0.0)
+                desc_val = float(v.get("descuento") or 0.0)
+                tot_val = float(v.get("total_vendido") or 0.0)
+                fac_txt = str(v.get("numero_factura") or "—")
+
+                row_tags = ()
+                if tipo_op == "ANULADA":
+                    row_tags = ("Anulada",)
+                elif tipo_op == "DEVOLUCION":
+                    row_tags = ("Devolucion",)
+
+                desc_txt = _fmt_moneda_hist(desc_val) if desc_val > 0.004 else "—"
+
+                tree_hist.insert(
+                    "",
+                    "end",
+                    values=(
+                        v.get("fecha") or "—",
+                        v.get("hora") or "—",
+                        fac_txt,
+                        formato_cant(cant_val, u_item),
+                        _fmt_moneda_hist(pu_val),
+                        desc_txt,
+                        _fmt_moneda_hist(tot_val),
+                        v.get("metodo_pago") or "Efectivo",
+                        v.get("vendedor") or "Administrador",
+                        est_v,
+                    ),
+                    tags=row_tags,
+                )
+            sort_mgr_hist.registrar_datos_cargados()
+
+        tot_u = float(totales.get("cantidad_total") or 0.0)
+        tot_d = float(totales.get("total_vendido") or 0.0)
+        tot_t = int(totales.get("total_transacciones") or 0)
+        tot_anul = int(totales.get("transacciones_anuladas") or 0)
+
+        lbl_tot_unidades.config(text=formato_cant(tot_u, u_db))
+        lbl_tot_dinero.config(text=_fmt_moneda_hist(tot_d))
+        lbl_tot_transacciones.config(text=str(tot_t))
+        if tot_anul > 0:
+            lbl_nota_anuladas.config(
+                text=f"🚫 {tot_anul} anulada{'s' if tot_anul != 1 else ''} excluida{'s' if tot_anul != 1 else ''} de los totales"
+            )
+        else:
+            lbl_nota_anuladas.config(text="")
+
+    def limpiar_filtros_fecha():
+        var_fecha_ini.set("")
+        var_fecha_fin.set("")
+        ejecutar_consulta()
+
+    def filtrar_dia_hoy():
+        h_actual = datetime.now().strftime("%Y-%m-%d")
+        var_fecha_ini.set(h_actual)
+        var_fecha_fin.set(h_actual)
+        ejecutar_consulta()
+
+    crear_boton(
+        bar_filtros,
+        "Consultar",
+        ejecutar_consulta,
+        tipo="primary",
+        icono="🔍",
+        tam_fuente=9,
+        padx=10,
+        pady=3,
+    ).pack(side="left", padx=(0, 6))
+
+    crear_boton(
+        bar_filtros,
+        "Limpiar filtros",
+        limpiar_filtros_fecha,
+        tipo="secondary",
+        icono="🧹",
+        tam_fuente=9,
+        padx=10,
+        pady=3,
+    ).pack(side="left", padx=(0, 6))
+
+    crear_boton(
+        bar_filtros,
+        "Hoy",
+        filtrar_dia_hoy,
+        tipo="secondary",
+        icono="📆",
+        tam_fuente=8,
+        padx=8,
+        pady=3,
+    ).pack(side="left", padx=(0, 6))
+
+    e_fecha_ini.bind("<Return>", ejecutar_consulta)
+    e_fecha_fin.bind("<Return>", ejecutar_consulta)
+    modal.bind("<Escape>", lambda e: modal.destroy())
+    modal.protocol("WM_DELETE_WINDOW", modal.destroy)
+
+    # Exponer referencias internas para pruebas automatizadas de interfaz sin alterar comportamiento
+    modal._hist_refs = {
+        "var_fecha_ini": var_fecha_ini,
+        "var_fecha_fin": var_fecha_fin,
+        "tree_hist": tree_hist,
+        "lbl_prod_cod": lbl_prod_cod,
+        "lbl_prod_nom": lbl_prod_nom,
+        "lbl_prod_cat": lbl_prod_cat,
+        "lbl_tot_unidades": lbl_tot_unidades,
+        "lbl_tot_dinero": lbl_tot_dinero,
+        "lbl_tot_transacciones": lbl_tot_transacciones,
+        "lbl_aviso_vacio": lbl_aviso_vacio,
+        "ejecutar_consulta": ejecutar_consulta,
+        "limpiar_filtros_fecha": limpiar_filtros_fecha,
+        "filtrar_dia_hoy": filtrar_dia_hoy,
+        "estado_modal": estado_modal,
+    }
+
+    # Al abrir la ventana, mostrar por defecto las ventas del día actual
+    ejecutar_consulta()
+    return modal
+
 # ==============================================================================
 # APLICACIÓN PRINCIPAL DE INVENTARIO
 # ==============================================================================
@@ -943,10 +1548,12 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
     lbl_cat_contador.pack(side="right", padx=5)
 
     sort_mgr_cat_holder = [None]
+    cat_items_map = {}
 
     def cargar_tabla_catalogo():
         for r in tree_cat.get_children():
             tree_cat.delete(r)
+        cat_items_map.clear()
         refrescar_combos_catalogo()
         items = obtener_catalogo(
             filtro=var_filtro_cat.get().strip(),
@@ -979,9 +1586,10 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
                     st_tot = formato_cant(it["stock"], u_med)
                 est = it["estado"] or "Activo"
 
-                tree_cat.insert("", "end", values=(
+                iid_cat = tree_cat.insert("", "end", values=(
                     p_id, cod, nom, tipo_p, cat, u_med, precio_v, costo_u, st_b, st_v, st_tot, est
                 ))
+                cat_items_map[iid_cat] = dict(it)
             lbl_cat_contador.config(text=f"{len(items)} artículos encontrados")
             if sort_mgr_cat_holder[0]:
                 sort_mgr_cat_holder[0].registrar_datos_cargados()
@@ -1367,8 +1975,62 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             cargar_tabla_bodega()
             cargar_tabla_vitrina()
 
+    def abrir_historial_ventas_seleccionado():
+        sel = tree_cat.selection()
+        if not sel:
+            messagebox.showwarning(
+                "Aviso",
+                "Seleccione un producto del catálogo para consultar su historial de venta.",
+                parent=ventana,
+            )
+            return
+        iid = sel[0]
+        tags_fila = tree_cat.item(iid, "tags") or ()
+        if TreeviewSortManager.TAG_ESTADO_VACIO in tags_fila:
+            messagebox.showwarning(
+                "Aviso",
+                "Seleccione un producto válido del catálogo para consultar su historial de venta.",
+                parent=ventana,
+            )
+            return
+        art_map = cat_items_map.get(iid)
+        if art_map:
+            cod_sel = str(art_map.get("codigo") or "")
+            pid_sel = art_map.get("id")
+            tipo_sel = str(art_map.get("tipo_producto") or "Fisico")
+            info_init = art_map
+        else:
+            vals = tree_cat.item(iid)["values"]
+            if not vals or len(vals) < 5 or str(vals[1]).strip() in ("", "—"):
+                messagebox.showwarning(
+                    "Aviso",
+                    "Seleccione un producto válido del catálogo para consultar su historial de venta.",
+                    parent=ventana,
+                )
+                return
+            pid_sel = int(vals[0]) if str(vals[0]).isdigit() else None
+            cod_sel = str(vals[1]).strip()
+            tipo_sel = str(vals[3]).strip()
+            info_init = {
+                "id": pid_sel,
+                "codigo": cod_sel,
+                "nombre": str(vals[2]),
+                "tipo_producto": tipo_sel,
+                "categoria": str(vals[4]),
+                "unidad_medida": str(vals[5]) if len(vals) > 5 else "Unidad",
+            }
+
+        abrir_modal_historial_ventas_producto(
+            parent_win=ventana,
+            codigo=cod_sel,
+            producto_id=pid_sel,
+            tipo_producto=tipo_sel,
+            info_inicial=info_init,
+        )
+
     crear_boton(bar_cat_row1, "Actualizar", cargar_tabla_catalogo, tipo="secondary", icono="🔄", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Activar/Inactivar", alternar_estado_seleccionado, tipo="secondary", icono="⚡", tam_fuente=9).pack(side="right", padx=3)
+    crear_boton(bar_cat_row1, "Historial de venta", abrir_historial_ventas_seleccionado, tipo="info", icono="🧾", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Editar", editar_articulo_seleccionado, tipo="primary", icono="✏️", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Nuevo Artículo", lambda: abrir_modal_articulo(None), tipo="success", icono="➕", tam_fuente=9).pack(side="right", padx=3)
 

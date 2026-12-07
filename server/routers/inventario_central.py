@@ -5,7 +5,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func, or_, delete
+from sqlalchemy import func, or_, and_, delete, cast, String
 from sqlalchemy.exc import IntegrityError
 
 from ..database import get_db
@@ -13,6 +13,7 @@ from ..models.producto import Producto
 from ..models.servicio import Servicio
 from ..models.categoria import Categoria
 from ..models.proveedor import Proveedor
+from ..models.venta import Venta, DetalleVenta, Pago
 from ..models.inventario import (
     MovimientoInventario,
     TrasladoInventario,
@@ -324,6 +325,459 @@ async def obtener_articulo_por_codigo_endpoint(
         return _servicio_a_catalogo(serv, prov_map, cat_map)
 
     raise HTTPException(status_code=404, detail=f"Artículo '{cod_clean}' no encontrado")
+
+
+def _normalizar_fecha_consulta(fecha_raw: Optional[str], campo: str = "fecha") -> Optional[str]:
+    if fecha_raw is None:
+        return None
+    txt = str(fecha_raw).strip()
+    if not txt:
+        return None
+    norm = txt
+    if "/" in txt:
+        partes = txt.split("/")
+        if len(partes) == 3 and len(partes[2]) == 4:
+            norm = f"{partes[2]}-{partes[1].zfill(2)}-{partes[0].zfill(2)}"
+        elif len(partes) == 3 and len(partes[0]) == 4:
+            norm = f"{partes[0]}-{partes[1].zfill(2)}-{partes[2].zfill(2)}"
+    elif "-" in txt:
+        partes = txt.split("-")
+        if len(partes) == 3:
+            if len(partes[0]) == 4:
+                norm = f"{partes[0]}-{partes[1].zfill(2)}-{partes[2].zfill(2)}"
+            elif len(partes[2]) == 4:
+                norm = f"{partes[2]}-{partes[1].zfill(2)}-{partes[0].zfill(2)}"
+    norm = norm[:10]
+    try:
+        datetime.strptime(norm, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Formato inválido en {campo}: '{fecha_raw}'. Use AAAA-MM-DD o DD/MM/AAAA.",
+        )
+    return norm
+
+
+@router.get("/historial-ventas-producto")
+async def obtener_historial_ventas_producto_endpoint(
+    codigo: Optional[str] = Query(None),
+    producto_id: Optional[int] = Query(None),
+    tipo_producto: Optional[str] = Query(None),
+    fecha_inicio: Optional[str] = Query(None),
+    fecha_fin: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """
+    Consulta de solo lectura del historial de ventas de un producto o servicio específico del catálogo.
+    - Filtra exclusivamente las líneas de detalle pertenecientes al artículo consultado.
+    - Respeta la fecha efectiva/operativa de la venta (Venta.fecha) sin confundirla con created_at.
+    - Excluye ventas anuladas/canceladas de los totales efectivos, mostrándolas identificadas.
+    - Identifica y netea devoluciones parciales o independientes sin duplicar registros.
+    """
+    cod_clean = str(codigo or "").strip()
+    tipo_req = str(tipo_producto or "").strip().lower()
+
+    if not cod_clean and not producto_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Debe indicar el código o identificador del producto a consultar.",
+        )
+
+    f_ini = _normalizar_fecha_consulta(fecha_inicio, "fecha inicial")
+    f_fin = _normalizar_fecha_consulta(fecha_fin, "fecha final")
+    if f_ini and f_fin and f_ini > f_fin:
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha inicial no puede ser mayor que la fecha final.",
+        )
+
+    cat_res = await db.execute(select(Categoria))
+    cat_map = {c.id: c.nombre for c in cat_res.scalars().all()}
+
+    prod_obj: Optional[Producto] = None
+    serv_obj: Optional[Servicio] = None
+
+    # 1. Resolver artículo oficial desde la base de datos
+    if tipo_req == "servicio":
+        if producto_id:
+            r_s = await db.execute(select(Servicio).where(Servicio.id == int(producto_id)))
+            serv_obj = r_s.scalars().first()
+        if not serv_obj and cod_clean:
+            r_s = await db.execute(
+                select(Servicio).where(or_(Servicio.codigo == cod_clean, Servicio.codigo_barras == cod_clean))
+            )
+            serv_obj = r_s.scalars().first()
+    elif tipo_req in ("fisico", "producto"):
+        if producto_id:
+            r_p = await db.execute(select(Producto).where(Producto.id == int(producto_id)))
+            prod_obj = r_p.scalars().first()
+        if not prod_obj and cod_clean:
+            r_p = await db.execute(
+                select(Producto).where(
+                    or_(
+                        Producto.codigo == cod_clean,
+                        Producto.codigo == cod_clean.zfill(5),
+                        Producto.codigo_barras == cod_clean,
+                    )
+                )
+            )
+            prod_obj = r_p.scalars().first()
+    else:
+        if cod_clean:
+            r_p = await db.execute(
+                select(Producto).where(
+                    or_(
+                        Producto.codigo == cod_clean,
+                        Producto.codigo == cod_clean.zfill(5),
+                        Producto.codigo_barras == cod_clean,
+                    )
+                )
+            )
+            prod_obj = r_p.scalars().first()
+            if not prod_obj:
+                r_s = await db.execute(
+                    select(Servicio).where(or_(Servicio.codigo == cod_clean, Servicio.codigo_barras == cod_clean))
+                )
+                serv_obj = r_s.scalars().first()
+        elif producto_id:
+            r_p = await db.execute(select(Producto).where(Producto.id == int(producto_id)))
+            prod_obj = r_p.scalars().first()
+            if not prod_obj:
+                r_s = await db.execute(select(Servicio).where(Servicio.id == int(producto_id)))
+                serv_obj = r_s.scalars().first()
+
+    if prod_obj:
+        art_id = prod_obj.id
+        art_cod = prod_obj.codigo or cod_clean
+        art_nom = prod_obj.nombre or ""
+        art_cat = prod_obj.categoria or (cat_map.get(prod_obj.categoria_id, "General") if prod_obj.categoria_id else "General") or "General"
+        art_tipo = "Fisico"
+        art_unid = prod_obj.unidad_medida or "Unidad"
+        art_precio = float(prod_obj.precio_venta or 0.0)
+    elif serv_obj:
+        art_id = serv_obj.id
+        art_cod = serv_obj.codigo or cod_clean
+        art_nom = serv_obj.nombre or ""
+        art_cat = serv_obj.categoria or (cat_map.get(serv_obj.categoria_id, "Servicios") if serv_obj.categoria_id else "Servicios") or "Servicios"
+        art_tipo = "Servicio"
+        art_unid = serv_obj.unidad_medida or "Servicio"
+        art_precio = float(serv_obj.precio_venta or 0.0)
+    else:
+        raise HTTPException(
+            status_code=404,
+            detail=f"El artículo '{cod_clean or producto_id}' no existe en el catálogo de la base de datos.",
+        )
+
+    producto_info = {
+        "id": art_id,
+        "codigo": art_cod,
+        "nombre": art_nom,
+        "categoria": art_cat,
+        "tipo_producto": art_tipo,
+        "unidad_medida": art_unid,
+        "precio_actual": art_precio,
+    }
+
+    # 2. Expresión dialect-agnostic (SQLite + PostgreSQL) para fecha real de venta
+    fecha_efectiva_expr = func.substr(
+        func.coalesce(
+            func.nullif(func.trim(Venta.fecha), ""),
+            cast(Venta.created_at, String),
+        ),
+        1,
+        10,
+    )
+
+    if art_tipo == "Servicio":
+        cond_item = and_(
+            func.lower(func.coalesce(DetalleVenta.tipo_item, "")) == "servicio",
+            or_(
+                DetalleVenta.item_id == art_id,
+                DetalleVenta.item_codigo == art_cod,
+            ),
+        )
+    else:
+        cods_equiv = {art_cod}
+        if cod_clean:
+            cods_equiv.add(cod_clean)
+        if art_cod.isdigit():
+            cods_equiv.add(art_cod.zfill(5))
+            cods_equiv.add(str(int(art_cod)))
+        cond_item = and_(
+            func.lower(func.coalesce(DetalleVenta.tipo_item, "producto")).in_(
+                ["producto", "fisico", "productos", ""]
+            ),
+            or_(
+                DetalleVenta.item_id == art_id,
+                DetalleVenta.item_codigo.in_(list(cods_equiv)),
+            ),
+        )
+
+    q_ventas = (
+        select(DetalleVenta, Venta, fecha_efectiva_expr.label("fecha_efectiva"))
+        .join(Venta, DetalleVenta.venta_id == Venta.id)
+        .where(
+            cond_item,
+            func.lower(func.coalesce(Venta.estado, "completada")) != "pendiente_caja",
+        )
+    )
+    if f_ini:
+        q_ventas = q_ventas.where(fecha_efectiva_expr >= f_ini)
+    if f_fin:
+        q_ventas = q_ventas.where(fecha_efectiva_expr <= f_fin)
+
+    q_ventas = q_ventas.order_by(
+        fecha_efectiva_expr.desc(),
+        Venta.hora.desc(),
+        Venta.id.desc(),
+        DetalleVenta.id.asc(),
+    )
+
+    res_rows = (await db.execute(q_ventas)).all()
+
+    venta_ids = list({v.id for _, v, _ in res_rows})
+    user_ids = list({v.usuario_id for _, v, _ in res_rows if v.usuario_id})
+
+    users_map: Dict[int, str] = {}
+    if user_ids:
+        u_res = await db.execute(select(Usuario).where(Usuario.id.in_(user_ids)))
+        for u in u_res.scalars().all():
+            users_map[u.id] = (f"{u.nombre or ''} {u.apellidos or ''}".strip() or u.usuario)
+
+    pagos_por_venta: Dict[int, List[Pago]] = {}
+    if venta_ids:
+        p_res = await db.execute(select(Pago).where(Pago.venta_id.in_(venta_ids)).order_by(Pago.id.asc()))
+        for pg in p_res.scalars().all():
+            pagos_por_venta.setdefault(pg.venta_id, []).append(pg)
+
+    registros: List[Dict[str, Any]] = []
+    seen_detalle_ids = set()
+    facturas_conocidas = set()
+
+    unidades_efectivas = 0.0
+    dinero_efectivo = 0.0
+    ventas_efectivas_ids = set()
+    transacciones_anuladas = set()
+
+    estados_anulados = {"anulada", "anulado", "cancelada", "cancelado"}
+    estados_devolucion = {"devuelta", "devuelto", "devolucion", "devolución", "reversada", "reversado"}
+
+    for det, vta, f_ef in res_rows:
+        if det.id in seen_detalle_ids:
+            continue
+        seen_detalle_ids.add(det.id)
+
+        num_fac = (vta.numero or f"V-{vta.id:06d}").strip()
+        facturas_conocidas.add(num_fac.upper())
+
+        hora_ef = (vta.hora or "").strip()
+        if not hora_ef and vta.created_at:
+            hora_ef = vta.created_at.strftime("%H:%M:%S")
+
+        vendedor = (vta.operario_nombre or "").strip()
+        if not vendedor:
+            vendedor = users_map.get(vta.usuario_id, f"Usuario #{vta.usuario_id}") if vta.usuario_id else "Administrador"
+
+        pags_v = pagos_por_venta.get(vta.id, [])
+        met_principal = (vta.metodo_pago_principal or "").strip()
+        if pags_v:
+            metodos_unicos = []
+            for p in pags_v:
+                m_nom = (p.metodo or "").strip()
+                if m_nom and m_nom not in metodos_unicos:
+                    metodos_unicos.append(m_nom)
+            if len(metodos_unicos) > 1:
+                metodo_display = f"Mixto ({' + '.join(metodos_unicos)})"
+            elif len(metodos_unicos) == 1:
+                metodo_display = metodos_unicos[0]
+            else:
+                metodo_display = met_principal or "Efectivo"
+        else:
+            metodo_display = met_principal or "Efectivo"
+
+        cant = float(det.cantidad or 0.0)
+        precio_unit = round(float(det.precio_vendido if det.precio_vendido is not None else (det.precio_original or 0.0)), 2)
+        sub_raw = round(float(det.subtotal or 0.0), 2)
+        desc_det = round(float(det.descuento or 0.0), 2)
+        bruto_linea = round(precio_unit * abs(cant), 2)
+
+        if desc_det > 0:
+            descuento_linea = desc_det
+            if abs((bruto_linea - descuento_linea) - abs(sub_raw)) <= 0.05:
+                total_linea = abs(sub_raw)
+            elif abs(bruto_linea - abs(sub_raw)) <= 0.05:
+                total_linea = max(0.0, round(abs(sub_raw) - descuento_linea, 2))
+            else:
+                total_linea = abs(sub_raw)
+        elif float(vta.descuento or 0.0) > 0 and float(vta.subtotal or 0.0) > 0 and abs(sub_raw) > 0:
+            prop = min(1.0, abs(sub_raw) / float(vta.subtotal))
+            descuento_linea = round(float(vta.descuento) * prop, 2)
+            if abs(float(vta.subtotal) - float(vta.descuento) - float(vta.total or 0.0)) <= 0.05 and abs(bruto_linea - abs(sub_raw)) <= 0.05:
+                total_linea = max(0.0, round(abs(sub_raw) - descuento_linea, 2))
+            else:
+                total_linea = abs(sub_raw)
+        else:
+            descuento_linea = 0.0
+            total_linea = abs(sub_raw)
+
+        est_raw = (vta.estado or "Completada").strip()
+        est_low = est_raw.lower()
+
+        es_anulada = est_low in estados_anulados
+        es_dev_estado = est_low in estados_devolucion
+        es_dev_linea = cant < 0 or sub_raw < 0
+
+        if es_anulada:
+            tipo_op = "ANULADA"
+            estado_display = "Anulada"
+            es_efectiva = False
+            transacciones_anuladas.add(vta.id)
+            cant_out = abs(cant)
+            tot_out = total_linea
+        elif es_dev_estado:
+            tipo_op = "DEVOLUCION"
+            estado_display = "Devuelta"
+            es_efectiva = False
+            transacciones_anuladas.add(vta.id)
+            cant_out = -abs(cant)
+            tot_out = -total_linea
+        elif es_dev_linea:
+            tipo_op = "DEVOLUCION"
+            estado_display = "Devolución"
+            es_efectiva = True
+            cant_out = -abs(cant)
+            tot_out = -total_linea
+            unidades_efectivas = round(unidades_efectivas + cant_out, 4)
+            dinero_efectivo = round(dinero_efectivo + tot_out, 2)
+        else:
+            tipo_op = "VENTA"
+            estado_display = est_raw
+            es_efectiva = True
+            cant_out = cant
+            tot_out = total_linea
+            unidades_efectivas = round(unidades_efectivas + cant_out, 4)
+            dinero_efectivo = round(dinero_efectivo + tot_out, 2)
+            ventas_efectivas_ids.add(vta.id)
+
+        registros.append(
+            {
+                "detalle_id": det.id,
+                "venta_id": vta.id,
+                "fecha": f_ef or "",
+                "hora": hora_ef,
+                "numero_factura": num_fac,
+                "cantidad": cant_out,
+                "unidad_medida": art_unid,
+                "precio_unitario": precio_unit,
+                "descuento": descuento_linea,
+                "total_vendido": tot_out,
+                "metodo_pago": metodo_display,
+                "vendedor": vendedor,
+                "estado": estado_display,
+                "tipo_operacion": tipo_op,
+                "es_efectiva": es_efectiva,
+                "motivo_anulacion": vta.motivo_anulacion or "",
+            }
+        )
+
+    # 3. Incluir devoluciones parciales/independientes en Kárdex (excluyendo ANULACION-* y EDIT-REV-* ya reflejadas en Venta)
+    if art_tipo == "Fisico":
+        f_mov_expr = func.substr(
+            func.coalesce(
+                func.nullif(func.trim(MovimientoInventario.fecha), ""),
+                cast(MovimientoInventario.created_at, String),
+            ),
+            1,
+            10,
+        )
+        q_dev = select(MovimientoInventario, f_mov_expr.label("f_mov")).where(
+            MovimientoInventario.producto_id == art_id,
+            func.upper(func.coalesce(MovimientoInventario.tipo, MovimientoInventario.tipo_movimiento, "")) == "DEVOLUCION_VENTA",
+        )
+        if f_ini:
+            q_dev = q_dev.where(f_mov_expr >= f_ini)
+        if f_fin:
+            q_dev = q_dev.where(f_mov_expr <= f_fin)
+        q_dev = q_dev.order_by(f_mov_expr.desc(), MovimientoInventario.id.desc())
+
+        res_devs = (await db.execute(q_dev)).all()
+        for mov, f_m in res_devs:
+            ref_up = (mov.referencia or "").strip().upper()
+            obs_up = (mov.observacion or mov.observaciones or "").strip().upper()
+            # Excluir reversos internos por anulación completa o edición in-place de factura
+            if (
+                ref_up.startswith("ANULACION-")
+                or ref_up.startswith("EDIT-REV-")
+                or "ANULACIÓN DE VENTA" in obs_up
+                or "ANULACION DE VENTA" in obs_up
+                or "REVERSO POR EDICIÓN" in obs_up
+                or "REVERSO POR EDICION" in obs_up
+            ):
+                continue
+
+            cant_dev = abs(float(mov.cantidad or 0.0))
+            if cant_dev <= 0:
+                continue
+            pu_match = None
+            for reg_prev in registros:
+                fac_prev = str(reg_prev.get("numero_factura") or "").upper()
+                if fac_prev and fac_prev in ref_up:
+                    pu_match = float(reg_prev.get("precio_unitario") or 0.0)
+                    break
+            pu_dev = round(float(pu_match if pu_match is not None else (art_precio or mov.costo_unitario or 0.0)), 2)
+            val_dev = round(pu_dev * cant_dev, 2)
+            h_mov = (mov.hora or "").strip()
+            if not h_mov and mov.created_at:
+                h_mov = mov.created_at.strftime("%H:%M:%S")
+            usu_dev = (mov.usuario_nombre or mov.usuario or "").strip() or "Administrador"
+            ref_disp = (mov.referencia or f"DEV-{mov.id:05d}").strip()
+
+            unidades_efectivas = round(unidades_efectivas - cant_dev, 4)
+            dinero_efectivo = round(dinero_efectivo - val_dev, 2)
+
+            registros.append(
+                {
+                    "detalle_id": f"DEV-{mov.id}",
+                    "venta_id": None,
+                    "fecha": f_m or "",
+                    "hora": h_mov,
+                    "numero_factura": ref_disp,
+                    "cantidad": -cant_dev,
+                    "unidad_medida": mov.unidad_medida or art_unid,
+                    "precio_unitario": pu_dev,
+                    "descuento": 0.0,
+                    "total_vendido": -val_dev,
+                    "metodo_pago": "Devolución",
+                    "vendedor": usu_dev,
+                    "estado": "Devolución",
+                    "tipo_operacion": "DEVOLUCION",
+                    "es_efectiva": True,
+                    "motivo_anulacion": mov.observacion or mov.observaciones or "",
+                }
+            )
+
+        if res_devs:
+            registros.sort(
+                key=lambda r: (r.get("fecha") or "", r.get("hora") or "", str(r.get("numero_factura") or "")),
+                reverse=True,
+            )
+
+    return {
+        "producto": producto_info,
+        "filtros": {
+            "fecha_inicio": f_ini or "",
+            "fecha_fin": f_fin or "",
+        },
+        "ventas": registros,
+        "totales": {
+            "cantidad_total": round(unidades_efectivas, 4),
+            "total_vendido": round(dinero_efectivo, 2),
+            "total_transacciones": len(ventas_efectivas_ids),
+            "transacciones_anuladas": len(transacciones_anuladas),
+            "total_registros": len(registros),
+        },
+    }
 
 
 @router.get("/existe-codigo-barras")

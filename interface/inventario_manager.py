@@ -1343,3 +1343,613 @@ def obtener_resumen_indicadores(conn=None) -> Dict[str, Any]:
         "alertas_agotados": 0,
         "total_alertas": 0,
     }
+
+
+# ==============================================================================
+# 9. HISTORIAL DE VENTAS POR PRODUCTO EN CATÁLOGO (SOLO LECTURA)
+# ==============================================================================
+
+def _normalizar_fecha_historial(fecha_raw: Optional[str], campo: str = "fecha") -> Optional[str]:
+    if fecha_raw is None:
+        return None
+    txt = str(fecha_raw).strip()
+    if not txt:
+        return None
+    norm = txt
+    if "/" in txt:
+        partes = txt.split("/")
+        if len(partes) == 3 and len(partes[2]) == 4:
+            norm = f"{partes[2]}-{partes[1].zfill(2)}-{partes[0].zfill(2)}"
+        elif len(partes) == 3 and len(partes[0]) == 4:
+            norm = f"{partes[0]}-{partes[1].zfill(2)}-{partes[2].zfill(2)}"
+    elif "-" in txt:
+        partes = txt.split("-")
+        if len(partes) == 3:
+            if len(partes[0]) == 4:
+                norm = f"{partes[0]}-{partes[1].zfill(2)}-{partes[2].zfill(2)}"
+            elif len(partes[2]) == 4:
+                norm = f"{partes[2]}-{partes[1].zfill(2)}-{partes[0].zfill(2)}"
+    norm = norm[:10]
+    try:
+        datetime.strptime(norm, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"Formato inválido en {campo}: '{fecha_raw}'. Use AAAA-MM-DD o DD/MM/AAAA.")
+    return norm
+
+
+def _obtener_historial_ventas_producto_sqlite(
+    codigo: Optional[str] = None,
+    producto_id: Optional[int] = None,
+    tipo_producto: Optional[str] = None,
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+    conn=None,
+) -> Dict[str, Any]:
+    cod_clean = str(codigo or "").strip()
+    tipo_req = str(tipo_producto or "").strip().lower()
+
+    if not cod_clean and not producto_id:
+        raise ValueError("Debe indicar el código o identificador del producto a consultar.")
+
+    f_ini = _normalizar_fecha_historial(fecha_inicio, "fecha inicial")
+    f_fin = _normalizar_fecha_historial(fecha_fin, "fecha final")
+    if f_ini and f_fin and f_ini > f_fin:
+        raise ValueError("La fecha inicial no puede ser mayor que la fecha final.")
+
+    cerrar = False
+    if conn is None:
+        try:
+            from interface.database_manager import conectar_db
+        except ImportError:
+            from database_manager import conectar_db
+        conn = conectar_db()
+        cerrar = True
+
+    if conn is None:
+        raise RuntimeError("No se pudo establecer conexión con la base de datos local.")
+
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tablas = {r[0] for r in cur.fetchall()}
+
+        # 1. Resolver producto o servicio desde la base de datos local
+        art_info = None
+        if "servicios" in tablas and (tipo_req == "servicio" or not tipo_req):
+            cur.execute("PRAGMA table_info(servicios)")
+            s_cols = {r[1] for r in cur.fetchall()}
+            col_sp = "precio" if "precio" in s_cols else ("precio_venta" if "precio_venta" in s_cols else "0.0")
+            col_sc = "categoria" if "categoria" in s_cols else "'Servicios'"
+            col_su = "unidad_medida" if "unidad_medida" in s_cols else "'Servicio'"
+            if tipo_req == "servicio":
+                if producto_id:
+                    cur.execute(
+                        f"SELECT id, codigo, nombre, {col_sc}, {col_su}, {col_sp} FROM servicios WHERE id = ?",
+                        (int(producto_id),),
+                    )
+                    row_s = cur.fetchone()
+                    if row_s:
+                        art_info = {
+                            "id": row_s[0],
+                            "codigo": str(row_s[1] or cod_clean),
+                            "nombre": str(row_s[2] or ""),
+                            "categoria": str(row_s[3] or "Servicios"),
+                            "tipo_producto": "Servicio",
+                            "unidad_medida": str(row_s[4] or "Servicio"),
+                            "precio_actual": float(row_s[5] or 0.0),
+                        }
+                if not art_info and cod_clean:
+                    cur.execute(
+                        f"SELECT id, codigo, nombre, {col_sc}, {col_su}, {col_sp} FROM servicios WHERE codigo = ?",
+                        (cod_clean,),
+                    )
+                    row_s = cur.fetchone()
+                    if row_s:
+                        art_info = {
+                            "id": row_s[0],
+                            "codigo": str(row_s[1] or cod_clean),
+                            "nombre": str(row_s[2] or ""),
+                            "categoria": str(row_s[3] or "Servicios"),
+                            "tipo_producto": "Servicio",
+                            "unidad_medida": str(row_s[4] or "Servicio"),
+                            "precio_actual": float(row_s[5] or 0.0),
+                        }
+
+        if not art_info and "productos" in tablas:
+            cur.execute("PRAGMA table_info(productos)")
+            p_cols = {r[1] for r in cur.fetchall()}
+            col_pp = "precio" if "precio" in p_cols else ("precio_venta" if "precio_venta" in p_cols else "0.0")
+            col_pc = "categoria" if "categoria" in p_cols else "'General'"
+            col_pu = "unidad_medida" if "unidad_medida" in p_cols else "'Unidad'"
+            col_pt = "tipo_producto" if "tipo_producto" in p_cols else "'Fisico'"
+
+            row_p = None
+            if cod_clean:
+                cod_z = cod_clean.zfill(5) if cod_clean.isdigit() else cod_clean
+                cur.execute(
+                    f"SELECT id, codigo, nombre, {col_pc}, {col_pu}, {col_pp}, {col_pt} FROM productos WHERE codigo IN (?, ?)",
+                    (cod_clean, cod_z),
+                )
+                row_p = cur.fetchone()
+            if not row_p and producto_id and tipo_req != "servicio":
+                cur.execute(
+                    f"SELECT id, codigo, nombre, {col_pc}, {col_pu}, {col_pp}, {col_pt} FROM productos WHERE id = ?",
+                    (int(producto_id),),
+                )
+                row_p = cur.fetchone()
+
+            if row_p:
+                t_raw = str(row_p[6] or "Fisico").strip()
+                t_norm = "Servicio" if t_raw.lower() == "servicio" else "Fisico"
+                art_info = {
+                    "id": row_p[0],
+                    "codigo": str(row_p[1] or cod_clean),
+                    "nombre": str(row_p[2] or ""),
+                    "categoria": str(row_p[3] or ("Servicios" if t_norm == "Servicio" else "General")),
+                    "tipo_producto": t_norm,
+                    "unidad_medida": str(row_p[4] or ("Servicio" if t_norm == "Servicio" else "Unidad")),
+                    "precio_actual": float(row_p[5] or 0.0),
+                }
+
+        if not art_info and "servicios" in tablas and cod_clean:
+            cur.execute("PRAGMA table_info(servicios)")
+            s_cols = {r[1] for r in cur.fetchall()}
+            col_sp = "precio" if "precio" in s_cols else ("precio_venta" if "precio_venta" in s_cols else "0.0")
+            col_sc = "categoria" if "categoria" in s_cols else "'Servicios'"
+            col_su = "unidad_medida" if "unidad_medida" in s_cols else "'Servicio'"
+            cur.execute(
+                f"SELECT id, codigo, nombre, {col_sc}, {col_su}, {col_sp} FROM servicios WHERE codigo = ?",
+                (cod_clean,),
+            )
+            row_s = cur.fetchone()
+            if row_s:
+                art_info = {
+                    "id": row_s[0],
+                    "codigo": str(row_s[1] or cod_clean),
+                    "nombre": str(row_s[2] or ""),
+                    "categoria": str(row_s[3] or "Servicios"),
+                    "tipo_producto": "Servicio",
+                    "unidad_medida": str(row_s[4] or "Servicio"),
+                    "precio_actual": float(row_s[5] or 0.0),
+                }
+
+        if not art_info:
+            raise ValueError(f"El artículo '{cod_clean or producto_id}' no existe en el catálogo de la base de datos.")
+
+        art_id = art_info["id"]
+        art_cod = art_info["codigo"]
+        art_tipo = art_info["tipo_producto"]
+        art_unid = art_info["unidad_medida"]
+        art_precio = art_info["precio_actual"]
+
+        cods_equiv = {art_cod}
+        if cod_clean:
+            cods_equiv.add(cod_clean)
+        if art_cod.isdigit():
+            cods_equiv.add(art_cod.zfill(5))
+            cods_equiv.add(str(int(art_cod)))
+        cods_list = list(cods_equiv)
+
+        registros: List[Dict[str, Any]] = []
+        unidades_efectivas = 0.0
+        dinero_efectivo = 0.0
+        ventas_efectivas_ids = set()
+        transacciones_anuladas = set()
+        seen_det_ids = set()
+
+        estados_anulados = {"anulada", "anulado", "cancelada", "cancelado"}
+        estados_devolucion = {"devuelta", "devuelto", "devolucion", "devolución", "reversada", "reversado"}
+
+        # 2. Detectar esquema de ventas y detalles (esquema servidor `detalles_venta` vs esquema local `detalle_ventas`)
+        usa_esquema_servidor = "detalles_venta" in tablas and "ventas" in tablas
+        usa_esquema_local = "detalle_ventas" in tablas and "ventas" in tablas
+
+        cur.execute("PRAGMA table_info(ventas)")
+        v_cols = {r[1] for r in cur.fetchall()} if "ventas" in tablas else set()
+
+        if usa_esquema_servidor and "id" in v_cols:
+            f_expr = "SUBSTR(COALESCE(NULLIF(TRIM(v.fecha), ''), CAST(v.created_at AS TEXT), ''), 1, 10)"
+            h_expr = "COALESCE(NULLIF(TRIM(v.hora), ''), SUBSTR(CAST(v.created_at AS TEXT), 12, 8), '')"
+            num_expr = "COALESCE(NULLIF(TRIM(v.numero), ''), '')"
+            op_expr = "COALESCE(NULLIF(TRIM(v.operario_nombre), ''), 'Administrador')"
+            met_expr = "COALESCE(NULLIF(TRIM(v.metodo_pago_principal), ''), 'Efectivo')"
+            est_expr = "COALESCE(NULLIF(TRIM(v.estado), ''), 'Completada')"
+            desc_v_expr = "COALESCE(v.descuento, 0.0)" if "descuento" in v_cols else "0.0"
+            sub_v_expr = "COALESCE(v.subtotal, 0.0)" if "subtotal" in v_cols else "0.0"
+            tot_v_expr = "COALESCE(v.total, 0.0)" if "total" in v_cols else "0.0"
+            mot_expr = "COALESCE(v.motivo_anulacion, '')" if "motivo_anulacion" in v_cols else "''"
+
+            ph = ",".join("?" for _ in cods_list)
+            params_q: List[Any] = []
+            if art_tipo == "Servicio":
+                where_it = f"(LOWER(COALESCE(dv.tipo_item, '')) = 'servicio' AND (dv.item_id = ? OR dv.item_codigo IN ({ph})))"
+                params_q.extend([art_id] + cods_list)
+            else:
+                where_it = f"(LOWER(COALESCE(dv.tipo_item, 'producto')) IN ('producto', 'fisico', 'productos', '') AND (dv.item_id = ? OR dv.item_codigo IN ({ph})))"
+                params_q.extend([art_id] + cods_list)
+
+            where_clauses = [where_it, f"LOWER({est_expr}) != 'pendiente_caja'"]
+            if f_ini:
+                where_clauses.append(f"{f_expr} >= ?")
+                params_q.append(f_ini)
+            if f_fin:
+                where_clauses.append(f"{f_expr} <= ?")
+                params_q.append(f_fin)
+
+            sql_q = f"""
+                SELECT dv.id, v.id, {f_expr} as f_ef, {h_expr} as h_ef, {num_expr} as num_fac,
+                       dv.cantidad, COALESCE(dv.precio_vendido, dv.precio_original, 0.0),
+                       COALESCE(dv.descuento, 0.0), COALESCE(dv.subtotal, 0.0),
+                       {met_expr}, {op_expr}, {est_expr}, {desc_v_expr}, {sub_v_expr}, {tot_v_expr}, {mot_expr}
+                FROM detalles_venta dv
+                JOIN ventas v ON dv.venta_id = v.id
+                WHERE {' AND '.join(where_clauses)}
+                ORDER BY f_ef DESC, h_ef DESC, v.id DESC, dv.id ASC
+            """
+            cur.execute(sql_q, params_q)
+            raw_rows = cur.fetchall()
+
+            pagos_map: Dict[int, List[str]] = {}
+            if "pagos" in tablas and raw_rows:
+                v_ids = list({r[1] for r in raw_rows})
+                ph_v = ",".join("?" for _ in v_ids)
+                cur.execute(f"SELECT venta_id, metodo FROM pagos WHERE venta_id IN ({ph_v}) ORDER BY id ASC", v_ids)
+                for vid_p, met_p in cur.fetchall():
+                    m_s = str(met_p or "").strip()
+                    if m_s and m_s not in pagos_map.setdefault(vid_p, []):
+                        pagos_map[vid_p].append(m_s)
+
+        elif usa_esquema_local:
+            cur.execute("PRAGMA table_info(detalle_ventas)")
+            d_cols = {r[1] for r in cur.fetchall()}
+
+            pk_v = "id_venta" if "id_venta" in v_cols else "id"
+            pk_d = "id_detalle" if "id_detalle" in d_cols else "id"
+            fk_d = "id_venta" if "id_venta" in d_cols else "venta_id"
+
+            f_cands = [f"NULLIF(TRIM(v.{c}), '')" for c in ("fecha_venta", "fecha", "fecha_registro") if c in v_cols]
+            f_expr = f"SUBSTR(COALESCE({', '.join(f_cands)}, ''), 1, 10)" if f_cands else "''"
+            h_cands = [f"NULLIF(TRIM(v.{c}), '')" for c in ("hora_venta", "hora") if c in v_cols]
+            h_expr = f"COALESCE({', '.join(h_cands)}, '')" if h_cands else "''"
+            num_cands = [f"NULLIF(TRIM(v.{c}), '')" for c in ("numero_factura", "numero") if c in v_cols]
+            num_expr = f"COALESCE({', '.join(num_cands)}, '')" if num_cands else "''"
+            op_cands = [f"NULLIF(TRIM(v.{c}), '')" for c in ("operario", "operario_nombre") if c in v_cols]
+            op_expr = f"COALESCE({', '.join(op_cands)}, 'Administrador')" if op_cands else "'Administrador'"
+            met_cands = [f"NULLIF(TRIM(v.{c}), '')" for c in ("metodo_pago", "metodo_pago_principal") if c in v_cols]
+            met_expr = f"COALESCE({', '.join(met_cands)}, 'Efectivo')" if met_cands else "'Efectivo'"
+            est_expr = "COALESCE(NULLIF(TRIM(v.estado), ''), 'Completada')" if "estado" in v_cols else "'Completada'"
+            desc_v_expr = "COALESCE(v.descuento_total, 0.0)" if "descuento_total" in v_cols else ("COALESCE(v.descuento, 0.0)" if "descuento" in v_cols else "0.0")
+            tot_col = "total_venta" if "total_venta" in v_cols else ("total" if "total" in v_cols else None)
+            tot_v_expr = f"COALESCE(v.{tot_col}, 0.0)" if tot_col else "0.0"
+            sub_v_expr = "COALESCE(v.subtotal, 0.0)" if "subtotal" in v_cols else f"({tot_v_expr} + {desc_v_expr})"
+            mot_expr = "COALESCE(v.motivo_anulacion, '')" if "motivo_anulacion" in v_cols else "''"
+
+            cod_d_col = "codigo_producto" if "codigo_producto" in d_cols else "item_codigo"
+            pu_d_col = "precio_unitario" if "precio_unitario" in d_cols else "precio_vendido"
+            desc_d_expr = "COALESCE(dv.descuento, 0.0)" if "descuento" in d_cols else "0.0"
+
+            ph = ",".join("?" for _ in cods_list)
+            params_q = list(cods_list)
+            where_clauses = [f"dv.{cod_d_col} IN ({ph})", f"LOWER({est_expr}) != 'pendiente_caja'"]
+            if f_ini:
+                where_clauses.append(f"{f_expr} >= ?")
+                params_q.append(f_ini)
+            if f_fin:
+                where_clauses.append(f"{f_expr} <= ?")
+                params_q.append(f_fin)
+
+            sql_q = f"""
+                SELECT dv.{pk_d}, v.{pk_v}, {f_expr} as f_ef, {h_expr} as h_ef, {num_expr} as num_fac,
+                       dv.cantidad, COALESCE(dv.{pu_d_col}, 0.0),
+                       {desc_d_expr}, COALESCE(dv.subtotal, 0.0),
+                       {met_expr}, {op_expr}, {est_expr}, {desc_v_expr}, {sub_v_expr}, {tot_v_expr}, {mot_expr}
+                FROM detalle_ventas dv
+                JOIN ventas v ON dv.{fk_d} = v.{pk_v}
+                WHERE {' AND '.join(where_clauses)}
+                ORDER BY f_ef DESC, h_ef DESC, v.{pk_v} DESC, dv.{pk_d} ASC
+            """
+            cur.execute(sql_q, params_q)
+            raw_rows = cur.fetchall()
+
+            pagos_map = {}
+            if "pagos_venta" in tablas and raw_rows:
+                v_ids = list({r[1] for r in raw_rows})
+                ph_v = ",".join("?" for _ in v_ids)
+                cur.execute(
+                    f"SELECT id_venta, metodo_pago FROM pagos_venta WHERE id_venta IN ({ph_v}) ORDER BY id_pago ASC",
+                    v_ids,
+                )
+                for vid_p, met_p in cur.fetchall():
+                    m_s = str(met_p or "").strip()
+                    if m_s and m_s not in pagos_map.setdefault(vid_p, []):
+                        pagos_map[vid_p].append(m_s)
+        else:
+            raw_rows = []
+            pagos_map = {}
+
+        for row in raw_rows:
+            (
+                det_id, vid, f_ef, h_ef, num_fac_raw,
+                cant_raw, pu_raw, desc_d_raw, sub_d_raw,
+                met_raw, op_raw, est_raw, desc_v_raw, sub_v_raw, tot_v_raw, mot_raw
+            ) = row
+            if det_id in seen_det_ids:
+                continue
+            seen_det_ids.add(det_id)
+
+            num_fac = str(num_fac_raw or "").strip() or f"V-{int(vid):06d}"
+            metodos_p = pagos_map.get(vid, [])
+            if len(metodos_p) > 1:
+                metodo_display = f"Mixto ({' + '.join(metodos_p)})"
+            elif len(metodos_p) == 1:
+                metodo_display = metodos_p[0]
+            else:
+                metodo_display = str(met_raw or "Efectivo").strip() or "Efectivo"
+
+            cant = float(cant_raw or 0.0)
+            precio_unit = round(float(pu_raw or 0.0), 2)
+            sub_raw = round(float(sub_d_raw or 0.0), 2)
+            desc_det = round(float(desc_d_raw or 0.0), 2)
+            desc_v = round(float(desc_v_raw or 0.0), 2)
+            sub_v = round(float(sub_v_raw or 0.0), 2)
+            tot_v = round(float(tot_v_raw or 0.0), 2)
+            bruto_linea = round(precio_unit * abs(cant), 2)
+
+            if desc_det > 0:
+                descuento_linea = desc_det
+                if abs((bruto_linea - descuento_linea) - abs(sub_raw)) <= 0.05:
+                    total_linea = abs(sub_raw)
+                elif abs(bruto_linea - abs(sub_raw)) <= 0.05:
+                    total_linea = max(0.0, round(abs(sub_raw) - descuento_linea, 2))
+                else:
+                    total_linea = abs(sub_raw)
+            elif desc_v > 0 and sub_v > 0 and abs(sub_raw) > 0:
+                prop = min(1.0, abs(sub_raw) / sub_v)
+                descuento_linea = round(desc_v * prop, 2)
+                if abs(sub_v - desc_v - tot_v) <= 0.05 and abs(bruto_linea - abs(sub_raw)) <= 0.05:
+                    total_linea = max(0.0, round(abs(sub_raw) - descuento_linea, 2))
+                else:
+                    total_linea = abs(sub_raw)
+            else:
+                descuento_linea = 0.0
+                total_linea = abs(sub_raw)
+
+            est_clean = str(est_raw or "Completada").strip()
+            est_low = est_clean.lower()
+            es_anulada = est_low in estados_anulados
+            es_dev_estado = est_low in estados_devolucion
+            es_dev_linea = cant < 0 or sub_raw < 0
+
+            if es_anulada:
+                tipo_op = "ANULADA"
+                estado_display = "Anulada"
+                es_efectiva = False
+                transacciones_anuladas.add(vid)
+                cant_out = abs(cant)
+                tot_out = total_linea
+            elif es_dev_estado:
+                tipo_op = "DEVOLUCION"
+                estado_display = "Devuelta"
+                es_efectiva = False
+                transacciones_anuladas.add(vid)
+                cant_out = -abs(cant)
+                tot_out = -total_linea
+            elif es_dev_linea:
+                tipo_op = "DEVOLUCION"
+                estado_display = "Devolución"
+                es_efectiva = True
+                cant_out = -abs(cant)
+                tot_out = -total_linea
+                unidades_efectivas = round(unidades_efectivas + cant_out, 4)
+                dinero_efectivo = round(dinero_efectivo + tot_out, 2)
+            else:
+                tipo_op = "VENTA"
+                estado_display = est_clean
+                es_efectiva = True
+                cant_out = cant
+                tot_out = total_linea
+                unidades_efectivas = round(unidades_efectivas + cant_out, 4)
+                dinero_efectivo = round(dinero_efectivo + tot_out, 2)
+                ventas_efectivas_ids.add(vid)
+
+            registros.append(
+                {
+                    "detalle_id": det_id,
+                    "venta_id": vid,
+                    "fecha": str(f_ef or ""),
+                    "hora": str(h_ef or ""),
+                    "numero_factura": num_fac,
+                    "cantidad": cant_out,
+                    "unidad_medida": art_unid,
+                    "precio_unitario": precio_unit,
+                    "descuento": descuento_linea,
+                    "total_vendido": tot_out,
+                    "metodo_pago": metodo_display,
+                    "vendedor": str(op_raw or "Administrador").strip() or "Administrador",
+                    "estado": estado_display,
+                    "tipo_operacion": tipo_op,
+                    "es_efectiva": es_efectiva,
+                    "motivo_anulacion": str(mot_raw or ""),
+                }
+            )
+
+        # 3. Devoluciones independientes en Kárdex (excluyendo ANULACION-* y EDIT-REV-*)
+        if art_tipo == "Fisico" and "movimientos_inventario" in tablas:
+            cur.execute("PRAGMA table_info(movimientos_inventario)")
+            m_cols = {r[1] for r in cur.fetchall()}
+            t_cands = [c for c in ("tipo", "tipo_movimiento") if c in m_cols]
+            t_expr = f"UPPER(COALESCE({', '.join(t_cands)}, ''))" if t_cands else "''"
+            u_cands = [f"NULLIF(TRIM({c}), '')" for c in ("usuario_nombre", "usuario") if c in m_cols]
+            u_expr = f"COALESCE({', '.join(u_cands)}, 'Administrador')" if u_cands else "'Administrador'"
+            o_cands = [f"NULLIF(TRIM({c}), '')" for c in ("observacion", "observaciones") if c in m_cols]
+            o_expr = f"COALESCE({', '.join(o_cands)}, '')" if o_cands else "''"
+            fm_expr = "SUBSTR(COALESCE(NULLIF(TRIM(fecha), ''), ''), 1, 10)"
+
+            ph = ",".join("?" for _ in cods_list)
+            params_m: List[Any] = [art_id] + cods_list
+            w_m = [f"(producto_id = ? OR codigo_producto IN ({ph}))", f"{t_expr} = 'DEVOLUCION_VENTA'"]
+            if f_ini:
+                w_m.append(f"{fm_expr} >= ?")
+                params_m.append(f_ini)
+            if f_fin:
+                w_m.append(f"{fm_expr} <= ?")
+                params_m.append(f_fin)
+
+            cur.execute(
+                f"""
+                SELECT id, {fm_expr} as f_m, COALESCE(hora, ''), cantidad, COALESCE(unidad_medida, ''),
+                       COALESCE(costo_unitario, 0.0), COALESCE(referencia, ''), {u_expr}, {o_expr}
+                FROM movimientos_inventario
+                WHERE {' AND '.join(w_m)}
+                ORDER BY f_m DESC, id DESC
+                """,
+                params_m,
+            )
+            devs_rows = cur.fetchall()
+            for mid, f_m, h_m, c_dev_raw, u_m, cu_m, ref_m, usu_m, obs_m in devs_rows:
+                ref_up = str(ref_m or "").strip().upper()
+                obs_up = str(obs_m or "").strip().upper()
+                if (
+                    ref_up.startswith("ANULACION-")
+                    or ref_up.startswith("EDIT-REV-")
+                    or "ANULACIÓN DE VENTA" in obs_up
+                    or "ANULACION DE VENTA" in obs_up
+                    or "REVERSO POR EDICIÓN" in obs_up
+                    or "REVERSO POR EDICION" in obs_up
+                ):
+                    continue
+                cant_dev = abs(float(c_dev_raw or 0.0))
+                if cant_dev <= 0:
+                    continue
+                pu_match = None
+                for reg_prev in registros:
+                    fac_prev = str(reg_prev.get("numero_factura") or "").upper()
+                    if fac_prev and fac_prev in ref_up:
+                        pu_match = float(reg_prev.get("precio_unitario") or 0.0)
+                        break
+                pu_dev = round(float(pu_match if pu_match is not None else (art_precio or cu_m or 0.0)), 2)
+                val_dev = round(pu_dev * cant_dev, 2)
+                unidades_efectivas = round(unidades_efectivas - cant_dev, 4)
+                dinero_efectivo = round(dinero_efectivo - val_dev, 2)
+
+                registros.append(
+                    {
+                        "detalle_id": f"DEV-{mid}",
+                        "venta_id": None,
+                        "fecha": str(f_m or ""),
+                        "hora": str(h_m or ""),
+                        "numero_factura": str(ref_m or "").strip() or f"DEV-{int(mid):05d}",
+                        "cantidad": -cant_dev,
+                        "unidad_medida": str(u_m or art_unid),
+                        "precio_unitario": pu_dev,
+                        "descuento": 0.0,
+                        "total_vendido": -val_dev,
+                        "metodo_pago": "Devolución",
+                        "vendedor": str(usu_m or "Administrador"),
+                        "estado": "Devolución",
+                        "tipo_operacion": "DEVOLUCION",
+                        "es_efectiva": True,
+                        "motivo_anulacion": str(obs_m or ""),
+                    }
+                )
+            if devs_rows:
+                registros.sort(
+                    key=lambda r: (r.get("fecha") or "", r.get("hora") or "", str(r.get("numero_factura") or "")),
+                    reverse=True,
+                )
+
+        return {
+            "producto": art_info,
+            "filtros": {
+                "fecha_inicio": f_ini or "",
+                "fecha_fin": f_fin or "",
+            },
+            "ventas": registros,
+            "totales": {
+                "cantidad_total": round(unidades_efectivas, 4),
+                "total_vendido": round(dinero_efectivo, 2),
+                "total_transacciones": len(ventas_efectivas_ids),
+                "transacciones_anuladas": len(transacciones_anuladas),
+                "total_registros": len(registros),
+            },
+        }
+    finally:
+        if cerrar and conn:
+            conn.close()
+
+
+def obtener_historial_ventas_producto(
+    codigo: Optional[str] = None,
+    producto_id: Optional[int] = None,
+    tipo_producto: Optional[str] = None,
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+    conn=None,
+) -> Dict[str, Any]:
+    """
+    Consulta de solo lectura del historial de ventas de un producto del catálogo.
+    - Si se pasa `conn` explícita, consulta directamente dicha base de datos SQLite.
+    - En operación normal, consulta la API central FastAPI (/inventario/historial-ventas-producto)
+      como fuente única de verdad (evitando duplicados con el espejo local).
+    - Si el servidor central no está disponible (modo offline), recurre automáticamente a SQLite local.
+    """
+    f_ini = _normalizar_fecha_historial(fecha_inicio, "fecha inicial")
+    f_fin = _normalizar_fecha_historial(fecha_fin, "fecha final")
+    if f_ini and f_fin and f_ini > f_fin:
+        raise ValueError("La fecha inicial no puede ser mayor que la fecha final.")
+
+    if conn is not None:
+        return _obtener_historial_ventas_producto_sqlite(
+            codigo=codigo,
+            producto_id=producto_id,
+            tipo_producto=tipo_producto,
+            fecha_inicio=f_ini,
+            fecha_fin=f_fin,
+            conn=conn,
+        )
+
+    params: Dict[str, Any] = {}
+    if codigo is not None and str(codigo).strip():
+        params["codigo"] = str(codigo).strip()
+    if producto_id is not None:
+        params["producto_id"] = int(producto_id)
+    if tipo_producto is not None and str(tipo_producto).strip():
+        params["tipo_producto"] = str(tipo_producto).strip()
+    if f_ini:
+        params["fecha_inicio"] = f_ini
+    if f_fin:
+        params["fecha_fin"] = f_fin
+
+    try:
+        if api is not None:
+            resp = api.get("/inventario/historial-ventas-producto", params=params, timeout=5.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict) and "ventas" in data and "totales" in data:
+                    return data
+            elif resp.status_code in (400, 422):
+                raise ValueError(_extraer_error_api(resp))
+            elif resp.status_code == 404:
+                # Si el artículo es puramente offline local aún no sincronizado, intentar fallback SQLite
+                try:
+                    return _obtener_historial_ventas_producto_sqlite(
+                        codigo=codigo,
+                        producto_id=producto_id,
+                        tipo_producto=tipo_producto,
+                        fecha_inicio=f_ini,
+                        fecha_fin=f_fin,
+                    )
+                except Exception:
+                    raise ValueError(_extraer_error_api(resp))
+    except ValueError:
+        raise
+    except Exception:
+        pass
+
+    return _obtener_historial_ventas_producto_sqlite(
+        codigo=codigo,
+        producto_id=producto_id,
+        tipo_producto=tipo_producto,
+        fecha_inicio=f_ini,
+        fecha_fin=f_fin,
+    )
