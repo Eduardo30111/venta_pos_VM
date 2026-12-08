@@ -22,8 +22,19 @@ from server.models.producto import Producto
 from server.models.inventario import MovimientoInventario, CompraInventario, DetalleCompra
 from server.models.usuario import Usuario
 from server.models.proveedor import Proveedor
-from server.routers.inventario_central import registrar_compra_endpoint, registrar_ajuste_endpoint
-from server.schemas.inventario import CompraCreate, ItemCompraCreate, AjusteInventarioCreate
+from server.routers.inventario_central import (
+    registrar_compra_endpoint,
+    registrar_ajuste_endpoint,
+    crear_articulo_endpoint,
+    ejecutar_traslado_endpoint,
+)
+from server.schemas.inventario import (
+    CompraCreate,
+    ItemCompraCreate,
+    AjusteInventarioCreate,
+    ArticuloCatalogoCreate,
+    TrasladoCreate,
+)
 from interface.materiales_manager import trasladar_bodega_a_operario
 
 
@@ -237,6 +248,216 @@ class TestCompraAjusteStockFlow(unittest.TestCase):
             c.close()
         finally:
             mm.conectar_db = orig_conectar
+
+    def test_ajuste_y_movimientos_con_terminal_not_null(self):
+        """Regresión: ajuste, alta y traslado persisten terminal_id/usuario_id NOT NULL sin IntegrityError."""
+        strict_db = "/tmp/test_mov_inv_not_null.db"
+        if os.path.exists(strict_db):
+            os.remove(strict_db)
+
+        conn = sqlite3.connect(strict_db)
+        conn.executescript("""
+            CREATE TABLE terminales (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT UNIQUE NOT NULL,
+                descripcion TEXT,
+                estado TEXT DEFAULT 'Activo'
+            );
+            CREATE TABLE categorias (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT UNIQUE NOT NULL,
+                tipo TEXT DEFAULT 'Ambos',
+                estado TEXT DEFAULT 'Activo'
+            );
+            CREATE TABLE proveedores (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nombre TEXT NOT NULL
+            );
+            CREATE TABLE usuarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usuario TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                rol TEXT NOT NULL DEFAULT 'Administrador',
+                nombre TEXT DEFAULT 'Admin',
+                apellidos TEXT DEFAULT 'Principal',
+                estado TEXT DEFAULT 'Activo'
+            );
+            CREATE TABLE productos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                codigo TEXT UNIQUE,
+                nombre TEXT,
+                descripcion TEXT,
+                categoria_id INTEGER,
+                categoria TEXT DEFAULT 'General',
+                marca TEXT DEFAULT '',
+                unidad_medida TEXT DEFAULT 'Unidad',
+                precio_costo REAL DEFAULT 0.0,
+                costo REAL DEFAULT 0.0,
+                precio_venta REAL DEFAULT 0.0,
+                precio REAL DEFAULT 0.0,
+                tipo_producto TEXT DEFAULT 'Producto',
+                stock REAL DEFAULT 0.0,
+                stock_minimo REAL DEFAULT 0.0,
+                stock_bodega REAL DEFAULT 0.0,
+                stock_vitrina REAL DEFAULT 0.0,
+                stock_minimo_bodega REAL DEFAULT 5.0,
+                stock_minimo_vitrina REAL DEFAULT 3.0,
+                proveedor_id INTEGER,
+                codigo_barras TEXT DEFAULT '',
+                imagen_url TEXT DEFAULT '',
+                precio_variable INTEGER DEFAULT 0,
+                porcentaje_comision REAL DEFAULT 0.0,
+                es_material INTEGER DEFAULT 0,
+                presentacion_defecto TEXT DEFAULT 'Paquete',
+                factor_conversion_defecto REAL DEFAULT 1.0,
+                unidad_consumo_defecto TEXT DEFAULT 'Unidad',
+                estado TEXT DEFAULT 'Activo',
+                created_at TIMESTAMP,
+                updated_at TIMESTAMP
+            );
+            CREATE TABLE servicios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                codigo TEXT UNIQUE NOT NULL,
+                nombre TEXT NOT NULL
+            );
+            CREATE TABLE movimientos_inventario (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                producto_id INTEGER NOT NULL,
+                tipo VARCHAR NOT NULL,
+                cantidad FLOAT NOT NULL,
+                stock_anterior FLOAT NOT NULL,
+                stock_nuevo FLOAT NOT NULL,
+                referencia VARCHAR,
+                usuario_id INTEGER NOT NULL,
+                terminal_id INTEGER NOT NULL,
+                observacion VARCHAR,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                fecha VARCHAR,
+                hora VARCHAR,
+                codigo_producto VARCHAR,
+                nombre_producto VARCHAR,
+                unidad_medida VARCHAR DEFAULT 'Unidad',
+                ubicacion_origen VARCHAR DEFAULT '',
+                ubicacion_destino VARCHAR DEFAULT '',
+                stock_origen_ant FLOAT DEFAULT 0.0,
+                stock_origen_des FLOAT DEFAULT 0.0,
+                stock_destino_ant FLOAT DEFAULT 0.0,
+                stock_destino_des FLOAT DEFAULT 0.0,
+                costo_unitario FLOAT DEFAULT 0.0,
+                valor_total FLOAT DEFAULT 0.0,
+                usuario_nombre VARCHAR DEFAULT '',
+                estado VARCHAR DEFAULT 'Completado',
+                tipo_movimiento TEXT,
+                usuario TEXT DEFAULT 'Administrador',
+                observaciones TEXT DEFAULT '',
+                idempotency_key TEXT UNIQUE,
+                FOREIGN KEY(producto_id) REFERENCES productos(id),
+                FOREIGN KEY(usuario_id) REFERENCES usuarios(id),
+                FOREIGN KEY(terminal_id) REFERENCES terminales(id)
+            );
+            CREATE TABLE traslados_inventario (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                numero_traslado TEXT UNIQUE NOT NULL,
+                fecha TEXT NOT NULL,
+                hora TEXT NOT NULL,
+                producto_id INTEGER NOT NULL,
+                codigo_producto TEXT NOT NULL,
+                nombre_producto TEXT NOT NULL,
+                ubicacion_origen TEXT NOT NULL,
+                ubicacion_destino TEXT NOT NULL,
+                cantidad REAL NOT NULL,
+                usuario TEXT NOT NULL,
+                estado TEXT DEFAULT 'Completado',
+                observaciones TEXT,
+                idempotency_key TEXT UNIQUE,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usuario_id INTEGER NOT NULL,
+                usuario_nombre TEXT,
+                terminal_id INTEGER,
+                terminal_nombre TEXT,
+                accion TEXT,
+                modulo TEXT,
+                tabla_afectada TEXT,
+                registro_id TEXT,
+                valor_anterior TEXT,
+                valor_nuevo TEXT,
+                descripcion TEXT,
+                ip_address TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO terminales (id, nombre, descripcion) VALUES (1, 'CAJA-01', 'Principal');
+            INSERT INTO usuarios (id, usuario, password_hash, rol, nombre, apellidos)
+            VALUES (1, 'admin', 'hash', 'Administrador', 'Admin', 'Principal');
+        """)
+        conn.commit()
+        conn.close()
+
+        async def _run_strict():
+            url = f"sqlite+aiosqlite:///{strict_db}"
+            engine = create_async_engine(url)
+            Session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+            async with Session() as db:
+                user = Usuario(id=1, usuario="admin", rol="Administrador", nombre="Admin", apellidos="Principal")
+                res_cat = await crear_articulo_endpoint(
+                    ArticuloCatalogoCreate(
+                        codigo="00010",
+                        nombre="Producto Estricto",
+                        tipo_producto="Fisico",
+                        precio=10000.0,
+                        costo=5000.0,
+                        stock_bodega=10.0,
+                        stock_vitrina=0.0,
+                    ),
+                    db=db,
+                    current_user=user,
+                )
+                self.assertEqual(res_cat["codigo"], "00010")
+
+                res_aj = await registrar_ajuste_endpoint(
+                    AjusteInventarioCreate(
+                        codigo_o_id="00010",
+                        ubicacion="BODEGA",
+                        conteo_fisico=19.0,
+                        usuario="Admin Principal",
+                        motivo="Conteo físico",
+                    ),
+                    db=db,
+                    current_user=user,
+                )
+                self.assertEqual(res_aj["stock_nuevo"], 19.0)
+                self.assertEqual(res_aj["tipo_ajuste"], "AJUSTE_POSITIVO")
+
+                res_tr = await ejecutar_traslado_endpoint(
+                    TrasladoCreate(
+                        codigo_o_id="00010",
+                        origen="BODEGA",
+                        destino="VITRINA",
+                        cantidad=4.0,
+                        observaciones="Reposición vitrina",
+                    ),
+                    db=db,
+                    current_user=user,
+                )
+                self.assertEqual(res_tr["stock_bodega"], 15.0)
+                self.assertEqual(res_tr["stock_vitrina"], 4.0)
+
+                movs = (await db.execute(select(MovimientoInventario).where(MovimientoInventario.codigo_producto == "00010"))).scalars().all()
+                self.assertEqual(len(movs), 3)
+                for m in movs:
+                    self.assertIsNotNone(m.terminal_id)
+                    self.assertGreaterEqual(m.terminal_id, 1)
+                    self.assertIsNotNone(m.usuario_id)
+                    self.assertGreaterEqual(m.usuario_id, 1)
+            await engine.dispose()
+
+        try:
+            asyncio.run(_run_strict())
+        finally:
+            if os.path.exists(strict_db):
+                os.remove(strict_db)
 
 
 if __name__ == "__main__":

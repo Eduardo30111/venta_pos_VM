@@ -21,6 +21,7 @@ from ..models.inventario import (
     DetalleCompra,
 )
 from ..models.usuario import Usuario
+from ..models.terminal import Terminal
 from ..models.finanzas import CuentaPorPagar
 from ..schemas.inventario import (
     ArticuloCatalogoCreate,
@@ -51,6 +52,35 @@ def _validar_cantidad_unidad(unidad: str, cantidad: float):
             status_code=400,
             detail=f"La unidad '{unidad}' es discreta y no admite fracciones decimales.",
         )
+
+
+async def _obtener_terminal_id_valido(db: AsyncSession, terminal_id: Optional[int] = None) -> int:
+    """Devuelve un terminal_id existente y válido, creando CAJA-01 si la tabla está vacía."""
+    try:
+        async with db.begin_nested():
+            if terminal_id:
+                t_ok = (await db.execute(select(Terminal.id).where(Terminal.id == int(terminal_id)))).scalar()
+                if t_ok:
+                    return int(t_ok)
+            t_any = (await db.execute(select(Terminal.id).order_by(Terminal.id.asc()).limit(1))).scalar()
+            if t_any:
+                return int(t_any)
+            nuevo_term = Terminal(nombre="CAJA-01", descripcion="Caja Principal")
+            db.add(nuevo_term)
+            await db.flush()
+            return int(nuevo_term.id)
+    except Exception:
+        return int(terminal_id or 1)
+
+
+async def _obtener_usuario_id_valido(db: AsyncSession, usuario_id: Optional[int]) -> int:
+    """Garantiza un usuario_id no nulo válido para tablas históricas con NOT NULL."""
+    if usuario_id:
+        u_ok = (await db.execute(select(Usuario.id).where(Usuario.id == int(usuario_id)))).scalar()
+        if u_ok:
+            return int(u_ok)
+    u_any = (await db.execute(select(Usuario.id).order_by(Usuario.id.asc()).limit(1))).scalar()
+    return int(u_any or 1)
 
 
 async def _asegurar_categoria(db: AsyncSession, nombre_cat: str, tipo_cat: str = "Ambos") -> Optional[int]:
@@ -926,6 +956,9 @@ async def crear_articulo_endpoint(
     db.add(nuevo_prod)
     await db.flush()
 
+    term_id = await _obtener_terminal_id_valido(db)
+    uid_mov = await _obtener_usuario_id_valido(db, getattr(current_user, "id", None))
+
     if sb > 0:
         db.add(
             MovimientoInventario(
@@ -948,8 +981,9 @@ async def crear_articulo_endpoint(
                 costo_unitario=costo_val,
                 valor_total=round(sb * costo_val, 2),
                 referencia="ALTA-CATALOGO",
-                usuario_id=current_user.id,
+                usuario_id=uid_mov,
                 usuario_nombre=usuario_nom,
+                terminal_id=term_id,
                 observacion="Stock inicial de apertura en Bodega",
                 estado="Completado",
             )
@@ -976,8 +1010,9 @@ async def crear_articulo_endpoint(
                 costo_unitario=costo_val,
                 valor_total=round(sv * costo_val, 2),
                 referencia="ALTA-CATALOGO",
-                usuario_id=current_user.id,
+                usuario_id=uid_mov,
                 usuario_nombre=usuario_nom,
+                terminal_id=term_id,
                 observacion="Stock inicial de apertura en Vitrina",
                 estado="Completado",
             )
@@ -1363,6 +1398,9 @@ async def ejecutar_traslado_endpoint(
             prod.stock_vitrina = sv_des
             prod.stock = st_nuevo
 
+            term_id = await _obtener_terminal_id_valido(db)
+            uid_mov = await _obtener_usuario_id_valido(db, getattr(current_user, "id", None))
+
             db.add(
                 TrasladoInventario(
                     numero_traslado=num_traslado,
@@ -1401,8 +1439,9 @@ async def ejecutar_traslado_endpoint(
                     costo_unitario=costo_u,
                     valor_total=round(cant_float * costo_u, 2),
                     referencia=num_traslado,
-                    usuario_id=current_user.id,
+                    usuario_id=uid_mov,
                     usuario_nombre=usuario_nom,
+                    terminal_id=term_id,
                     observacion=req.observaciones or f"Traslado de {cant_float:g} {unidad} de {origen} a {destino}",
                     estado="Completado",
                     idempotency_key=f"mov:{idem_key}" if idem_key else None,
@@ -1413,8 +1452,9 @@ async def ejecutar_traslado_endpoint(
                 modulo="INVENTARIO",
                 accion="TRASLADO",
                 entidad_id=prod.id,
-                usuario_id=current_user.id,
+                usuario_id=uid_mov,
                 usuario_nombre=usuario_nom,
+                terminal_id=term_id,
                 valor_anterior={"stock_bodega": sb_ant, "stock_vitrina": sv_ant},
                 valor_nuevo={
                     "numero_traslado": num_traslado,
@@ -1578,11 +1618,8 @@ async def registrar_ajuste_endpoint(
             unidad = prod.unidad_medida or "Unidad"
             costo_u = float(prod.precio_costo or 0.0)
 
-            user_id = current_user.id if current_user and getattr(current_user, "id", None) else None
-            if user_id:
-                u_chk = (await db.execute(select(Usuario.id).where(Usuario.id == user_id))).scalar()
-                if not u_chk:
-                    user_id = None
+            user_id = await _obtener_usuario_id_valido(db, getattr(current_user, "id", None))
+            term_id = await _obtener_terminal_id_valido(db)
 
             db.add(
                 MovimientoInventario(
@@ -1609,6 +1646,7 @@ async def registrar_ajuste_endpoint(
                     usuario_id=user_id,
                     usuario_nombre=usuario_nom,
                     usuario=usuario_nom,
+                    terminal_id=term_id,
                     observacion=req.motivo or f"Ajuste en {ubicacion}: {stock_actual_ub:g} -> {conteo_flt:g} {unidad}",
                     observaciones=req.motivo or f"Ajuste en {ubicacion}: {stock_actual_ub:g} -> {conteo_flt:g} {unidad}",
                     estado="Completado",
@@ -1622,6 +1660,7 @@ async def registrar_ajuste_endpoint(
                 entidad_id=prod.id,
                 usuario_id=user_id,
                 usuario_nombre=usuario_nom,
+                terminal_id=term_id,
                 valor_anterior={"ubicacion": ubicacion, "stock_anterior": stock_actual_ub},
                 valor_nuevo={"ubicacion": ubicacion, "stock_nuevo": conteo_flt, "diferencia": delta, "motivo": req.motivo},
                 auto_commit=False,
@@ -1682,12 +1721,15 @@ async def _aplicar_items_compra_central(
     num_compra: str,
     items: list,
     ubicacion_destino: str,
-    usuario_id: int,
+    usuario_id: Optional[int],
     usuario_nom: str,
     f_str: str,
     h_str: str,
     etiqueta: str = "Entrada por compra",
+    terminal_id: Optional[int] = None,
 ) -> float:
+    term_id = await _obtener_terminal_id_valido(db, terminal_id)
+    uid_mov = await _obtener_usuario_id_valido(db, usuario_id)
     total_compra = 0.0
     for it in items:
         cod = str(it.codigo or "").strip()
@@ -1785,9 +1827,10 @@ async def _aplicar_items_compra_central(
                 costo_unitario=costo_unit_conv,
                 valor_total=subtotal_item,
                 referencia=num_compra,
-                usuario_id=usuario_id,
+                usuario_id=uid_mov,
                 usuario_nombre=usuario_nom,
                 usuario=usuario_nom,
+                terminal_id=term_id,
                 observacion=obs_entrada,
                 observaciones=obs_entrada,
                 estado="Completado",
@@ -1801,12 +1844,15 @@ async def _revertir_items_compra_central(
     compra_id: int,
     num_compra: str,
     ubicacion_destino: str,
-    usuario_id: int,
+    usuario_id: Optional[int],
     usuario_nom: str,
     f_str: str,
     h_str: str,
     motivo: str = "Reversión de compra",
+    terminal_id: Optional[int] = None,
 ):
+    term_id = await _obtener_terminal_id_valido(db, terminal_id)
+    uid_mov = await _obtener_usuario_id_valido(db, usuario_id)
     det_res = await db.execute(select(DetalleCompra).where(DetalleCompra.compra_id == compra_id))
     for det in det_res.scalars().all():
         prod = (
@@ -1876,9 +1922,10 @@ async def _revertir_items_compra_central(
                 costo_unitario=costo_u_compra,
                 valor_total=subtotal,
                 referencia=num_compra,
-                usuario_id=usuario_id,
+                usuario_id=uid_mov,
                 usuario_nombre=usuario_nom,
                 usuario=usuario_nom,
+                terminal_id=term_id,
                 observacion=obs_rev,
                 observaciones=obs_rev,
                 estado="Completado",

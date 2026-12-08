@@ -26,10 +26,10 @@ class MovimientoInventario(Base):
     costo_unitario = Column(Float, default=0.0)
     valor_total = Column(Float, default=0.0)
     referencia = Column(String, nullable=True, index=True)
-    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True, default=1)
     usuario_nombre = Column(String, nullable=True)
     usuario = Column(String, nullable=True)  # Compatibilidad con esquemas SQLite históricos
-    terminal_id = Column(Integer, ForeignKey("terminales.id"), nullable=True)
+    terminal_id = Column(Integer, ForeignKey("terminales.id"), nullable=True, default=1)
     observacion = Column(String, nullable=True)
     observaciones = Column(String, nullable=True)  # Compatibilidad con esquemas SQLite históricos
     estado = Column(String, default="Completado")
@@ -38,6 +38,10 @@ class MovimientoInventario(Base):
 
     def __init__(self, **kwargs):
         # Sincronización automática de alias heredados para prevenir violación de restricciones NOT NULL
+        if kwargs.get("terminal_id") is None:
+            kwargs["terminal_id"] = 1
+        if kwargs.get("usuario_id") is None:
+            kwargs["usuario_id"] = 1
         t = kwargs.get("tipo") or kwargs.get("tipo_movimiento")
         if t:
             kwargs["tipo"] = t
