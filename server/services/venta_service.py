@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import traceback
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -609,8 +610,8 @@ class VentaService:
 
                             if monto_cxp_prod > 0:
                                 # Asegurar que CMV (costo_unitario) refleje el costo del proveedor en consignación (una sola vez)
-                                if float(detalle.costo_unitario or 0.0) <= 0.0 and cantidad_item > 0:
-                                    detalle.costo_unitario = round(monto_cxp_prod / cantidad_item, 2)
+                                if float(det.costo_unitario or 0.0) <= 0.0 and cantidad_item > 0:
+                                    det.costo_unitario = round(monto_cxp_prod / cantidad_item, 2)
                                 estado_cxp = "Pendiente_Caja" if estado_venta == "Pendiente_Caja" else "Pendiente"
                                 cxp_prod = CuentaPorPagar(
                                     proveedor_id=prov_id_prod,
@@ -891,7 +892,12 @@ class VentaService:
                 raise
             except Exception as e:
                 await db.rollback()
-                raise HTTPException(status_code=400, detail=str(e))
+                traceback.print_exc()
+                print(f"[VentaService.procesar_venta] Error interno no controlado: {e}")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Ocurrió un problema interno al procesar la venta. Intenta nuevamente o avisa al administrador.",
+                )
 
     @staticmethod
     async def autorizar_pago_orden(
@@ -1166,7 +1172,12 @@ class VentaService:
                 raise
             except Exception as e:
                 await db.rollback()
-                raise HTTPException(status_code=400, detail=str(e))
+                traceback.print_exc()
+                print(f"[VentaService.autorizar_pago_orden] Error interno no controlado: {e}")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Ocurrió un problema interno al cobrar la orden. Intenta nuevamente o avisa al administrador.",
+                )
 
     @staticmethod
     async def anular_venta(
@@ -1367,7 +1378,12 @@ class VentaService:
                 raise
             except Exception as e:
                 await db.rollback()
-                raise HTTPException(status_code=400, detail=str(e))
+                traceback.print_exc()
+                print(f"[VentaService.anular_venta] Error interno no controlado: {e}")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Ocurrió un problema interno al anular la venta. Intenta nuevamente o avisa al administrador.",
+                )
 
     @staticmethod
     async def editar_venta(
