@@ -23,7 +23,7 @@ import hashlib
 import secrets
 try:
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    from tkinter import ttk
 except (ImportError, ModuleNotFoundError):
     class _DummyWidget:
         def __init__(self, *args, **kwargs):
@@ -37,7 +37,18 @@ except (ImportError, ModuleNotFoundError):
 
     tk = _DummyModule()
     ttk = _DummyModule()
-    messagebox = _DummyModule()
+
+try:
+    from interface.notificaciones import messagebox, mostrar_error
+except ImportError:
+    try:
+        from notificaciones import messagebox, mostrar_error
+    except ImportError:
+        class _DummyMsgBox:
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+        messagebox = _DummyMsgBox()
+        def mostrar_error(*a, **k): pass
 from datetime import datetime
 from typing import Tuple, Dict, Any, Optional
 
@@ -442,7 +453,15 @@ def solicitar_pin_y_abrir_cajon(
                         parent=parent
                     )
             except Exception as e_p:
-                messagebox.showerror("Error de Impresora", f"No se pudo enviar el comando a la impresora: {e_p}", parent=parent)
+                mostrar_error(
+                    "No encontramos la impresora",
+                    "El PIN fue correcto, pero no se pudo enviar la orden de apertura a la impresora.",
+                    instruccion="Verifica que la impresora esté encendida y conectada al equipo.",
+                    parent=parent,
+                    error=e_p,
+                    contexto="impresora.cajon",
+                    operacion="pulsar_apertura_cajon",
+                )
 
             if callable(callback_exito):
                 try:

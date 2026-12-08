@@ -13,7 +13,11 @@ Organizado en 6 secciones principales:
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from notificaciones import messagebox, mostrar_error
+except ImportError:
+    from interface.notificaciones import messagebox, mostrar_error
 from datetime import datetime
 import sys
 import os
@@ -1942,7 +1946,14 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
                 if not es_edicion and on_creado_callback:
                     on_creado_callback(creado or datos_ins)
             except Exception as ex:
-                messagebox.showerror("Error", f"No se pudo guardar el artículo:\n{ex}", parent=modal)
+                mostrar_error(
+                    "No se pudo guardar el producto",
+                    str(ex),
+                    parent=modal,
+                    error=ex,
+                    contexto="inventario.articulo",
+                    operacion="guardar_datos",
+                )
 
         crear_boton(f_footer, "Cancelar", modal.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=5)
         crear_boton(f_footer, "Guardar Cambios" if es_edicion else "Registrar Artículo", guardar_datos, tipo="success", icono="💾", tam_fuente=9).pack(side="right", padx=5)
@@ -2280,7 +2291,14 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
                 cargar_tabla_vitrina()
                 cargar_tabla_kardex()
             except Exception as ex:
-                messagebox.showerror("Error", f"Fallo al aplicar ajuste:\n{ex}", parent=modal)
+                mostrar_error(
+                    "No se pudo aplicar el ajuste",
+                    str(ex),
+                    parent=modal,
+                    error=ex,
+                    contexto="inventario.ajuste",
+                    operacion="aplicar_ajuste",
+                )
 
     crear_boton(bar_bod_row1, "Actualizar", cargar_tabla_bodega, tipo="secondary", icono="🔄", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_bod_row1, "Ajuste Conteo Físico", lambda: abrir_modal_ajuste("BODEGA"), tipo="warning", icono="⚖️", tam_fuente=9).pack(side="right", padx=3)

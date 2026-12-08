@@ -11,7 +11,11 @@ import os
 import sys
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import messagebox, mostrar_exito, confirmar
+except ImportError:
+    from notificaciones import messagebox, mostrar_exito, confirmar
 
 try:
     from interface.network_manager import (
@@ -721,12 +725,15 @@ class NetworkDialog:
         if modo == "cliente":
             ok_salud, datos_salud, msg_salud, _ms = verificar_salud_servidor(ip, puerto=puerto, timeout=3.0)
             if not ok_salud:
-                continuar = messagebox.askyesno(
-                    "Servidor Central No Responde",
-                    f"No se pudo verificar el servidor en http://{ip}:{puerto}/api/health:\n\n"
-                    f"{msg_salud}\n\n"
-                    "¿Deseas guardar esta configuración de todos modos?",
+                continuar = confirmar(
+                    "No hay conexión con el equipo principal",
+                    f"No pudimos comunicarnos con el equipo principal ({ip}) en este momento.\n\n"
+                    "¿Deseas guardar esta configuración de todos modos para conectar más tarde?",
+                    instruccion="Verifica que el equipo principal esté encendido y conectado a la misma red.",
                     parent=self.dialog,
+                    texto_si="Guardar de todos modos",
+                    texto_no="Cancelar",
+                    tipo_si="primary",
                 )
                 if not continuar:
                     return
@@ -764,14 +771,14 @@ class NetworkDialog:
 
         nombre_negocio_activo = business_mgr.nombre if business_mgr is not None else "VmPOS"
 
-        messagebox.showinfo(
-            "Configuración Guardada y Sincronizada",
-            f"La configuración de red se aplicó correctamente.\n\n"
-            f"• Modo: {'CAJA SECUNDARIA (Cliente)' if modo == 'cliente' else 'SERVIDOR PRINCIPAL'}\n"
-            f"• Servidor: http://{ip}:{puerto}\n"
+        mostrar_exito(
+            "¡Conexión configurada!",
+            f"La configuración de red se guardó y sincronizó correctamente.\n\n"
+            f"• Modo: {'Caja secundaria' if modo == 'cliente' else 'Equipo principal'}\n"
             f"• Terminal: {t_nombre} (ID: {t_id})\n"
-            f"• Negocio Activo: {nombre_negocio_activo}",
+            f"• Negocio activo: {nombre_negocio_activo}",
             parent=self.dialog,
+            boton_texto="Entendido",
         )
 
         if callable(self.on_saved):

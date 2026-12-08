@@ -9,7 +9,11 @@ Módulo de Supervisión, Edición y Anulación de Ventas con Auditoría 100% par
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from notificaciones import messagebox, mostrar_error
+except ImportError:
+    from interface.notificaciones import messagebox, mostrar_error
 from datetime import datetime, timedelta, date
 import os
 import sys
@@ -725,7 +729,14 @@ def abrir_gestion_ventas(parent=None, usuario_actual="Administrador", parent_pid
 
                 messagebox.showinfo("Venta Anulada", f"La venta #{id_venta} fue anulada exitosamente.\nStock y balances revertidos.", parent=dialog)
             except Exception as e:
-                messagebox.showerror("Error", f"No se pudo anular la venta: {e}", parent=modal)
+                mostrar_error(
+                    "No se pudo anular la venta",
+                    "Ocurrió un problema al intentar anular la venta.",
+                    error=e,
+                    parent=modal,
+                    contexto="ventas.anular",
+                    operacion="anular_venta",
+                )
 
         btn_box = tk.Frame(modal, bg=t_m["bg_surface"])
         btn_box.pack(side="bottom", fill="x", padx=20, pady=12)
@@ -1021,7 +1032,14 @@ def abrir_gestion_ventas(parent=None, usuario_actual="Administrador", parent_pid
 
                 messagebox.showinfo("Venta Modificada", msg_exito, parent=dialog)
             except Exception as e:
-                messagebox.showerror("Error al Editar Venta", f"No se pudo guardar la modificación:\n{e}", parent=modal)
+                mostrar_error(
+                    "No se pudo editar la venta",
+                    "Ocurrió un problema al guardar los cambios de la venta.",
+                    error=e,
+                    parent=modal,
+                    contexto="ventas.editar",
+                    operacion="editar_venta",
+                )
 
         btn_box_ed = tk.Frame(modal, bg=t_m["bg_surface"])
         btn_box_ed.pack(side="bottom", fill="x", padx=20, pady=12)

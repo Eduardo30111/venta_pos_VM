@@ -3,7 +3,11 @@ Ventanas modales reutilizables de Control de Fondos y Selección de Origen del D
 Conserva exactamente la identidad visual, tokens de color y tipografía nativa de macOS y Windows.
 """
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from .notificaciones import messagebox, mostrar_error
+except ImportError:
+    from interface.notificaciones import messagebox, mostrar_error
 from typing import Optional, Dict, Any, Callable
 
 try:
@@ -308,13 +312,14 @@ def solicitar_origen_dinero(
         mot_exc = exc_motivo_var.get().strip()
         if es_insuf:
             if not (permitir_excepcion_admin and es_admin and exc_var.get()):
-                messagebox.showerror(
-                    "Saldo Insuficiente",
-                    f"No se puede completar el pago desde {nom}.\n\n"
-                    f"• Valor disponible: ${sal:,.0f} COP\n"
-                    f"• Valor requerido: ${monto_req:,.0f} COP\n\n"
-                    "Seleccione otra fuente de dinero o traslade fondos primero.",
+                mostrar_error(
+                    "Dinero insuficiente",
+                    f"El fondo seleccionado ({nom}) no tiene dinero suficiente para realizar este pago.\n\n"
+                    f"• Disponible: ${sal:,.0f} COP\n"
+                    f"• Requerido: ${monto_req:,.0f} COP",
+                    instruccion="Selecciona otra fuente de dinero o revisa el saldo disponible.",
                     parent=dlg,
+                    contexto="fondos.pago",
                 )
                 return
             if len(mot_exc) < 5:

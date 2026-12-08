@@ -24,7 +24,10 @@ import tkinter as tk
 from tkinter import ttk
 import subprocess
 import datetime
-from tkinter import messagebox
+try:
+    from interface.notificaciones import messagebox, mostrar_error
+except ImportError:
+    from notificaciones import messagebox, mostrar_error
 import sqlite3
 import importlib.util
 import os
@@ -1938,7 +1941,10 @@ class VmPOSDashboard(tk.Toplevel):
             base_d = os.path.dirname(os.path.abspath(__file__))
             script_path = os.path.join(base_d, script_name)
             if not os.path.exists(script_path):
-                messagebox.showwarning("⚠️ Archivo no encontrado", f"No se encontró el archivo {script_name} en:\n{script_path}")
+                messagebox.showwarning(
+                    "Módulo no disponible",
+                    f"No pudimos abrir {nombre_display} en este momento. Verifica la instalación del programa.",
+                )
                 return None
 
             args = [sys.executable, script_path, "--parent_pid", str(os.getpid())]
@@ -1960,7 +1966,13 @@ class VmPOSDashboard(tk.Toplevel):
             session_mgr.registrar_subproceso(proc, nombre=nombre_display)
             return proc
         except Exception as e:
-            messagebox.showerror("❌ Error", f"No se pudo abrir {nombre_display}:\n{e}")
+            mostrar_error(
+                f"No pudimos abrir {nombre_display}",
+                f"Ocurrió un problema al iniciar {nombre_display}. Inténtalo nuevamente.",
+                error=e,
+                contexto="menu_inicio",
+                operacion=f"lanzar_{nombre_display}",
+            )
             return None
 
     def _abrir_ventas(self):
@@ -1988,7 +2000,7 @@ class VmPOSDashboard(tk.Toplevel):
                 if self.rol_usuario: extra.extend(["--rol", self.rol_usuario])
                 self._lanzar_modulo_subproceso("ventas_menu.py", "Nueva Venta", extra)
             else:
-                messagebox.showerror("❌ Error al abrir Ventas", f"No se pudo abrir el módulo de ventas:\n{e}")
+                mostrar_error("No pudimos abrir Ventas", "Ocurrió un problema al iniciar el módulo de ventas.", error=e, contexto="menu_inicio", operacion="abrir_ventas")
 
     def _abrir_inventario(self):
         """Abre el módulo de inventario in-process con control estricto de instancia única."""
@@ -2010,7 +2022,7 @@ class VmPOSDashboard(tk.Toplevel):
             if not getattr(sys, 'frozen', False):
                 self._lanzar_modulo_subproceso("inventario_menu.py", "Gestionar Inventario")
             else:
-                messagebox.showerror("❌ Error al abrir Inventario", f"No se pudo abrir inventario:\n{e}")
+                mostrar_error("No pudimos abrir Inventario", "Ocurrió un problema al iniciar el módulo de inventario.", error=e, contexto="menu_inicio", operacion="abrir_inventario")
 
     def _abrir_usuarios(self):
         """Abre el módulo de gestión de usuarios in-process con control estricto de instancia única."""
@@ -2032,7 +2044,7 @@ class VmPOSDashboard(tk.Toplevel):
             if not getattr(sys, 'frozen', False):
                 self._lanzar_modulo_subproceso("usuarios_menu.py", "Usuarios")
             else:
-                messagebox.showerror("❌ Error al abrir Usuarios", f"No se pudo abrir usuarios:\n{e}")
+                mostrar_error("No pudimos abrir Usuarios", "Ocurrió un problema al iniciar la gestión de usuarios.", error=e, contexto="menu_inicio", operacion="abrir_usuarios")
 
     def _abrir_clientes(self):
         """Abre el módulo de clientes in-process con control estricto de instancia única."""
@@ -2054,7 +2066,7 @@ class VmPOSDashboard(tk.Toplevel):
             if not getattr(sys, 'frozen', False):
                 self._lanzar_modulo_subproceso("clientes_menu.py", "Clientes")
             else:
-                messagebox.showerror("❌ Error al abrir Clientes", f"No se pudo abrir clientes:\n{e}")
+                mostrar_error("No pudimos abrir Clientes", "Ocurrió un problema al iniciar el módulo de clientes.", error=e, contexto="menu_inicio", operacion="abrir_clientes")
 
     def _abrir_generador_codigo_barras(self):
         """Abre el generador de códigos de barras in-process con control estricto de instancia única."""
@@ -2075,7 +2087,7 @@ class VmPOSDashboard(tk.Toplevel):
         except Exception as e:
             import traceback
             traceback.print_exc()
-            messagebox.showerror("❌ Error", f"No se pudo abrir el generador de códigos de barras:\n{e}")
+            mostrar_error("No pudimos abrir Códigos de Barras", "Ocurrió un problema al iniciar el diseñador de etiquetas.", error=e, contexto="menu_inicio", operacion="abrir_codigo_barras")
 
     def _abrir_control_gastos(self):
         """Abre el módulo de control de gastos in-process con control estricto de instancia única."""
@@ -2326,7 +2338,7 @@ class VmPOSDashboard(tk.Toplevel):
                 session_mgr.registrar_modulo("configuracion", w)
                 return w
         except Exception as e:
-            messagebox.showerror("❌ Error", f"No se pudo abrir configuración:\n{e}")
+            mostrar_error("No pudimos abrir Configuración", "Ocurrió un problema al abrir la configuración del sistema.", error=e, contexto="menu_inicio", operacion="abrir_configuracion")
 
     def _abrir_contabilidad(self):
         """Abre el módulo central de Contabilidad e Inteligencia Financiera in-process con control estricto de instancia única."""
@@ -2349,7 +2361,7 @@ class VmPOSDashboard(tk.Toplevel):
             if not getattr(sys, 'frozen', False):
                 self._lanzar_modulo_subproceso("contabilidad_menu.py", "Contabilidad")
             else:
-                messagebox.showerror("❌ Error al abrir Contabilidad", f"No se pudo abrir contabilidad:\n{e}")
+                mostrar_error("No pudimos abrir Contabilidad", "Ocurrió un problema al iniciar el módulo de contabilidad.", error=e, contexto="menu_inicio", operacion="abrir_contabilidad")
 
     def _abrir_caja(self):
         """Abre el módulo de Control de Caja y Arqueo Físico in-process con control estricto de instancia única."""
@@ -2376,7 +2388,7 @@ class VmPOSDashboard(tk.Toplevel):
                 if id_usuario: extra.extend(["--user_id", str(id_usuario)])
                 self._lanzar_modulo_subproceso("caja_menu.py", "Control de Caja", extra)
             else:
-                messagebox.showerror("❌ Error al abrir Caja", f"No se pudo abrir el control de caja:\n{e}")
+                mostrar_error("No pudimos abrir Control de Caja", "Ocurrió un problema al iniciar el control de caja.", error=e, contexto="menu_inicio", operacion="abrir_caja")
 
     def _abrir_gestion_ventas(self):
         """Abre la supervisión y control de ventas con control estricto de instancia única."""
@@ -2395,7 +2407,7 @@ class VmPOSDashboard(tk.Toplevel):
         except Exception as e:
             import traceback
             traceback.print_exc()
-            messagebox.showerror("❌ Error", f"No se pudo abrir la gestión de ventas:\n{e}")
+            mostrar_error("No pudimos abrir Gestión de Ventas", "Ocurrió un problema al abrir la supervisión de ventas.", error=e, contexto="menu_inicio", operacion="abrir_gestion_ventas")
 
     def _abrir_nomina(self):
         """Abre el módulo de nómina y liquidación in-process con control estricto de instancia única."""
@@ -2417,7 +2429,7 @@ class VmPOSDashboard(tk.Toplevel):
             if not getattr(sys, 'frozen', False):
                 self._lanzar_modulo_subproceso("nomina_menu.py", "Nómina y Proveedores")
             else:
-                messagebox.showerror("❌ Error al abrir Nómina", f"No se pudo abrir nómina:\n{e}")
+                mostrar_error("No pudimos abrir Nómina", "Ocurrió un problema al iniciar el módulo de nómina y proveedores.", error=e, contexto="menu_inicio", operacion="abrir_nomina")
 
     def _abrir_turnos(self):
         """Abre el módulo de Control del Turno in-process con control estricto de instancia única."""
@@ -2450,7 +2462,7 @@ class VmPOSDashboard(tk.Toplevel):
                 if self.usuario: extra.extend(["--nombre", str(self.usuario)])
                 self._lanzar_modulo_subproceso("turnos_menu.py", "Control del Turno", extra)
             else:
-                messagebox.showerror("❌ Error al abrir Turnos", f"No se pudo abrir control de turnos:\n{e}")
+                mostrar_error("No pudimos abrir Control de Turnos", "Ocurrió un problema al iniciar el control de turnos.", error=e, contexto="menu_inicio", operacion="abrir_turnos")
 
 # --- Punto de entrada desde el login ---
 def iniciar_dashboard(usuario, datos_usuario, login_window=None):
@@ -2475,7 +2487,7 @@ def iniciar_dashboard(usuario, datos_usuario, login_window=None):
         import traceback
         traceback.print_exc()
         print(f"Error iniciando dashboard: {e}")
-        messagebox.showerror("Error Fatal", f"Error iniciando el dashboard:\n{e}")
+        mostrar_error("No pudimos abrir el menú principal", "Ocurrió un problema al cargar la pantalla principal de VmPOS.", error=e, contexto="menu_inicio", operacion="iniciar_dashboard")
         return None
 
 

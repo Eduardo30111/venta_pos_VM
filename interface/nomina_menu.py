@@ -1,5 +1,9 @@
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import messagebox, mostrar_error
+except ImportError:
+    from notificaciones import messagebox, mostrar_error
 from datetime import datetime, date
 import sys
 import os
@@ -2087,7 +2091,14 @@ def iniciar_nomina(parent_pid="", parent=None):
                     )
                     btn_confirmar.config(state="normal", text="✅ Confirmar Pago")
             except Exception as ex:
-                messagebox.showerror("Error", f"Fallo de ejecución al registrar pago: {ex}", parent=modal)
+                mostrar_error(
+                    "No se pudo completar el pago",
+                    "Ocurrió un problema al registrar el pago al proveedor.",
+                    error=ex,
+                    parent=modal,
+                    contexto="proveedor.pago",
+                    operacion="registrar_pago_proveedor",
+                )
                 btn_confirmar.config(state="normal", text="✅ Confirmar Pago")
 
         btn_cancelar = crear_boton(

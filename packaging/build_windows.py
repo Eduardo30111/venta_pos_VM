@@ -61,6 +61,7 @@ except Exception as e:
 print("\n[1.5/4] Verificando importacion de todos los modulos principales...")
 MODULOS_VERIFICAR = [
     "interface.config",
+    "interface.notificaciones",
     "interface.business_manager",
     "interface.backup_manager",
     "interface.sync_manager",
@@ -197,6 +198,7 @@ hidden_imports = [
     "server.models.configuracion",
     "server.routers.configuracion",
     "interface.config",
+    "interface.notificaciones",
     "interface.business_manager",
     "interface.backup_manager",
     "interface.sync_manager",

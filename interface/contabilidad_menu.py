@@ -18,7 +18,11 @@ Diseño limpio, intuitivo y moderno:
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog
+try:
+    from interface.notificaciones import messagebox, confirmar, mostrar_error
+except ImportError:
+    from notificaciones import messagebox, confirmar, mostrar_error
 from datetime import datetime, timedelta
 import os
 import sys
@@ -1731,13 +1735,26 @@ class ContabilidadApp:
             return
 
         if exportar_excel_financiero(self.metricas_actuales, ruta):
-            if messagebox.askyesno("Exportación Exitosa", f"Informe contable guardado exitosamente:\n\n{ruta}\n\n¿Deseas abrir el archivo ahora?"):
+            if confirmar(
+                "¡Informe exportado!",
+                "El informe contable en Excel se guardó correctamente.\n\n¿Deseas abrir el archivo ahora?",
+                parent=self.root,
+                texto_si="Abrir archivo",
+                texto_no="Cerrar",
+                tipo_si="success",
+            ):
                 try:
                     os.system(f'open "{ruta}"' if sys.platform == "darwin" else f'start "" "{ruta}"')
                 except Exception:
                     pass
         else:
-            messagebox.showerror("Error", "No se pudo generar el archivo de Excel.")
+            mostrar_error(
+                "No pudimos exportar el informe",
+                "Ocurrió un problema al guardar el archivo de Excel.",
+                instruccion="Verifica que la carpeta elegida permita guardar archivos e inténtalo nuevamente.",
+                parent=self.root,
+                contexto="contabilidad.excel",
+            )
 
     def _exportar_pdf(self):
         if not self.metricas_actuales:
@@ -1755,13 +1772,26 @@ class ContabilidadApp:
             return
 
         if exportar_informe_html_pdf(self.metricas_actuales, ruta):
-            if messagebox.askyesno("Exportación Exitosa", f"Informe generado exitosamente en:\n\n{ruta}\n\n¿Deseas abrirlo en el navegador para imprimir o guardar como PDF?"):
+            if confirmar(
+                "¡Informe generado!",
+                "El informe financiero imprimible se guardó correctamente.\n\n¿Deseas abrirlo en el navegador para imprimirlo o guardarlo como PDF?",
+                parent=self.root,
+                texto_si="Abrir informe",
+                texto_no="Cerrar",
+                tipo_si="success",
+            ):
                 try:
                     webbrowser.open(f"file://{os.path.abspath(ruta)}")
                 except Exception:
                     pass
         else:
-            messagebox.showerror("Error", "No se pudo generar el informe.")
+            mostrar_error(
+                "No pudimos generar el informe",
+                "Ocurrió un problema al guardar el archivo del informe.",
+                instruccion="Verifica que la carpeta elegida permita guardar archivos e inténtalo nuevamente.",
+                parent=self.root,
+                contexto="contabilidad.pdf",
+            )
 
 
 def iniciar_contabilidad(parent_pid="", parent=None):

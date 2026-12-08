@@ -17,7 +17,11 @@ Módulo de Control de Caja, Sesiones de Turno y Arqueo Físico para VmPOS.
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from notificaciones import messagebox, mostrar_error
+except ImportError:
+    from interface.notificaciones import messagebox, mostrar_error
 from datetime import datetime
 import os
 import sys
@@ -1249,7 +1253,14 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             except Exception as e:
                 _procesando_cierre[0] = False
                 btn_confirmar.config(state="normal")
-                messagebox.showerror("Error al cerrar caja", f"No se pudo completar el cierre: {e}", parent=dlg)
+                mostrar_error(
+                    "No se pudo cerrar la caja",
+                    "Ocurrió un problema al registrar el cierre de caja.",
+                    error=e,
+                    parent=dlg,
+                    contexto="caja.cierre",
+                    operacion="confirmar_cierre",
+                )
 
         crear_boton(btn_f, "Cancelar", dlg.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=5)
         btn_confirmar = crear_boton(btn_f, "🔒 Confirmar Cierre ($0)", confirmar_cierre, tipo="danger", tam_fuente=10, negrita=True)

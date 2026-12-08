@@ -6,7 +6,11 @@ Alineado con el Modelo de Datos de implementation_plan.md
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import messagebox
+except ImportError:
+    from notificaciones import messagebox
 from datetime import datetime
 import sys, os
 

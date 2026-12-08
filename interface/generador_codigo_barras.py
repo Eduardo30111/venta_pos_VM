@@ -21,7 +21,11 @@ import subprocess
 from datetime import datetime
 from typing import Any
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog
+try:
+    from interface.notificaciones import messagebox, mostrar_exito, mostrar_error
+except ImportError:
+    from notificaciones import messagebox, mostrar_exito, mostrar_error
 
 # Configurar path raíz
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1570,9 +1574,15 @@ class GeneradorCodigoBarras:
                     self.producto_actual, self.config, grilla["etiqueta_w"], grilla["etiqueta_h"], dpi=300
                 )
             img.save(ruta, "PNG")
-            messagebox.showinfo("Guardado", f"Imagen guardada exitosamente en:\n{ruta}")
+            mostrar_exito("¡Imagen guardada!", "La etiqueta se guardó correctamente en tu equipo.")
         except Exception as e:
-            messagebox.showerror("Error", f"No se pudo guardar la imagen: {e}")
+            mostrar_error(
+                "No pudimos guardar la imagen",
+                "Ocurrió un problema al guardar la etiqueta.",
+                error=e,
+                contexto="etiquetas.png",
+                operacion="exportar_png",
+            )
 
     def exportar_pdf(self):
         """Exporta la diagramación a PDF vectorial con ReportLab."""
@@ -1588,9 +1598,14 @@ class GeneradorCodigoBarras:
 
         ok, msg = PdfEngine.exportar_pdf(ruta, self.producto_actual, self.config)
         if ok:
-            messagebox.showinfo("Exportación Exitosa", msg)
+            mostrar_exito("¡PDF guardado!", "Las etiquetas se exportaron correctamente en formato PDF.")
         else:
-            messagebox.showerror("Error al Exportar PDF", msg)
+            mostrar_error(
+                "No pudimos guardar el PDF",
+                msg,
+                contexto="etiquetas.pdf",
+                operacion="exportar_pdf",
+            )
 
     def imprimir_etiquetas(self):
         """Envía el trabajo a la impresora configurada."""

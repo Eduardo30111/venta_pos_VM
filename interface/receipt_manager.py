@@ -35,7 +35,7 @@ from datetime import datetime
 from typing import Tuple
 try:
     import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox
+    from tkinter import ttk, filedialog
 except (ImportError, ModuleNotFoundError):
     class _DummyWidget:
         def __init__(self, *args, **kwargs):
@@ -50,7 +50,30 @@ except (ImportError, ModuleNotFoundError):
     tk = _DummyModule()
     ttk = _DummyModule()
     filedialog = _DummyModule()
-    messagebox = _DummyModule()
+
+try:
+    from interface.notificaciones import (
+        messagebox,
+        mostrar_exito,
+        mostrar_advertencia,
+        mostrar_error,
+    )
+except ImportError:
+    try:
+        from notificaciones import (
+            messagebox,
+            mostrar_exito,
+            mostrar_advertencia,
+            mostrar_error,
+        )
+    except ImportError:
+        class _DummyMsgBox:
+            def __getattr__(self, name):
+                return lambda *a, **k: None
+        messagebox = _DummyMsgBox()
+        def mostrar_exito(*a, **k): pass
+        def mostrar_advertencia(*a, **k): pass
+        def mostrar_error(*a, **k): pass
 
 try:
     from PIL import Image, ImageTk, ImageOps
@@ -2138,9 +2161,20 @@ def mostrar_dialogo_factura(
             return
         ok, msg = generar_pdf_factura(norm, ruta_salida=ruta_dest, formato=fmt_actual, config_impresora=cfg_local)
         if ok:
-            messagebox.showinfo("PDF Generado", f"El comprobante se exportó correctamente en formato {fmt_actual}:\n\n{msg}", parent=dlg)
+            mostrar_exito(
+                "¡PDF guardado!",
+                f"El comprobante en formato {fmt_actual} se guardó correctamente.",
+                parent=dlg,
+            )
         else:
-            messagebox.showerror("Error PDF", msg, parent=dlg)
+            mostrar_error(
+                "No pudimos guardar el PDF",
+                msg,
+                instruccion="Verifica que la carpeta elegida permita guardar archivos e inténtalo nuevamente.",
+                parent=dlg,
+                contexto="impresora.pdf",
+                operacion="generar_pdf_factura",
+            )
 
     crear_boton(
         toolbar,
@@ -2305,9 +2339,14 @@ def mostrar_dialogo_factura(
             cfg_local["formato_papel"] = var_formato.get()
             ok, msg = imprimir_factura_unificada(norm, config_override=cfg_local)
             if ok:
-                messagebox.showinfo("Impresión Exitosa", msg, parent=dlg)
+                mostrar_exito("Comprobante impreso", "El comprobante se envió correctamente a la impresora.", parent=dlg)
             else:
-                 messagebox.showwarning("Impresora no disponible", msg, parent=dlg)
+                mostrar_advertencia(
+                    "No encontramos la impresora",
+                    "Verifica que esté encendida, con papel y correctamente conectada al equipo.",
+                    parent=dlg,
+                    contexto="impresora.comprobante",
+                )
 
         crear_boton(
             acciones,

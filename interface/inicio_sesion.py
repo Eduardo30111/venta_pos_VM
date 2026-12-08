@@ -72,7 +72,11 @@ if "--self-test-imports" in sys.argv:
     sys.exit(0)
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import messagebox, mostrar_error
+except ImportError:
+    from notificaciones import messagebox, mostrar_error
 import io
 import logging
 from datetime import datetime
@@ -407,11 +411,14 @@ def _iniciar_flujo_principal_ejecutar(datos_usuario, usuario_actual):
                 ventana.focus_force()
             except Exception:
                 pass
-            messagebox.showerror(
-                "Error al Iniciar el Menú Principal",
-                f"Ocurrió un error al cargar el menú principal de VmPOS:\n\n{e}\n\n"
-                f"La pantalla de inicio de sesión ha sido restaurada para que pueda reintentar.\n"
-                f"Se generó un registro técnico detallado en logs/dashboard_error.log."
+            mostrar_error(
+                "No pudimos iniciar el sistema",
+                "Ocurrió un problema al cargar la pantalla principal de VmPOS.",
+                instruccion="Volvimos al inicio de sesión para que puedas intentarlo nuevamente.",
+                parent=ventana,
+                error=e,
+                contexto="inicio_sesion",
+                operacion="_iniciar_flujo_principal",
             )
             return None
 

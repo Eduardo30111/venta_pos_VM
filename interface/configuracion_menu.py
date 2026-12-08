@@ -15,7 +15,27 @@ Permite administrar con persistencia real y reflejo en vivo:
 """
 
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, filedialog
+try:
+    from interface.notificaciones import (
+        messagebox,
+        mostrar_exito,
+        mostrar_advertencia,
+        mostrar_error,
+        confirmar,
+        confirmar_reintento,
+        registrar_evento_tecnico,
+    )
+except ImportError:
+    from notificaciones import (
+        messagebox,
+        mostrar_exito,
+        mostrar_advertencia,
+        mostrar_error,
+        confirmar,
+        confirmar_reintento,
+        registrar_evento_tecnico,
+    )
 import os
 import shutil
 import sqlite3
@@ -105,7 +125,13 @@ def crear_backup(silencioso: bool = False) -> bool:
     db_path = DB_VENTAS_PATH
     if not os.path.exists(db_path):
         if not silencioso:
-            messagebox.showerror("❌ Error", f"La base de datos '{db_path}' no existe.")
+            mostrar_error(
+                "No pudimos crear el respaldo",
+                "No encontramos la base de datos activa del sistema para respaldar.",
+                instruccion="Cierra y vuelve a abrir el sistema o contacta al administrador.",
+                parent=None,
+                contexto="configuracion.backup",
+            )
         return False
 
     try:
@@ -118,23 +144,33 @@ def crear_backup(silencioso: bool = False) -> bool:
         backup_dir = info["backup_dir"]
         tam_kb = round(info["total_bytes"] / 1024, 1)
         if not silencioso:
-            respuesta = messagebox.askyesno(
-                "💾 Copia de Seguridad Exitosa",
-                f"¡Copia de seguridad verificada con éxito (WAL-safe + SHA-256)!\n\n"
-                f"📁 Respaldo: {info['backup_name']}\n"
-                f"🗄️ Bases incluidas: {', '.join(info['databases'])}\n"
-                f"📊 Tamaño total: {tam_kb} KB\n"
-                f"📍 Carpeta: {os.path.dirname(backup_dir)}\n\n"
-                f"¿Deseas abrir la carpeta de copias de seguridad?"
+            respuesta = confirmar(
+                "¡Copia de seguridad creada!",
+                f"Tu información quedó respaldada y verificada correctamente ({tam_kb} KB).\n\n"
+                "¿Deseas abrir la carpeta donde se guardó el respaldo?",
+                texto_si="Abrir carpeta",
+                texto_no="Entendido",
+                tipo_si="success",
             )
             if respuesta:
                 abrir_archivo_o_carpeta(backup_dir)
         return True
     except Exception as e:
         if not silencioso:
-            messagebox.showerror("❌ Error", f"Error al generar la copia de seguridad:\n{str(e)}")
+            mostrar_error(
+                "No pudimos crear la copia de seguridad",
+                "Ocurrió un problema al guardar el respaldo de tu información.",
+                error=e,
+                contexto="configuracion.backup",
+                operacion="crear_backup",
+            )
         else:
-            print(f"ERROR creando respaldo preventivo: {e}")
+            registrar_evento_tecnico(
+                modulo="configuracion.backup",
+                operacion="crear_backup_auto",
+                mensaje="Fallo creando respaldo preventivo automático",
+                error=e,
+            )
         return False
 
 
@@ -142,11 +178,20 @@ def restaurar_base_datos():
     """Restaura o vacía los datos transaccionales con backup preventivo obligatorio y verificado, preservando la configuración del negocio."""
     db_path = DB_VENTAS_PATH
     if not os.path.exists(db_path):
-        messagebox.showerror("❌ Error", f"La base de datos '{db_path}' no existe.")
+        mostrar_error(
+            "No encontramos la base de datos",
+            "No fue posible localizar la información del sistema en este equipo.",
+            contexto="configuracion.restaurar",
+        )
         return
 
     if not verificar_integridad_db(db_path):
-        messagebox.showerror("❌ Error de Integridad", "La base de datos actual tiene errores de integridad.")
+        mostrar_error(
+            "Información dañada",
+            "Detectamos un inconveniente en los datos actuales del sistema.",
+            instruccion="Restaura una copia de seguridad reciente o solicita soporte técnico.",
+            contexto="configuracion.restaurar",
+        )
         return
 
     try:
@@ -157,23 +202,25 @@ def restaurar_base_datos():
         conn.close()
 
         if not tablas:
-            messagebox.showinfo("ℹ️ Información", "No se encontraron tablas transaccionales en la base de datos.")
+            messagebox.showinfo("Sin movimientos", "No hay registros operativos por limpiar en este momento.")
             return
 
-        confirm = messagebox.askyesno(
-            "⚠️ Restaurar Base de Datos",
-            "¿Estás seguro de que deseas vaciar los registros transaccionales del sistema?\n\n"
-            "⚠️ Se creará y verificará una copia de seguridad automática antes de proceder y se conservará la configuración del negocio.\n\n"
-            "¿Deseas continuar?"
+        confirm = confirmar(
+            "Reiniciar datos operativos",
+            "¿Seguro que deseas vaciar las ventas y movimientos registrados?\n\n"
+            "Antes de continuar guardaremos una copia de seguridad automática y conservaremos los datos de tu negocio y usuarios.",
+            texto_si="Sí, continuar",
+            texto_no="Cancelar",
+            tipo_si="danger",
         )
         if not confirm:
             return
 
         if not crear_backup(silencioso=True):
-            messagebox.showerror(
-                "❌ Operación Abortada",
-                "No fue posible generar y verificar la copia de seguridad preventiva.\n"
-                "Por protección de sus datos, no se modificó la base de datos."
+            mostrar_error(
+                "No pudimos iniciar el reinicio",
+                "No fue posible crear la copia de seguridad previa. Por seguridad, no se modificó ningún dato.",
+                contexto="configuracion.restaurar",
             )
             return
 
@@ -190,16 +237,29 @@ def restaurar_base_datos():
         conn.commit()
         conn.close()
 
-        messagebox.showinfo("✅ Restauración Completa", "La base de datos transaccional ha sido vaciada exitosamente.\nSe guardó una copia de respaldo verificada.")
+        mostrar_exito(
+            "¡Datos reiniciados!",
+            "Los registros operativos se limpiaron correctamente y conservamos una copia de respaldo automática.",
+        )
     except Exception as e:
-        messagebox.showerror("❌ Error", f"Fallo durante la restauración: {e}")
+        mostrar_error(
+            "No pudimos reiniciar los datos",
+            "Ocurrió un problema durante el proceso y los datos quedaron protegidos.",
+            error=e,
+            contexto="configuracion.restaurar",
+            operacion="restaurar_base_datos",
+        )
 
 
 def diagnosticar_base_datos():
     """Diagnóstico detallado de las tablas y registros en la base de datos."""
     db_path = DB_VENTAS_PATH
     if not os.path.exists(db_path):
-        messagebox.showerror("❌ Error", f"Base de datos no encontrada: {db_path}")
+        mostrar_error(
+            "No encontramos la base de datos",
+            "No fue posible acceder a la información del sistema en este equipo.",
+            contexto="configuracion.diagnostico",
+        )
         return
 
     try:
@@ -211,9 +271,9 @@ def diagnosticar_base_datos():
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
         tablas = [t[0] for t in cursor.fetchall()]
 
-        detalles = [f"🔍 DIAGNÓSTICO DE BASE DE DATOS: {os.path.basename(db_path)}", "=" * 50]
+        detalles = [f"🔍 DIAGNÓSTICO DEL SISTEMA", "=" * 50]
         detalles.append(f"Estado de Integridad: {'✅ CORRECTO (OK)' if check == 'ok' else '❌ ERROR: ' + check}")
-        detalles.append(f"Ubicación: {os.path.abspath(db_path)}")
+        detalles.append("Almacenamiento: Base local activa")
         detalles.append(f"Tamaño: {round(os.path.getsize(db_path) / 1024, 2)} KB")
         detalles.append(f"Total de Tablas: {len(tablas)}")
         detalles.append("\n📊 Registros por Tabla:")
@@ -247,7 +307,13 @@ def diagnosticar_base_datos():
 
         crear_boton(win, "Aceptar", win.destroy, tipo="primary").pack(pady=8)
     except Exception as e:
-        messagebox.showerror("❌ Error", f"Error en diagnóstico: {e}")
+        mostrar_error(
+            "No pudimos completar la revisión",
+            "Ocurrió un problema al revisar la información del sistema.",
+            error=e,
+            contexto="configuracion.diagnostico",
+            operacion="diagnosticar_base_datos",
+        )
 
 
 # =============================================================================
@@ -866,24 +932,29 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
             }
             ok_c, msg_c = pulsar_apertura_cajon(config_override=cfg_temp)
             if ok_c:
-                messagebox.showinfo(
-                    "Cajón Monedero",
-                    f"✅ {msg_c}\n\n"
-                    "ℹ️ La orden eléctrica fue transmitida a la impresora.\n"
-                    "Si el cajón no abrió físicamente, compruebe:\n"
-                    "1. Que el cable RJ11 esté conectado al puerto de la DigitalPOS ISH58.\n"
-                    "2. Que la cerradura de la gaveta no esté bloqueada con llave (posición horizontal).",
-                    parent=ventana
+                mostrar_exito(
+                    "Cajón monedero",
+                    "La señal de apertura se envió correctamente a la impresora.",
+                    instruccion="Si la gaveta no abrió, revisa el cable de conexión o confirma que la cerradura no esté con llave.",
+                    parent=ventana,
                 )
             else:
-                messagebox.showwarning(
-                    "Cajón Monedero",
-                    f"⚠️ {msg_c}\n\n"
-                    "Sugerencia: Verifique que la impresora esté encendida y seleccionada correctamente.",
-                    parent=ventana
+                mostrar_advertencia(
+                    "No encontramos el cajón o impresora",
+                    "No fue posible enviar la orden de apertura en este momento.",
+                    instruccion="Verifica que la impresora esté encendida, conectada al equipo y seleccionada correctamente.",
+                    parent=ventana,
                 )
         except Exception as _e_c:
-            messagebox.showerror("Error", f"Error probando cajón: {_e_c}", parent=ventana)
+            mostrar_error(
+                "No encontramos la impresora",
+                "No fue posible probar la apertura de la gaveta.",
+                instruccion="Verifica que la impresora esté encendida y conectada al equipo.",
+                parent=ventana,
+                error=_e_c,
+                contexto="configuracion.impresora",
+                operacion="probar_cajon",
+            )
 
     # Fila 3: IP de Impresora de Red (LAN / WiFi / Digital POS)
     tk.Label(grid_imp, text="IP Impresora Red (LAN / WiFi):", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"]).grid(row=3, column=0, sticky="w", pady=5, padx=(0, 10))
@@ -1105,18 +1176,24 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
             actualizar_tabla_info()
 
             if mostrar_alerta:
-                messagebox.showinfo(
-                    "✅ Configuración Guardada y Aplicada",
-                    f"¡La identidad de '{business_mgr.nombre}' y el formato de impresión ({datos_imp['formato_papel']}) "
-                    f"se guardaron y aplicaron con éxito!\n\n"
-                    f"• Negocio: {CONFIG_FILE}\n"
-                    f"• Impresora: {PRINTER_CONFIG_FILE}",
-                    parent=ventana
+                mostrar_exito(
+                    "¡Configuración guardada!",
+                    "Los datos de tu negocio y la configuración de impresión se guardaron correctamente.",
+                    parent=ventana,
+                    boton_texto="Entendido",
                 )
             return True
         else:
             if mostrar_alerta:
-                messagebox.showerror("❌ Error", "No se pudo guardar la configuración en disco.", parent=ventana)
+                reintentar = confirmar_reintento(
+                    titulo="No pudimos guardar los cambios",
+                    mensaje="Ocurrió un problema al guardar la información. Verifica los datos e inténtalo nuevamente.",
+                    parent=ventana,
+                    contexto="configuracion.guardar",
+                    operacion="guardar_config_completa",
+                )
+                if reintentar:
+                    return guardar_config_completa(mostrar_alerta=True)
             return False
 
     def abrir_vista_previa_prueba():
@@ -1135,12 +1212,16 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
         cfg_imp = recolectar_datos_impresora_formulario()
         exito, msg, datos_p = imprimir_prueba_configuracion(config_override=cfg_imp)
         if exito:
-            messagebox.showinfo("🖨️ Impresión de Prueba Enviada", msg, parent=ventana)
+            mostrar_exito("¡Prueba enviada!", "El comprobante de prueba se envió correctamente a la impresora.", parent=ventana)
         else:
-            ver_previa = messagebox.askyesno(
-                "⚠️ Impresora Física No Detectada",
-                f"{msg}\n\n¿Deseas abrir la Vista Previa de Prueba para inspeccionar el formato ({cfg_imp['formato_papel']}) o exportarlo a PDF?",
-                parent=ventana
+            ver_previa = confirmar(
+                "No encontramos la impresora",
+                "Verifica que esté encendida, con papel y correctamente conectada al equipo.\n\n"
+                f"¿Deseas ver la vista previa del formato ({cfg_imp['formato_papel']}) o guardarlo en PDF?",
+                parent=ventana,
+                texto_si="Ver vista previa",
+                texto_no="Cancelar",
+                tipo_si="info",
             )
             if ver_previa:
                 mostrar_dialogo_factura(

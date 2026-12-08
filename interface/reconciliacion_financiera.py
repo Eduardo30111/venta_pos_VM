@@ -597,7 +597,11 @@ def ejecutar_reconciliacion_segura(
 def abrir_dialogo_reconciliacion(parent, on_complete=None):
     """Interfaz segura (vista previa + respaldo + confirmación admin) para reconciliar registros históricos."""
     import tkinter as tk
-    from tkinter import ttk, messagebox
+    from tkinter import ttk
+    try:
+        from interface.notificaciones import messagebox
+    except ImportError:
+        from notificaciones import messagebox
     try:
         from interface.theme_manager import aplicar_tema, calcular_geometria_segura, crear_boton
     except ImportError:

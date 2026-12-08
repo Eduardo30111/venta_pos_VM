@@ -1,5 +1,9 @@
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import messagebox
+except ImportError:
+    from notificaciones import messagebox
 from datetime import datetime, date, timedelta
 import os
 import sys

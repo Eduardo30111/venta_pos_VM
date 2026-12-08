@@ -3,7 +3,23 @@
 # ====================================================================================
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
+try:
+    from interface.notificaciones import (
+        messagebox,
+        mostrar_advertencia,
+        mostrar_error,
+        registrar_evento_tecnico,
+        traducir_error_usuario,
+    )
+except ImportError:
+    from notificaciones import (
+        messagebox,
+        mostrar_advertencia,
+        mostrar_error,
+        registrar_evento_tecnico,
+        traducir_error_usuario,
+    )
 from datetime import datetime
 import os
 import re
@@ -85,121 +101,12 @@ def formatear_error_venta_usuario(error_raw, status_code=None) -> str:
     Traduce respuestas HTTP o excepciones técnicas al registrar una venta
     en un mensaje concreto, directo y entendible para el usuario final.
     """
-    if hasattr(error_raw, "status_code") and (hasattr(error_raw, "json") or hasattr(error_raw, "text")):
-        sc_resp, detalle_resp = _extraer_error_respuesta_venta(error_raw)
-        if status_code is None:
-            status_code = sc_resp
-        error_raw = detalle_resp
-    elif isinstance(error_raw, dict):
-        error_raw = error_raw.get("detail") or error_raw.get("message") or str(error_raw)
-
-    if isinstance(error_raw, list):
-        campos_amigables = {
-            "cliente_id": "cliente",
-            "cliente_documento": "documento del cliente",
-            "pagos": "formas de pago",
-            "monto": "monto del pago",
-            "detalles": "productos o servicios",
-            "cantidad": "cantidad",
-            "precio_vendido": "precio",
-            "precio_original": "precio",
-            "total": "total",
-            "metodo_pago_principal": "método de pago",
-            "fecha": "fecha",
-            "hora": "hora",
-        }
-        nombres = []
-        for err_item in error_raw:
-            if isinstance(err_item, dict):
-                loc = err_item.get("loc") or ()
-                for part in reversed(loc):
-                    part_str = str(part)
-                    if part_str not in ("body", "query") and not part_str.isdigit():
-                        nombres.append(campos_amigables.get(part_str, part_str.replace("_", " ")))
-                        break
-        if nombres:
-            unicos = list(dict.fromkeys(nombres))
-            return f"Revisa los datos de {', '.join(unicos[:3])}: falta información o hay un valor inválido."
-        return "Falta un dato obligatorio o hay un valor inválido en la venta. Verifica los datos ingresados."
-
-    texto = "" if error_raw is None else str(error_raw).strip()
-    texto = re.sub(r"https?://\S+", "", texto).strip()
-    texto = re.sub(r"\(\s*\)", "", texto).strip()
-    texto_low = texto.lower()
-
-    patrones_red = (
-        "connecterror",
-        "connecttimeout",
-        "readtimeout",
-        "writetimeout",
-        "timeoutexception",
-        "remoteprotocolerror",
-        "connectionrefused",
-        "connectionreset",
-        "winerror",
-        "[errno",
-        "failed to establish",
-        "max retries exceeded",
-        "sin conexión",
-        "sin conexion",
-        "sin respuesta",
-        "network is unreachable",
-        "all connection attempts failed",
-        "timed out",
-        "name or service not known",
-        "nodename nor servname",
+    _tit, msg, _inst = traducir_error_usuario(
+        error_raw,
+        contexto="ventas",
+        status_code=status_code,
     )
-    if status_code in (502, 503, 504) or any(p in texto_low for p in patrones_red):
-        return "No hay conexión con la caja principal. Verifica que el equipo principal esté encendido y conectado a la red."
-
-    patrones_sesion = (
-        "not authenticated",
-        "could not validate credentials",
-        "signature has expired",
-        "token expirado",
-        "invalid token",
-    )
-    if status_code == 401 or any(p in texto_low for p in patrones_sesion):
-        return "Tu sesión venció. Cierra sesión y vuelve a ingresar para completar la venta."
-
-    if status_code == 403:
-        if not texto or texto_low in ("forbidden", "not enough permissions"):
-            return "No tienes permiso para realizar esta acción."
-        return texto
-
-    patrones_tecnicos = (
-        "is not defined",
-        "nameerror",
-        "typeerror",
-        "valueerror",
-        "keyerror",
-        "attributeerror",
-        "indexerror",
-        "zerodivisionerror",
-        "unboundlocalerror",
-        "runtimeerror",
-        "syntaxerror",
-        "nonetype",
-        "integrityerror",
-        "operationalerror",
-        "programmingerror",
-        "sqlite3",
-        "sqlalchemy",
-        "traceback",
-        "internal server error",
-        "jsondecodeerror",
-        "object has no attribute",
-        "cannot import",
-        "<html",
-        "<!doctype",
-    )
-    if (status_code is not None and status_code >= 500) or any(p in texto_low for p in patrones_tecnicos):
-        return "Ocurrió un problema interno en el sistema al guardar la venta. Intenta de nuevo y, si persiste, avisa al administrador."
-
-    if not texto or texto_low in ("error desconocido", "unknown error", "none", "error"):
-        return "No se pudo procesar la venta. Verifica los datos e intenta nuevamente."
-
-    return texto
+    return msg
 
 
 def guardar_venta_sqlite(
@@ -5130,11 +5037,18 @@ class App:
             def _finalizar_en_ui(resp, exc_bg=None):
                 if exc_bg is not None:
                     _restaurar_ui_error()
+                    registrar_evento_tecnico(
+                        modulo="ventas.registro",
+                        operacion="_finalizar_en_ui",
+                        mensaje=str(exc_bg),
+                        error=exc_bg,
+                    )
                     msg_claro = formatear_error_venta_usuario(exc_bg)
                     messagebox.showerror(
                         "No se pudo completar la venta",
                         f"{msg_claro}\n\nLa venta no se registró. Intenta nuevamente.",
                         parent=parent_err,
+                        contexto="ventas.registro",
                     )
                     return None
 
@@ -5282,11 +5196,19 @@ class App:
                 # Caso de error real del servidor o pérdida de red
                 _restaurar_ui_error()
                 status_code, raw_err = _extraer_error_respuesta_venta(resp)
+                if status_code is None or status_code >= 500:
+                    registrar_evento_tecnico(
+                        modulo="ventas.registro",
+                        operacion="registrar_venta_api",
+                        mensaje=str(raw_err),
+                        status_code=status_code,
+                    )
                 msg_claro = formatear_error_venta_usuario(raw_err, status_code=status_code)
                 messagebox.showerror(
                     "No se pudo completar la venta",
                     f"{msg_claro}\n\nLa venta no se registró.",
                     parent=parent_err,
+                    contexto="ventas.registro",
                 )
                 return None
 
@@ -5311,11 +5233,18 @@ class App:
             self._restaurar_boton_principal_pos()
             if callable(on_error_restore):
                 on_error_restore()
+            registrar_evento_tecnico(
+                modulo="ventas.registro",
+                operacion="preparar_venta",
+                mensaje=str(e),
+                error=e,
+            )
             msg_claro = formatear_error_venta_usuario(e)
             messagebox.showerror(
                 "No se pudo completar la venta",
                 f"{msg_claro}\n\nLa venta no se registró.",
                 parent=parent_err,
+                contexto="ventas.registro",
             )
             return None
 
@@ -5381,7 +5310,18 @@ class App:
                     cfg_over["formato_papel"] = formato_papel
                 imp_ok, err = imprimir_factura_unificada(datos_venta, config_override=cfg_over)
                 if not imp_ok and err:
-                    messagebox.showwarning("Impresora Térmica", f"No se pudo imprimir el comprobante:\n{err}", parent=self.ventana)
+                    registrar_evento_tecnico(
+                        modulo="ventas.impresora",
+                        operacion="imprimir_factura_pos_venta",
+                        mensaje=str(err),
+                        nivel="WARNING",
+                    )
+                    messagebox.showwarning(
+                        "No encontramos la impresora",
+                        "La venta quedó guardada, pero no se pudo imprimir el comprobante.\n\n"
+                        "Verifica que la impresora esté encendida y correctamente conectada al equipo.",
+                        parent=self.ventana,
+                    )
             except Exception as e_pr:
                 print(f"Aviso imprimiendo factura pos-venta: {e_pr}")
             # Apertura automática y modal dar cambio tras responder que SÍ
