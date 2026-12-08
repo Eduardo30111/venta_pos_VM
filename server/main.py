@@ -315,6 +315,7 @@ async def startup():
         "ALTER TABLE cuentas_por_pagar ADD COLUMN porcentaje_comision FLOAT DEFAULT 0.0;",
         "ALTER TABLE cuentas_por_pagar ADD COLUMN monto_comision FLOAT DEFAULT 0.0;",
         "ALTER TABLE cuentas_por_pagar ADD COLUMN monto_pagado FLOAT DEFAULT 0.0;",
+        "ALTER TABLE cuentas_por_pagar ADD COLUMN saldo_pendiente FLOAT DEFAULT 0.0;",
         "ALTER TABLE cuentas_por_pagar ADD COLUMN fecha VARCHAR;",
         "ALTER TABLE cuentas_por_pagar ADD COLUMN hora VARCHAR;",
         "ALTER TABLE cuentas_por_pagar ADD COLUMN usuario VARCHAR;",
@@ -401,8 +402,10 @@ async def startup():
             total_devuelto FLOAT DEFAULT 0.0,
             ultimo_movimiento VARCHAR,
             fecha_actualizacion VARCHAR,
+            created_at TIMESTAMP,
             UNIQUE(usuario_nombre, producto_id)
         );""",
+        "ALTER TABLE inventario_operarios ADD COLUMN created_at TIMESTAMP;",
         f"""CREATE TABLE IF NOT EXISTS presentaciones_producto (
             id {_pk_auto},
             producto_id INTEGER NOT NULL,
@@ -414,8 +417,10 @@ async def startup():
             costo_defecto FLOAT DEFAULT 0.0,
             codigo_barras VARCHAR DEFAULT '',
             activo INTEGER DEFAULT 1,
-            fecha_creacion VARCHAR
+            fecha_creacion VARCHAR,
+            created_at TIMESTAMP
         );""",
+        "ALTER TABLE presentaciones_producto ADD COLUMN created_at TIMESTAMP;",
         f"""CREATE TABLE IF NOT EXISTS consumos_materiales_venta (
             id {_pk_auto},
             venta_id INTEGER NOT NULL,

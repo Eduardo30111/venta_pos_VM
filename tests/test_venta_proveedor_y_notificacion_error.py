@@ -260,6 +260,69 @@ class TestVentaProductoProveedorYNotificacionError(unittest.TestCase):
         self.assertNotIn("KeyError", msg_resp)
         self.assertIn("problema interno", msg_resp.lower())
 
+    def test_migracion_cuentas_por_pagar_legacy_sin_saldo_pendiente_permite_venta(self):
+        """Verifica que asegurar_migraciones_sqlite agregue columnas faltantes y haga backfill seguro."""
+        import sqlite3
+
+        legacy_db = os.path.join(self.tmpdir, "legacy_cxp_test.db")
+        conn = sqlite3.connect(legacy_db)
+        conn.execute(
+            """
+            CREATE TABLE cuentas_por_pagar (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                proveedor_id INTEGER NOT NULL,
+                venta_id INTEGER,
+                concepto VARCHAR NOT NULL,
+                monto FLOAT NOT NULL,
+                monto_pagado FLOAT DEFAULT 0.0,
+                estado VARCHAR DEFAULT 'Pendiente'
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO cuentas_por_pagar (proveedor_id, venta_id, concepto, monto, monto_pagado, estado) "
+            "VALUES (1, 10, 'Consignación legacy', 50000.0, 15000.0, 'Pendiente');"
+        )
+        conn.execute(
+            """
+            CREATE TABLE inventario_operarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                usuario_nombre TEXT NOT NULL,
+                producto_id INTEGER NOT NULL,
+                codigo_producto TEXT NOT NULL,
+                nombre_producto TEXT NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE presentaciones_producto (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                producto_id INTEGER NOT NULL,
+                codigo_producto TEXT NOT NULL,
+                nombre_presentacion TEXT NOT NULL
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        self.db_mod.asegurar_migraciones_sqlite(f"sqlite:///{legacy_db}")
+
+        conn = sqlite3.connect(legacy_db)
+        cols_cxp = {r[1] for r in conn.execute("PRAGMA table_info(cuentas_por_pagar);").fetchall()}
+        cols_inv = {r[1] for r in conn.execute("PRAGMA table_info(inventario_operarios);").fetchall()}
+        cols_pres = {r[1] for r in conn.execute("PRAGMA table_info(presentaciones_producto);").fetchall()}
+        saldo_backfill = conn.execute("SELECT saldo_pendiente FROM cuentas_por_pagar WHERE id = 1;").fetchone()[0]
+        conn.close()
+
+        self.assertIn("saldo_pendiente", cols_cxp)
+        self.assertIn("numero_venta", cols_cxp)
+        self.assertIn("created_at", cols_cxp)
+        self.assertIn("created_at", cols_inv)
+        self.assertIn("created_at", cols_pres)
+        self.assertAlmostEqual(float(saldo_backfill), 35000.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

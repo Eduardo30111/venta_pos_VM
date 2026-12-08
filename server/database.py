@@ -345,9 +345,18 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     total_devuelto REAL NOT NULL DEFAULT 0.0,
                     ultimo_movimiento TEXT,
                     fecha_actualizacion TEXT,
+                    created_at TIMESTAMP,
                     UNIQUE(usuario_nombre, producto_id)
                 );
             """)
+            cur.execute("PRAGMA table_info(inventario_operarios);")
+            cols_inv_op = {r[1] for r in cur.fetchall()}
+            if cols_inv_op and "created_at" not in cols_inv_op:
+                _safe_alter_column_direct(
+                    cur,
+                    "ALTER TABLE inventario_operarios ADD COLUMN created_at TIMESTAMP;",
+                    "inventario_operarios.created_at",
+                )
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS presentaciones_producto (
@@ -361,9 +370,18 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     costo_defecto REAL DEFAULT 0.0,
                     codigo_barras TEXT DEFAULT '',
                     activo INTEGER NOT NULL DEFAULT 1,
-                    fecha_creacion TEXT
+                    fecha_creacion TEXT,
+                    created_at TIMESTAMP
                 );
             """)
+            cur.execute("PRAGMA table_info(presentaciones_producto);")
+            cols_pres_prod = {r[1] for r in cur.fetchall()}
+            if cols_pres_prod and "created_at" not in cols_pres_prod:
+                _safe_alter_column_direct(
+                    cur,
+                    "ALTER TABLE presentaciones_producto ADD COLUMN created_at TIMESTAMP;",
+                    "presentaciones_producto.created_at",
+                )
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS consumos_materiales_venta (
@@ -589,6 +607,31 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                 ]:
                     if c_nom not in cols_lp:
                         _safe_alter_column_direct(cur, f"ALTER TABLE liquidaciones_proveedores ADD COLUMN {c_nom} {c_def};", f"liquidaciones_proveedores.{c_nom}")
+
+            cur.execute("PRAGMA table_info(cuentas_por_pagar);")
+            cols_cxp = {r[1] for r in cur.fetchall()}
+            if cols_cxp:
+                for c_nom, c_def in [
+                    ("numero_venta", "TEXT"),
+                    ("codigo_servicio", "TEXT"),
+                    ("nombre_servicio", "TEXT"),
+                    ("precio_venta", "REAL DEFAULT 0.0"),
+                    ("porcentaje_comision", "REAL DEFAULT 0.0"),
+                    ("monto_comision", "REAL DEFAULT 0.0"),
+                    ("monto_pagado", "REAL DEFAULT 0.0"),
+                    ("saldo_pendiente", "REAL DEFAULT 0.0"),
+                    ("fecha", "TEXT"),
+                    ("hora", "TEXT"),
+                    ("usuario", "TEXT"),
+                    ("created_at", "TIMESTAMP"),
+                ]:
+                    if c_nom not in cols_cxp:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE cuentas_por_pagar ADD COLUMN {c_nom} {c_def};", f"cuentas_por_pagar.{c_nom}")
+                _safe_update_direct(
+                    cur,
+                    "UPDATE cuentas_por_pagar SET saldo_pendiente = MAX(0.0, COALESCE(monto, 0.0) - COALESCE(monto_pagado, 0.0)) WHERE saldo_pendiente IS NULL OR (saldo_pendiente = 0.0 AND COALESCE(estado, 'Pendiente') != 'Pagada' AND COALESCE(monto, 0.0) > COALESCE(monto_pagado, 0.0));",
+                    "cuentas_por_pagar saldo_pendiente backfill",
+                )
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS fondos_financieros (
