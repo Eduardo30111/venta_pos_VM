@@ -102,7 +102,8 @@ _MEMORIA_CATALOGO_CACHE: List[Dict[str, Any]] = []
 
 def _obtener_catalogo_sqlite_fallback(
     tipo=None,
-    conn=None
+    conn=None,
+    incluir_servicios_operarios: bool = False,
 ) -> List[Dict[str, Any]]:
     cerrar = False
     if conn is None:
@@ -168,13 +169,22 @@ def _obtener_catalogo_sqlite_fallback(
             s_cols = {r[1] for r in cur.fetchall()}
             s_precio = "s.precio" if "precio" in s_cols else ("s.precio_venta" if "precio_venta" in s_cols else "0.0")
             s_costo = "s.costo" if "costo" in s_cols else ("s.costo_proveedor" if "costo_proveedor" in s_cols else "0.0")
+            where_priv = ""
+            if (not incluir_servicios_operarios) and ("solo_operarios" in s_cols or "creado_por_operario_id" in s_cols):
+                conds_priv = []
+                if "solo_operarios" in s_cols:
+                    conds_priv.append("COALESCE(s.solo_operarios, 0) = 0")
+                if "creado_por_operario_id" in s_cols:
+                    conds_priv.append("s.creado_por_operario_id IS NULL")
+                if conds_priv:
+                    where_priv = " WHERE " + " AND ".join(conds_priv)
 
             sql_s = f"""
                 SELECT s.id, s.codigo, s.nombre, s.categoria, s.unidad_medida,
                        {s_precio}, {s_costo}, s.proveedor_id,
                        s.estado, s.codigo_barras, s.descripcion, prov.nombre as prov_nombre
                 FROM servicios s
-                LEFT JOIN proveedores prov ON s.proveedor_id = prov.id
+                LEFT JOIN proveedores prov ON s.proveedor_id = prov.id{where_priv}
             """
             cur.execute(sql_s)
             for r in cur.fetchall():
@@ -218,11 +228,15 @@ def obtener_catalogo(
     proveedor_id=None,
     proveedor=None,
     disponibilidad=None,
+    incluir_servicios_operarios: bool = False,
     conn=None
 ) -> List[Dict[str, Any]]:
     from interface.table_filter_sorter import normalizar_texto, coincide_busqueda
 
-    params: Dict[str, Any] = {"solo_activos": bool(solo_activos)}
+    params: Dict[str, Any] = {
+        "solo_activos": bool(solo_activos),
+        "incluir_servicios_operarios": bool(incluir_servicios_operarios),
+    }
     if filtro:
         params["filtro"] = str(filtro).strip()
     if categoria and categoria != "Todas":
@@ -244,16 +258,20 @@ def obtener_catalogo(
             res_json = resp.json()
             if isinstance(res_json, list):
                 data = res_json
-                if res_json:
+                if res_json and not incluir_servicios_operarios:
                     _MEMORIA_CATALOGO_CACHE = list(res_json)
     except Exception:
         pass
 
     if data is None:
-        data = _obtener_catalogo_sqlite_fallback(tipo=tipo, conn=conn)
-        if data:
+        data = _obtener_catalogo_sqlite_fallback(
+            tipo=tipo,
+            conn=conn,
+            incluir_servicios_operarios=bool(incluir_servicios_operarios),
+        )
+        if data and not incluir_servicios_operarios:
             _MEMORIA_CATALOGO_CACHE = list(data)
-        elif _MEMORIA_CATALOGO_CACHE:
+        elif _MEMORIA_CATALOGO_CACHE and not incluir_servicios_operarios:
             # Resiliencia: si la API y SQLite fallaron o retornaron vacío, recurrir a la memoria previa
             data = list(_MEMORIA_CATALOGO_CACHE)
 
@@ -311,6 +329,7 @@ def obtener_catalogo(
                 it.get("codigo_barras"),
                 it.get("categoria"),
                 it.get("proveedor_nombre"),
+                it.get("operario_nombre"),
                 it.get("descripcion"),
                 it.get("marca"),
             ]

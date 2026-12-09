@@ -1502,6 +1502,20 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
     cb_tipo_cat = ttk.Combobox(bar_cat_row1, textvariable=var_tipo_cat, values=["Todos", "Fisico", "Servicio"], state="readonly", width=10)
     cb_tipo_cat.pack(side="left", padx=(0, 10))
 
+    var_incluir_serv_op = tk.BooleanVar(value=False)
+    chk_serv_op_inv = tk.Checkbutton(
+        bar_cat_row1,
+        text="Servicios de operarios",
+        variable=var_incluir_serv_op,
+        bg=t["bg_surface"],
+        fg=t["text_main"],
+        activebackground=t["bg_surface"],
+        selectcolor=t.get("bg_surface_alt", t["bg_surface"]),
+        font=("Segoe UI", 9, "bold"),
+        cursor="hand2",
+    )
+    chk_serv_op_inv.pack(side="left", padx=(4, 8))
+
     bar_cat_row2 = tk.Frame(bar_cat, bg=t["bg_surface"])
     bar_cat_row2.pack(fill="x")
 
@@ -1544,6 +1558,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
         var_prov_filtro.set("Todos")
         var_est_filtro.set("Todos")
         var_disp_filtro.set("Todos")
+        var_incluir_serv_op.set(False)
         cargar_tabla_catalogo()
 
     crear_boton(bar_cat_row2, "Limpiar Filtros", limpiar_filtros_catalogo, tipo="secondary", icono="🧹", tam_fuente=8, padx=6, pady=2).pack(side="left", padx=(0, 8))
@@ -1565,7 +1580,8 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             tipo=var_tipo_cat.get(),
             estado=var_est_filtro.get(),
             proveedor=var_prov_filtro.get(),
-            disponibilidad=var_disp_filtro.get()
+            disponibilidad=var_disp_filtro.get(),
+            incluir_servicios_operarios=bool(var_incluir_serv_op.get()),
         )
         if not items:
             insertar_estado_vacio(tree_cat, "🔍 No se encontraron artículos que coincidan con la búsqueda o filtros.", col_mensaje_idx=2)
@@ -1574,9 +1590,10 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             for it in items:
                 p_id = it["id"]
                 cod = it["codigo"]
-                nom = it["nombre"]
+                op_nom_cat = str(it.get("operario_nombre") or "").strip()
+                nom = f"{it['nombre']} [Op: {op_nom_cat}]" if op_nom_cat else it["nombre"]
                 tipo_p = it["tipo_producto"]
-                cat = it["categoria"] or "General"
+                cat = (f"{it['categoria'] or 'Servicios'} ({op_nom_cat})" if op_nom_cat else (it["categoria"] or "General"))
                 u_med = it["unidad_medida"] or "Unidad"
                 precio_v = formato_peso(it["precio"])
                 costo_u = formato_peso(it["costo"])
@@ -1613,6 +1630,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
     cb_cat_filtro.bind("<<ComboboxSelected>>", lambda e: cargar_tabla_catalogo())
     cb_prov_filtro.bind("<<ComboboxSelected>>", lambda e: cargar_tabla_catalogo())
     cb_est_filtro.bind("<<ComboboxSelected>>", lambda e: cargar_tabla_catalogo())
+    chk_serv_op_inv.config(command=cargar_tabla_catalogo)
     cb_disp_filtro.bind("<<ComboboxSelected>>", lambda e: cargar_tabla_catalogo())
 
     # Botones Catálogo

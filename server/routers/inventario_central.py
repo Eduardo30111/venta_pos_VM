@@ -143,8 +143,16 @@ def _producto_a_catalogo(p: Producto, prov_map: Dict[int, str], cat_map: Dict[in
     }
 
 
-def _servicio_a_catalogo(s: Servicio, prov_map: Dict[int, str], cat_map: Dict[int, str]) -> Dict[str, Any]:
+def _servicio_a_catalogo(
+    s: Servicio,
+    prov_map: Dict[int, str],
+    cat_map: Dict[int, str],
+    op_map: Optional[Dict[int, str]] = None,
+) -> Dict[str, Any]:
     cat_nom = s.categoria or (cat_map.get(s.categoria_id, "Servicios") if s.categoria_id else "Servicios")
+    op_id = getattr(s, "creado_por_operario_id", None)
+    op_nom = op_map.get(op_id) if (op_map and op_id is not None) else None
+    es_priv = bool(getattr(s, "solo_operarios", False)) or (op_id is not None)
     return {
         "id": s.id,
         "codigo": s.codigo or "",
@@ -171,7 +179,9 @@ def _servicio_a_catalogo(s: Servicio, prov_map: Dict[int, str], cat_map: Dict[in
         "descripcion": s.descripcion or "",
         "estado": s.estado or "Activo",
         "solo_operarios": bool(s.solo_operarios),
-        "creado_por_operario_id": s.creado_por_operario_id,
+        "es_servicio_operario": es_priv,
+        "creado_por_operario_id": op_id,
+        "operario_nombre": op_nom,
         "fecha_creacion": _fmt_dt(s.created_at),
         "fecha_modificacion": _fmt_dt(s.updated_at or s.created_at),
     }
@@ -193,6 +203,7 @@ async def obtener_catalogo_endpoint(
     proveedor_id: Optional[int] = None,
     proveedor: Optional[str] = None,
     operario_id: Optional[int] = None,
+    incluir_servicios_operarios: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -205,6 +216,12 @@ async def obtener_catalogo_endpoint(
     es_admin = is_admin_role(current_user)
     es_operario = (not es_admin) and rol_norm in ("operario", "operador")
     items: List[Dict[str, Any]] = []
+
+    op_map: Dict[int, str] = {}
+    if incluir_servicios_operarios or es_operario or operario_id is not None:
+        u_res = await db.execute(select(Usuario))
+        for u_op in u_res.scalars().all():
+            op_map[u_op.id] = (f"{u_op.nombre or ''} {u_op.apellidos or ''}".strip() or u_op.usuario)
 
     # Filtrado base por estado
     debe_ser_activo = solo_activos or (estado == "Activo")
@@ -227,19 +244,19 @@ async def obtener_catalogo_endpoint(
         elif debe_ser_inactivo:
             q_serv = q_serv.where(Servicio.estado == "Inactivo")
         if es_operario:
+            # El operario SIEMPRE ve únicamente sus propios servicios privados
             q_serv = q_serv.where(Servicio.creado_por_operario_id == current_user.id)
-        elif es_admin:
-            if operario_id is not None:
-                q_serv = q_serv.where(Servicio.creado_por_operario_id == int(operario_id))
-        else:
-            # Vendedor / Cajero: solo servicios comerciales compartidos del negocio
+        elif operario_id is not None:
+            q_serv = q_serv.where(Servicio.creado_por_operario_id == int(operario_id))
+        elif not incluir_servicios_operarios:
+            # Tanto Vendedores/Cajeros como Administradores ven por defecto solo servicios comerciales compartidos
             q_serv = q_serv.where(
                 Servicio.solo_operarios == False,
                 Servicio.creado_por_operario_id.is_(None),
             )
         res_s = await db.execute(q_serv)
         for s in res_s.scalars().all():
-            items.append(_servicio_a_catalogo(s, prov_map, cat_map))
+            items.append(_servicio_a_catalogo(s, prov_map, cat_map, op_map=op_map))
 
     # Filtro por categoría (insensible a tildes y mayúsculas)
     if categoria and categoria != "Todas":
@@ -253,7 +270,7 @@ async def obtener_catalogo_endpoint(
         prov_q = _norm_txt(proveedor)
         items = [it for it in items if _norm_txt(it.get("proveedor_nombre")) == prov_q]
 
-    # Búsqueda universal por Nombre, Código interno, Código de barras, Categoría, Proveedor, Descripción y Marca
+    # Búsqueda universal por Nombre, Código interno, Código de barras, Categoría, Proveedor, Operario, Descripción y Marca
     if filtro and filtro.strip():
         t_q = _norm_txt(filtro)
         def _coincide(it):
@@ -263,6 +280,7 @@ async def obtener_catalogo_endpoint(
                 it.get("codigo_barras"),
                 it.get("categoria"),
                 it.get("proveedor_nombre"),
+                it.get("operario_nombre"),
                 it.get("descripcion"),
                 it.get("marca"),
             )

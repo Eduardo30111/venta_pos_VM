@@ -1012,20 +1012,30 @@ def procesar_venta_nomina_y_comisiones(
         if str(metodo_pago).strip() == "Fiado" and not permite_fiado:
             aplica_comision = False
 
+        es_operario_rol = str(rol or "").strip().lower() in ("operario", "operador")
         if aplica_comision and lista_detalles:
             for idx, det in enumerate(lista_detalles, start=1):
                 tipo_it = str(det.get("tipo_item", det.get("tipo_producto", "Producto")) or "Producto")
                 es_servicio = "serv" in tipo_it.lower()
                 if es_servicio and not permite_serv:
                     continue
-                if not es_servicio and not permite_prod:
+                if not es_servicio and (es_operario_rol or not permite_prod):
                     continue
 
+                # Trazabilidad por procedencia: evitar comisionar líneas de Caja u otro trabajador
+                orig_linea = str(det.get("origen_linea") or "").strip().upper()
+                resp_det_id = det.get("responsable_usuario_id")
+                if orig_linea == "CAJA":
+                    continue
+                if resp_det_id is not None and str(resp_det_id).strip().isdigit() and int(resp_det_id) != int(uid):
+                    continue
+
+                desc_det = float(det.get("descuento", 0.0) or 0.0)
                 sub = float(det.get("subtotal", 0.0) or 0.0)
                 if sub <= 0:
                     pre = float(det.get("precio_vendido", det.get("precio_unitario", det.get("precio", 0.0))) or 0.0)
                     cant = int(det.get("cantidad", 1) or 1)
-                    sub = pre * cant
+                    sub = max(0.0, pre * cant - desc_det)
 
                 if sub <= 0:
                     continue
@@ -2199,33 +2209,30 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         comision_pendiente = com_pend_srv
         comision_pagada = com_pag_srv
         comision_en_espera_caja = com_esp_srv
+        comision_hoy = com_hoy_srv
         if com_hoy_srv > 0:
-            comision_hoy = com_hoy_srv
-            devengado_hoy = max(devengado_hoy, com_hoy_srv)
+            devengado_hoy = com_hoy_srv
         if float(cuenta_srv.get("ventas_hoy_cantidad") or 0) > ventas_hoy_cant:
             ventas_hoy_cant = int(cuenta_srv.get("ventas_hoy_cantidad") or 0)
         if float(cuenta_srv.get("ventas_hoy_facturado") or 0.0) > ventas_hoy_facturado:
             ventas_hoy_facturado = float(cuenta_srv.get("ventas_hoy_facturado") or 0.0)
-        if com_gen_srv > float(saldos_nom["comisiones_generadas"]):
-            nom_total_dev = round(
-                saldos_nom["salarios_generados"] + com_gen_srv + saldos_nom["ajustes_netos"],
+
+        # El servidor central es la fuente autoritativa de comisiones por línea/operario
+        nom_total_dev = round(
+            saldos_nom["salarios_generados"] + com_gen_srv + saldos_nom["ajustes_netos"],
+            2,
+        )
+        nom_total_pag = round(max(saldos_nom["total_pagado"], com_pag_srv), 2)
+        otros_netos_pend = max(
+            0.0,
+            round(
+                saldos_nom["salarios_generados"]
+                + saldos_nom["ajustes_netos"]
+                - max(0.0, saldos_nom["total_pagado"] - com_pag_srv),
                 2,
-            )
-            nom_total_pag = round(max(saldos_nom["total_pagado"], com_pag_srv), 2)
-            otros_netos_pend = max(
-                0.0,
-                round(
-                    saldos_nom["salarios_generados"]
-                    + saldos_nom["ajustes_netos"]
-                    - max(0.0, saldos_nom["total_pagado"] - com_pag_srv),
-                    2,
-                ),
-            )
-            nom_por_cobrar = round(otros_netos_pend + com_pend_srv, 2)
-        elif com_pend_srv == 0.0 and com_pag_srv > 0.0 and saldos_nom["saldo_pendiente"] > 0:
-            # Si fue liquidada únicamente en servidor, evitar cobrar dos veces
-            nom_total_pag = round(max(saldos_nom["total_pagado"], com_pag_srv), 2)
-            nom_por_cobrar = round(max(0.0, nom_total_dev - nom_total_pag), 2)
+            ),
+        )
+        nom_por_cobrar = round(otros_netos_pend + com_pend_srv, 2)
 
     return {
         "ok": True,
@@ -2403,19 +2410,18 @@ def obtener_detalle_nomina_empleado(
             com_pagada_val = float(cuenta_srv.get("comision_pagada") or 0.0)
             com_espera_val = float(cuenta_srv.get("comision_en_espera_caja") or 0.0)
             com_srv_rows = _construir_devengos_comisiones_desde_servidor(cuenta_srv)
-            if com_srv_rows:
+            if com_srv_rows or com_gen_s >= 0.0:
                 otros_dev = [d for d in devengos if d.get("tipo_concepto") != "COMISION_VENTA"]
                 devengos = com_srv_rows + otros_dev
                 comisiones_detalle = com_srv_rows
-            if com_gen_s > tot_comisiones:
-                tot_comisiones = round(com_gen_s, 2)
-                tot_devengado = round(saldos["salarios_generados"] + tot_comisiones + saldos["ajustes_netos"], 2)
-                tot_pagado = round(max(saldos["total_pagado"], com_pagada_val), 2)
-                otros_netos = max(
-                    0.0,
-                    round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pagada_val), 2),
-                )
-                por_cobrar_val = round(otros_netos + com_pendiente_val, 2)
+            tot_comisiones = round(com_gen_s, 2)
+            tot_devengado = round(saldos["salarios_generados"] + tot_comisiones + saldos["ajustes_netos"], 2)
+            tot_pagado = round(max(saldos["total_pagado"], com_pagada_val), 2)
+            otros_netos = max(
+                0.0,
+                round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pagada_val), 2),
+            )
+            por_cobrar_val = round(otros_netos + com_pendiente_val, 2)
 
         return {
             "ok": True,
@@ -2587,10 +2593,18 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
             if str(emp.get("rol", "")).strip().lower() in ("admin", "administrador", "gerente"):
                 continue
 
-            # Obtener ítems de detalle_ventas enriquecidos con su tipo de producto/servicio
-            cur_v.execute("""
-                SELECT dv.id_detalle, dv.codigo_producto, dv.nombre_producto,
-                       dv.precio_unitario, dv.cantidad, dv.subtotal
+            # Obtener ítems de detalle_ventas enriquecidos con su tipo de producto/servicio y procedencia
+            cur_v.execute("PRAGMA table_info(detalle_ventas)")
+            det_cols = {c[1] for c in cur_v.fetchall()}
+            has_orig = "origen_linea" in det_cols
+            has_resp = "responsable_usuario_id" in det_cols
+            sel_cols = "dv.id_detalle, dv.codigo_producto, dv.nombre_producto, dv.precio_unitario, dv.cantidad, dv.subtotal"
+            if has_orig:
+                sel_cols += ", dv.origen_linea"
+            if has_resp:
+                sel_cols += ", dv.responsable_usuario_id"
+            cur_v.execute(f"""
+                SELECT {sel_cols}
                 FROM detalle_ventas dv
                 WHERE dv.id_venta = ?
                 ORDER BY dv.id_detalle ASC
@@ -2600,6 +2614,11 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
             for d_r in det_rows:
                 cod_p = str(d_r[1] or "").strip()
                 tipo_p = "Servicio" if cod_p.upper().startswith("S") else "Producto"
+                idx_col = 6
+                orig_val = d_r[idx_col] if has_orig else None
+                if has_orig:
+                    idx_col += 1
+                resp_val = d_r[idx_col] if has_resp else None
                 detalles_v.append({
                     "id_detalle": int(d_r[0]),
                     "item_id": 0,
@@ -2608,7 +2627,9 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
                     "item_nombre": str(d_r[2] or "Ítem"),
                     "precio_vendido": float(d_r[3] or 0.0),
                     "cantidad": int(d_r[4] or 1),
-                    "subtotal": float(d_r[5] or 0.0)
+                    "subtotal": float(d_r[5] or 0.0),
+                    "origen_linea": orig_val,
+                    "responsable_usuario_id": resp_val,
                 })
 
             res_p = procesar_venta_nomina_y_comisiones(
@@ -2677,15 +2698,14 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
                     com_g_s = float(c_srv.get("comision_generada") or 0.0)
                     com_pend_s = float(c_srv.get("comision_pendiente") or 0.0)
                     com_pag_s = float(c_srv.get("comision_pagada") or 0.0)
-                    if com_g_s > tot_com_loc:
-                        tot_com_loc = round(com_g_s, 2)
-                        tot_dev_loc = round(saldos["salarios_generados"] + tot_com_loc + saldos["ajustes_netos"], 2)
-                        tot_pag_loc = round(max(saldos["total_pagado"], com_pag_s), 2)
-                        otros_netos = max(
-                            0.0,
-                            round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pag_s), 2),
-                        )
-                        saldo_p_loc = round(otros_netos + com_pend_s, 2)
+                    tot_com_loc = round(com_g_s, 2)
+                    tot_dev_loc = round(saldos["salarios_generados"] + tot_com_loc + saldos["ajustes_netos"], 2)
+                    tot_pag_loc = round(max(saldos["total_pagado"], com_pag_s), 2)
+                    otros_netos = max(
+                        0.0,
+                        round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pag_s), 2),
+                    )
+                    saldo_p_loc = round(otros_netos + com_pend_s, 2)
 
             resultado.append({
                 "id": uid,

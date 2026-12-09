@@ -82,10 +82,12 @@ class SessionManager:
         self.rol_actual = ""
         self.user_id_actual = None
         self.inicio_sesion_ts = None
-        self._subprocesos = []  # Lista de dicts: {"proc": Popen, "nombre": str, "pid": int}
-        self._ventanas = []     # Lista de referencias a Toplevel
-        self._timers = []       # Lista de tuplas: (weakref(widget), after_id)
-        self._modulos = {}      # Mapeo clave_modulo -> widget_toplevel (control de instancia única)
+        self._subprocesos = []      # Lista de dicts: {"proc": Popen, "nombre": str, "pid": int}
+        self._ventanas = []         # Lista de referencias a Toplevel
+        self._timers = []           # Lista de tuplas: (weakref(widget), after_id)
+        self._modulos = {}          # Mapeo clave_modulo -> widget_toplevel (módulos normales de instancia única)
+        self._ventanas_ventas = []  # Excepción multiventana para Ventas: lista de {"ventana", "app", "numero"}
+        self._contador_ventas = 0
         self._login_window = None
 
     def registrar_login_window(self, window):
@@ -102,6 +104,9 @@ class SessionManager:
         self._subprocesos.clear()
         self._ventanas.clear()
         self._timers.clear()
+        self._modulos.clear()
+        self._ventanas_ventas.clear()
+        self._contador_ventas = 0
 
         if token and api:
             api.token = token
@@ -145,14 +150,110 @@ class SessionManager:
                 activos.append(item)
         self._subprocesos = activos
 
+    def cerrar_otros_modulos(self, excepto_clave: str = "") -> int:
+        """
+        Cierra ordenadamente las ventanas de módulos normales abiertas distintas a `excepto_clave`.
+        Mantiene intactas todas las ventanas independientes de Ventas (`_ventanas_ventas`).
+        """
+        excepto_norm = str(excepto_clave or "").strip().lower()
+        cerrados = 0
+        for clave, w in list(self._modulos.items()):
+            if clave == excepto_norm or clave == "ventas":
+                continue
+            self._modulos.pop(clave, None)
+            if w is not None:
+                try:
+                    if hasattr(w, "winfo_exists") and w.winfo_exists():
+                        try:
+                            w.grab_release()
+                        except Exception:
+                            pass
+                        w.destroy()
+                        cerrados += 1
+                except Exception:
+                    pass
+                try:
+                    if w in self._ventanas:
+                        self._ventanas.remove(w)
+                except Exception:
+                    pass
+        return cerrados
+
+    def registrar_ventana_ventas(self, toplevel_widget, app=None) -> int:
+        """Registra una nueva ventana independiente de Ventas permitiendo múltiples instancias activas."""
+        self._limpiar_ventanas_muertas()
+        self.obtener_ventanas_ventas()
+        self._contador_ventas += 1
+        num = self._contador_ventas
+        entrada = {"ventana": toplevel_widget, "app": app, "numero": num}
+        self._ventanas_ventas.append(entrada)
+        self.registrar_ventana(toplevel_widget)
+        try:
+            toplevel_widget.bind(
+                "<Destroy>",
+                lambda e, w=toplevel_widget: (
+                    self.desregistrar_ventana_ventas(w) if getattr(e, "widget", None) == w else None
+                ),
+                add="+",
+            )
+        except Exception:
+            pass
+        return num
+
+    def desregistrar_ventana_ventas(self, toplevel_widget):
+        """Elimina del registro una única ventana de Ventas sin afectar las demás."""
+        restantes = []
+        for entry in list(self._ventanas_ventas):
+            w = entry.get("ventana")
+            if w is toplevel_widget:
+                continue
+            try:
+                if w and w.winfo_exists():
+                    restantes.append(entry)
+            except Exception:
+                pass
+        self._ventanas_ventas = restantes
+        if not self._ventanas_ventas:
+            self._contador_ventas = 0
+
+    def obtener_ventanas_ventas(self) -> list:
+        """Retorna la lista vigente de ventanas independientes de Ventas que siguen abiertas."""
+        vivas = []
+        for entry in list(self._ventanas_ventas):
+            w = entry.get("ventana")
+            try:
+                if w and w.winfo_exists():
+                    vivas.append(entry)
+            except Exception:
+                pass
+        self._ventanas_ventas = vivas
+        if not vivas:
+            self._contador_ventas = 0
+        return list(vivas)
+
     def registrar_modulo(self, clave: str, toplevel_widget):
-        """Registra una ventana principal de módulo garantizando instancia única."""
+        """Registra una ventana principal de módulo garantizando instancia única y cierre de otros módulos."""
         self._limpiar_ventanas_muertas()
         if not clave or not toplevel_widget:
             return
         k = str(clave).strip().lower()
+        if k == "ventas":
+            return
+        self.cerrar_otros_modulos(excepto_clave=k)
         self._modulos[k] = toplevel_widget
         self.registrar_ventana(toplevel_widget)
+        try:
+            toplevel_widget.bind(
+                "<Destroy>",
+                lambda e, cl=k, w=toplevel_widget: (
+                    self._modulos.pop(cl, None)
+                    if (getattr(e, "widget", None) == w and self._modulos.get(cl) is w)
+                    else None
+                ),
+                add="+",
+            )
+        except Exception:
+            pass
 
     def desregistrar_modulo(self, clave: str):
         """Elimina el registro de un módulo al cerrarse su ventana."""
@@ -264,6 +365,8 @@ class SessionManager:
                 print(f"Aviso destruyendo ventana secundaria: {e}")
         self._ventanas.clear()
         self._modulos.clear()
+        self._ventanas_ventas.clear()
+        self._contador_ventas = 0
 
     def terminar_subprocesos(self, timeout=1.5):
         """

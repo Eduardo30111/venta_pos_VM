@@ -345,10 +345,28 @@ def guardar_venta_sqlite(
             if tipo_prod == "Servicio":
                 costo_unit = 0.0
 
-            cur.execute("""
-                INSERT INTO detalle_ventas (id_venta, codigo_producto, nombre_producto, precio_unitario, cantidad, subtotal, costo_unitario)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (id_venta, cod, nom, pre, cant, sub, costo_unit))
+            orig_lin = d.get("origen_linea") or ("OPERARIO" if tipo_prod == "Servicio" else "VENTA")
+            resp_uid = d.get("responsable_usuario_id")
+            resp_nom = d.get("responsable_nombre")
+            try:
+                cur.execute("PRAGMA table_info(detalle_ventas)")
+                det_cols_loc = {c[1] for c in cur.fetchall()}
+            except Exception:
+                det_cols_loc = set()
+
+            if {"origen_linea", "responsable_usuario_id", "responsable_nombre"}.issubset(det_cols_loc):
+                cur.execute("""
+                    INSERT INTO detalle_ventas (
+                        id_venta, codigo_producto, nombre_producto, precio_unitario, cantidad, subtotal,
+                        costo_unitario, origen_linea, responsable_usuario_id, responsable_nombre
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (id_venta, cod, nom, pre, cant, sub, costo_unit, orig_lin, resp_uid, resp_nom))
+            else:
+                cur.execute("""
+                    INSERT INTO detalle_ventas (id_venta, codigo_producto, nombre_producto, precio_unitario, cantidad, subtotal, costo_unitario)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (id_venta, cod, nom, pre, cant, sub, costo_unit))
             id_det = cur.lastrowid
 
             d_copy = dict(d)
@@ -359,6 +377,9 @@ def guardar_venta_sqlite(
             d_copy["costo_unitario"] = d.get("costo_unitario") or costo_unit
             d_copy["proveedor_id"] = d.get("proveedor_id")
             d_copy["porcentaje_comision"] = d.get("porcentaje_comision")
+            d_copy["origen_linea"] = orig_lin
+            d_copy["responsable_usuario_id"] = resp_uid
+            d_copy["responsable_nombre"] = resp_nom
             detalles_enriquecidos.append(d_copy)
 
             # Registrar la Cuenta por Pagar al proveedor si el ítem (producto físico o servicio) tiene proveedor asignado
@@ -779,6 +800,8 @@ class VentanaCatalogo:
 
         self.busqueda_var = tk.StringVar()
         self.tipo_var = tk.StringVar(value="Servicio" if self.es_operario else "Todos")
+        self.incluir_servicios_operarios_var = tk.BooleanVar(value=False)
+        self._items_catalogo_actuales = list(getattr(app, "productos_inventario", []) or [])
         self._debounce_id = None
 
         self._crear_ui()
@@ -851,6 +874,21 @@ class VentanaCatalogo:
                 command=self.filtrar_catalogo,
             )
             rb.pack(side="left", padx=3)
+
+        if not self.es_operario:
+            self.chk_servicios_operarios = tk.Checkbutton(
+                filtro_frame,
+                text="Servicios de operarios",
+                variable=self.incluir_servicios_operarios_var,
+                bg=bg_panel,
+                activebackground=bg_panel,
+                font=("Segoe UI", 9, "bold"),
+                fg=fg_main,
+                selectcolor=bg_panel_head,
+                cursor="hand2",
+                command=self._on_toggle_servicios_operarios,
+            )
+            self.chk_servicios_operarios.pack(side="left", padx=(6, 4), pady=6)
 
         # Buscador inteligente multi-criterio
         busq_box = tk.Frame(filtro_frame, bg=bg_panel)
@@ -938,13 +976,31 @@ class VentanaCatalogo:
         btn_add = crear_boton(footer, "Agregar al Carrito (Enter)", command=self.agregar_al_carrito, tipo="success", icono="➕", tam_fuente=9)
         btn_add.pack(side="right", padx=4, pady=4)
 
+    def _on_toggle_servicios_operarios(self):
+        incluir = bool(self.incluir_servicios_operarios_var.get()) and (not self.es_operario)
+        if incluir:
+            self._items_catalogo_actuales = self.app.obtener_productos(incluir_servicios_operarios=True)
+        else:
+            self.app.productos_inventario = self.app.obtener_productos(incluir_servicios_operarios=False)
+            self._items_catalogo_actuales = list(self.app.productos_inventario)
+        self.filtrar_catalogo()
+
     def refrescar_datos(self):
-        self.app.refrescar_catalogo_central()
+        incluir = bool(self.incluir_servicios_operarios_var.get()) and (not self.es_operario)
+        if incluir:
+            self._items_catalogo_actuales = self.app.obtener_productos(incluir_servicios_operarios=True)
+        else:
+            self.app.refrescar_catalogo_central()
+            self._items_catalogo_actuales = list(self.app.productos_inventario)
         self.filtrar_catalogo()
 
     def limpiar_filtros(self):
         self.busqueda_var.set("")
         self.tipo_var.set("Servicio" if self.es_operario else "Todos")
+        if self.incluir_servicios_operarios_var.get():
+            self.incluir_servicios_operarios_var.set(False)
+            self.app.productos_inventario = self.app.obtener_productos(incluir_servicios_operarios=False)
+            self._items_catalogo_actuales = list(self.app.productos_inventario)
         self.entry_busqueda.focus_set()
         self.filtrar_catalogo()
 
@@ -960,9 +1016,14 @@ class VentanaCatalogo:
 
         query_norm = normalizar_texto(self.busqueda_var.get())
         tipo_sel = self.tipo_var.get().strip()
+        incluir_op = bool(self.incluir_servicios_operarios_var.get()) and (not self.es_operario)
 
         self.tabla.delete(*self.tabla.get_children())
-        prods = getattr(self.app, "productos_inventario", [])
+        if incluir_op:
+            prods = list(getattr(self, "_items_catalogo_actuales", []) or [])
+        else:
+            prods = list(getattr(self.app, "productos_inventario", []) or [])
+            self._items_catalogo_actuales = prods
         total_coincidencias = 0
 
         for p in prods:
@@ -977,6 +1038,11 @@ class VentanaCatalogo:
             prov = str(p[12] or "").strip() if len(p) > 12 else ""
             marca = str(p[13] or "").strip() if len(p) > 13 else ""
             desc = str(p[14] or "").strip() if len(p) > 14 else ""
+            op_nom = str(p[16] or "").strip() if len(p) > 16 else ""
+
+            # Garantizar ocultación si la casilla está desmarcada
+            if (not self.es_operario) and (not incluir_op) and op_nom:
+                continue
 
             # Filtro por tipo
             if tipo_sel != "Todos" and t_prod != tipo_sel:
@@ -984,12 +1050,14 @@ class VentanaCatalogo:
 
             # Filtro por texto multi-criterio normalizado sin acentos
             if query_norm:
-                campo_completo = f"{cod} {nom} {cod_barras} {cat} {prov} {marca} {desc} {t_prod}"
+                campo_completo = f"{cod} {nom} {cod_barras} {cat} {prov} {marca} {desc} {t_prod} {op_nom}"
                 if query_norm not in normalizar_texto(campo_completo):
                     continue
 
             precio_str = "Variable" if es_var else self.app.formato_peso(precio)
             stock_str = "—" if t_prod == "Servicio" else str(stock)
+            nom_disp = f"{nom} [Op: {op_nom}]" if op_nom and (not self.es_operario) else nom
+            cat_disp = f"{cat or 'Servicios'} (Op: {op_nom})" if op_nom and (not self.es_operario) else (cat or "General")
 
             self.tabla.insert(
                 "",
@@ -997,9 +1065,9 @@ class VentanaCatalogo:
                 text=cod,
                 values=(
                     cod,
-                    nom,
+                    nom_disp,
                     t_prod,
-                    cat or "General",
+                    cat_disp,
                     stock_str,
                     precio_str,
                 ),
@@ -1018,16 +1086,22 @@ class VentanaCatalogo:
         if not sel:
             return
         cod = self.tabla.item(sel[0], "text")
+        fuente = list(getattr(self, "_items_catalogo_actuales", []) or []) + list(getattr(self.app, "productos_inventario", []) or [])
         producto = next(
             (
                 p
-                for p in self.app.productos_inventario
+                for p in fuente
                 if str(p[0]) == str(cod) or str(p[0]).zfill(5) == str(cod).zfill(5)
             ),
             None,
         )
         if not producto:
             return
+
+        if len(producto) > 16 and producto[16]:
+            if not hasattr(self.app, "_servicios_operarios_extra_cache"):
+                self.app._servicios_operarios_extra_cache = {}
+            self.app._servicios_operarios_extra_cache[str(producto[0]).strip().upper()] = producto
 
         tipo_prod = producto[4]
         es_var = producto[8] if len(producto) > 8 else False
@@ -1505,6 +1579,12 @@ class App:
         )
         self.btn_catalogo_popup.pack(side="left", padx=6, pady=2)
 
+        # Botón Abrir Nueva Ventana independiente de Ventas
+        self.btn_nueva_ventana = crear_boton(
+            info_frame, "Abrir Nueva Ventana", command=self.abrir_nueva_ventana_ventas, tipo="primary", icono="🪟", tam_fuente=9, pady=1, padx=8
+        )
+        self.btn_nueva_ventana.pack(side="left", padx=4, pady=2)
+
         # Botón Ventas de Operarios (solo para roles con cobro en caja) / Gestor Mis Servicios (Operarios)
         if self.puede_procesar_venta:
             self.btn_operarios_popup = tk.Button(
@@ -1686,6 +1766,8 @@ class App:
         self.tabla_operarios = None
 
         # Cargar catálogo inicial y arrancar sondeo de operarios para todo rol que cobra en caja
+        self._servicios_operarios_extra_cache = {}
+        self._timer_hora_id = None
         self.actualizar_catalogo_live()
         if getattr(self, "puede_procesar_venta", False):
             self.actualizar_ventas_operarios()
@@ -1700,6 +1782,57 @@ class App:
             self.ventana_catalogo_instancia.top.focus_force()
             return
         self.ventana_catalogo_instancia = VentanaCatalogo(self)
+
+    def abrir_nueva_ventana_ventas(self, event=None):
+        """Abre una nueva ventana independiente y completamente funcional del módulo de Ventas."""
+        try:
+            parent_root = None
+            try:
+                if getattr(self.ventana, "master", None) and self.ventana.master.winfo_exists():
+                    parent_root = self.ventana.master
+                else:
+                    parent_root = self.ventana._root()
+            except Exception:
+                parent_root = None
+
+            if parent_root is None or parent_root == self.ventana:
+                parent_root = self.ventana._root() if hasattr(self.ventana, "_root") else None
+
+            nueva_app = iniciar_ventas(
+                parent=parent_root,
+                user_id=getattr(self, "user_id", ""),
+                rol=getattr(self, "rol", ""),
+                parent_pid=getattr(self, "parent_pid", ""),
+                usuario_nombre=getattr(self, "user_nombre", ""),
+            )
+            if nueva_app and getattr(nueva_app, "ventana", None) and nueva_app.ventana.winfo_exists():
+                try:
+                    nueva_app.ventana.update_idletasks()
+                    x_act = self.ventana.winfo_rootx() + 34
+                    y_act = self.ventana.winfo_rooty() + 28
+                    w_n = max(860, nueva_app.ventana.winfo_width() or 1100)
+                    h_n = max(540, nueva_app.ventana.winfo_height() or 720)
+                    sw = nueva_app.ventana.winfo_screenwidth()
+                    sh = nueva_app.ventana.winfo_screenheight()
+                    pos_x = min(max(10, x_act), max(10, sw - w_n - 10))
+                    pos_y = min(max(25, y_act), max(25, sh - h_n - 40))
+                    nueva_app.ventana.geometry(f"{w_n}x{h_n}+{pos_x}+{pos_y}")
+                    nueva_app.ventana.deiconify()
+                    nueva_app.ventana.lift()
+                    nueva_app.ventana.focus_force()
+                except Exception:
+                    pass
+            return nueva_app
+        except Exception as e_nv:
+            mostrar_error(
+                "No pudimos abrir una nueva ventana",
+                "Ocurrió un problema al abrir la ventana independiente de ventas.",
+                error=e_nv,
+                parent=self.ventana,
+                contexto="ventas.nueva_ventana",
+                operacion="abrir_nueva_ventana_ventas",
+            )
+            return None
 
     def abrir_operarios_popup(self, event=None):
         """Abre o enfoca la ventana emergente de ventas de operarios."""
@@ -1964,6 +2097,9 @@ class App:
         self.ventana.bind('<F8>', lambda e: self.abrir_modal_cargar_material())
         self.ventana.bind('<F2>', self.abrir_catalogo_popup)
         self.ventana.bind('<F3>', self.abrir_operarios_popup)
+        self.ventana.bind('<Control-n>', self.abrir_nueva_ventana_ventas)
+        if sys.platform == "darwin":
+            self.ventana.bind('<Command-n>', self.abrir_nueva_ventana_ventas)
 
     def abrir_cajon_manual(self, event=None):
         """Abre el cajón monedero manualmente (F7 / Botón) solicitando PIN de seguridad."""
@@ -2050,6 +2186,20 @@ class App:
           restaura el texto original del campo, procesa el código escaneado y reenfoca self.entry_codigo.
         - Si el foco está en self.entry_codigo, procesa normalmente al recibir Enter o al finalizar la ráfaga.
         """
+        # 0. Aislamiento estricto por ventana: ignorar teclas provenientes de otras ventanas de Ventas o Dashboard
+        try:
+            if not self.ventana or not self.ventana.winfo_exists():
+                return
+            w_src = getattr(event, "widget", None)
+            if w_src is not None and hasattr(w_src, "winfo_toplevel"):
+                top_src = w_src.winfo_toplevel()
+                if top_src is not None and top_src != self.ventana:
+                    grab_act = self.ventana.grab_current()
+                    if grab_act is None or grab_act.winfo_toplevel() != self.ventana:
+                        return
+        except Exception:
+            pass
+
         now = time.time()
         delta = now - getattr(self, "_scanner_last_time", 0.0)
         self._scanner_last_time = now
@@ -3281,10 +3431,11 @@ class App:
     #   FUNCIONES DE DATOS Y UTILIDADES
     # ====================================================================================
 
-    def obtener_productos(self):
+    def obtener_productos(self, incluir_servicios_operarios: bool = False):
         """
         Obtiene el catálogo activo directamente desde el Servidor Central (`/inventario/catalogo`).
         Para productos físicos, el stock disponible para venta en mostrador es `stock_vitrina`.
+        Los servicios privados de otros operarios quedan ocultos por defecto (`incluir_servicios_operarios=False`).
         """
         todos_los_productos = []
         try:
@@ -3292,7 +3443,10 @@ class App:
                 from interface.inventario_manager import obtener_catalogo
             except ImportError:
                 from inventario_manager import obtener_catalogo
-            items = obtener_catalogo(solo_activos=True)
+            items = obtener_catalogo(
+                solo_activos=True,
+                incluir_servicios_operarios=bool(incluir_servicios_operarios),
+            )
             if items is not None:
                 for it in items:
                     cod = str(it.get("codigo", "")).strip()
@@ -3308,11 +3462,13 @@ class App:
                     prov_nom = str(it.get("proveedor_nombre") or it.get("proveedor") or "").strip()
                     marca = str(it.get("marca") or "").strip()
                     desc = str(it.get("descripcion") or "").strip()
+                    op_id_srv = it.get("creado_por_operario_id")
+                    op_nom_srv = str(it.get("operario_nombre") or "").strip()
 
                     if tipo_p == "Servicio":
                         es_var = bool(it.get("precio_variable", 0))
                         todos_los_productos.append(
-                            (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cod_barras, cat, prov_nom, marca, desc)
+                            (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cod_barras, cat, prov_nom, marca, desc, op_id_srv, op_nom_srv)
                         )
                     else:
                         sv = float(it.get("stock_vitrina", 0.0))
@@ -3323,7 +3479,7 @@ class App:
                             sv_fmt = sv
                         es_var_prod = bool(it.get("precio_variable", 0))
                         todos_los_productos.append(
-                            (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var_prod, sb, cod_barras, cat, prov_nom, marca, desc)
+                            (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var_prod, sb, cod_barras, cat, prov_nom, marca, desc, None, "")
                         )
 
                 if todos_los_productos:
@@ -3337,7 +3493,10 @@ class App:
         try:
             es_op_rol = str(getattr(self, "rol", "") or "").strip().lower() == "operario"
             resp_prod = None if es_op_rol else api.get("/productos?size=1000")
-            resp_serv = api.get("/servicios?size=1000")
+            resp_serv = api.get(
+                "/servicios?size=1000",
+                params={"incluir_servicios_operarios": bool(incluir_servicios_operarios)} if not es_op_rol else {},
+            )
 
             if resp_prod is not None and resp_prod.status_code == 200:
                 prod_data = resp_prod.json()
@@ -3450,11 +3609,16 @@ class App:
             )
 
     def actualizar_hora(self):
-        """Actualizar hora cada segundo"""
-        ahora = datetime.now()
-        self.lbl_fecha.config(text=f"📅 {ahora.strftime('%d-%m-%Y')}")
-        self.lbl_hora.config(text=f"🕒 {ahora.strftime('%H:%M:%S')}")
-        self.ventana.after(1000, self.actualizar_hora)
+        """Actualizar hora cada segundo de forma segura para múltiples ventanas"""
+        try:
+            if not self.ventana or not self.ventana.winfo_exists():
+                return
+            ahora = datetime.now()
+            self.lbl_fecha.config(text=f"📅 {ahora.strftime('%d-%m-%Y')}")
+            self.lbl_hora.config(text=f"🕒 {ahora.strftime('%H:%M:%S')}")
+            self._timer_hora_id = self.ventana.after(1000, self.actualizar_hora)
+        except Exception:
+            pass
 
     # ====================================================================================
     #   FUNCIONES DE INTERFAZ - MEJORADAS
@@ -5257,7 +5421,8 @@ class App:
                 precio_catalogo = precio_limpio
                 prov_id = None
 
-                for p in self.productos_inventario:
+                catalogo_busqueda = list(self.productos_inventario) + list(getattr(self, "_servicios_operarios_extra_cache", {}).values())
+                for p in catalogo_busqueda:
                     cod_p = str(p[0]).strip()
                     cod_c = str(codigo).strip()
                     nom_p = str(p[1]).strip().lower()
@@ -5539,6 +5704,7 @@ class App:
                             print(f"Aviso descontando materiales en venta #{id_central}: {e_mat_desc}")
 
                     operario_nombre_venta = str(venta_respuesta.get("operario_nombre") or operario_nombre)
+                    detalles_sqlite = venta_respuesta.get("detalles") or detalles_payload
 
                     # Persistencia local en SQLite para Registro de Ventas, auditoría permanente y modo offline
                     try:
@@ -5546,7 +5712,7 @@ class App:
                             doc_cliente=doc_final,
                             total=total,
                             metodo_pago=metodo_pago,
-                            detalles=detalles_payload,
+                            detalles=detalles_sqlite,
                             operario_nombre=operario_nombre_venta,
                             cliente_id=cliente_id_val,
                             recibido=recibido_payload,
@@ -6043,7 +6209,7 @@ def iniciar_ventas(parent=None, user_id="", rol="", parent_pid="", usuario_nombr
     """
     Punto de entrada in-process para el módulo de ventas de VmPOS.
     Permite abrir la ventana como Toplevel (sin relanzar login ni abrir subprocesos pesados)
-    o como Tk independiente.
+    o como Tk independiente, soportando múltiples ventanas independientes de Ventas.
     """
     if parent:
         ventana = tk.Toplevel(parent)
@@ -6052,7 +6218,45 @@ def iniciar_ventas(parent=None, user_id="", rol="", parent_pid="", usuario_nombr
 
     app = App(ventana, user_id=user_id, rol=rol, parent_pid=parent_pid, usuario_nombre=usuario_nombre)
 
+    try:
+        num_win = session_mgr.registrar_ventana_ventas(ventana, app=app)
+        if num_win > 1:
+            titulo_act = ventana.title()
+            if "Ventana #" not in titulo_act:
+                ventana.title(f"{titulo_act} — Ventana #{num_win}")
+    except Exception:
+        pass
+
     def _al_cerrar():
+        try:
+            if hasattr(app, "tabla") and app.tabla and len(app.tabla.get_children()) > 0:
+                if not messagebox.askyesno(
+                    "Venta en curso",
+                    "Tienes artículos en curso en esta ventana sin cobrar.\n\n¿Deseas cerrarla de todas formas?",
+                    parent=ventana,
+                ):
+                    return
+        except Exception:
+            pass
+        for t_attr in ("_timer_operarios", "_timer_hora_id"):
+            t_id = getattr(app, t_attr, None)
+            if t_id:
+                try:
+                    ventana.after_cancel(t_id)
+                except Exception:
+                    pass
+        for pop_attr in ("ventana_catalogo_instancia", "ventana_operarios_instancia"):
+            pop_obj = getattr(app, pop_attr, None)
+            if pop_obj is not None and getattr(pop_obj, "top", None):
+                try:
+                    if pop_obj.top.winfo_exists():
+                        pop_obj.top.destroy()
+                except Exception:
+                    pass
+        try:
+            session_mgr.desregistrar_ventana_ventas(ventana)
+        except Exception:
+            pass
         try:
             ventana.destroy()
         except Exception:

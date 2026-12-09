@@ -767,6 +767,22 @@ def _display_disponible(parent=None) -> bool:
         return False
 
 
+# Registro global de diálogos activos para evitar ventanas emergentes duplicadas
+_DIALOGOS_ACTIVOS = {}
+
+
+def hay_dialogo_activo(firma) -> bool:
+    """Indica si ya existe una ventana emergente viva con la misma firma."""
+    w = _DIALOGOS_ACTIVOS.get(firma)
+    if w is None:
+        return False
+    try:
+        return bool(w.winfo_exists())
+    except Exception:
+        _DIALOGOS_ACTIVOS.pop(firma, None)
+        return False
+
+
 class DialogoNotificacion:
     """
     Ventana modal unificada y moderna de VmPOS para mostrar éxito, advertencia,
@@ -815,6 +831,19 @@ class DialogoNotificacion:
         return None
 
     def mostrar(self):
+        firma = (self.tipo, self.titulo, self.mensaje)
+        win_existente = _DIALOGOS_ACTIVOS.get(firma)
+        if win_existente is not None:
+            try:
+                if win_existente.winfo_exists():
+                    win_existente.deiconify()
+                    win_existente.lift()
+                    win_existente.focus_force()
+                    return self.boton_defecto
+            except Exception:
+                pass
+            _DIALOGOS_ACTIVOS.pop(firma, None)
+
         if not _display_disponible(self.parent):
             # En pruebas sin UI/headless retorna el valor lógico por defecto sin bloquear
             return self.boton_defecto
@@ -832,6 +861,7 @@ class DialogoNotificacion:
         else:
             win = tk.Toplevel()
         self.win = win
+        _DIALOGOS_ACTIVOS[firma] = win
         win.title(self.titulo)
         win.configure(bg=t["bg_surface"])
         win.resizable(False, False)
@@ -942,14 +972,27 @@ class DialogoNotificacion:
         footer = tk.Frame(win, bg=t["bg_surface_alt"], padx=18, pady=12)
         footer.pack(fill="x", side="bottom")
 
+        botones_widgets = []
+        cerrado = [False]
+
         def _elegir(clave):
+            if cerrado[0]:
+                return "break"
+            cerrado[0] = True
             self.resultado = clave
+            for bw in botones_widgets:
+                try:
+                    bw.config(state="disabled")
+                except Exception:
+                    pass
             try:
                 if win.winfo_exists():
                     win.grab_release()
                     win.destroy()
             except Exception:
                 pass
+            _DIALOGOS_ACTIVOS.pop(firma, None)
+            return "break"
 
         for clave, etiqueta, estilo_btn in self.botones:
             if crear_boton is not None:
@@ -970,6 +1013,7 @@ class DialogoNotificacion:
                     pady=6,
                 )
             btn.pack(side="right", padx=(8, 0))
+            botones_widgets.append(btn)
             if clave == self.boton_defecto:
                 try:
                     btn.focus_set()
@@ -989,6 +1033,9 @@ class DialogoNotificacion:
             win.wait_window()
         except Exception:
             pass
+        finally:
+            if _DIALOGOS_ACTIVOS.get(firma) is win:
+                _DIALOGOS_ACTIVOS.pop(firma, None)
         return self.resultado
 
     @staticmethod

@@ -24,16 +24,14 @@ async def list_servicios(
     solo_activos: bool = False,
     operario_id: Optional[int] = None,
     incluir_compartidos: bool = False,
+    incluir_servicios_operarios: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
     query = select(Servicio)
     rol = (current_user.rol or "").strip().lower()
     es_admin = is_admin_role(current_user)
-    if es_admin:
-        if operario_id is not None:
-            query = query.where(Servicio.creado_por_operario_id == int(operario_id))
-    elif rol in ("operario", "operador"):
+    if rol in ("operario", "operador") and not es_admin:
         if incluir_compartidos:
             query = query.where(
                 or_(
@@ -43,8 +41,10 @@ async def list_servicios(
             )
         else:
             query = query.where(Servicio.creado_por_operario_id == current_user.id)
-    else:
-        # Vendedores / Cajeros ven únicamente los servicios compartidos del negocio
+    elif operario_id is not None:
+        query = query.where(Servicio.creado_por_operario_id == int(operario_id))
+    elif not incluir_servicios_operarios:
+        # Vendedores / Cajeros y Administradores ven por defecto solo servicios comerciales compartidos
         query = query.where(
             Servicio.solo_operarios == False,
             Servicio.creado_por_operario_id.is_(None),

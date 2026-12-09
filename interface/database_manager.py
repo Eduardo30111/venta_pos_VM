@@ -125,9 +125,25 @@ def inicializar_base_datos(db_path=None):
                 precio_unitario REAL NOT NULL,
                 cantidad INTEGER NOT NULL,
                 subtotal REAL NOT NULL,
+                costo_unitario REAL DEFAULT 0.0,
+                origen_linea TEXT DEFAULT 'VENTA',
+                responsable_usuario_id INTEGER DEFAULT NULL,
+                responsable_nombre TEXT DEFAULT NULL,
                 FOREIGN KEY (id_venta) REFERENCES ventas (id_venta)
             )
         """)
+        try:
+            cursor.execute("PRAGMA table_info(detalle_ventas)")
+            det_cols = {c[1] for c in cursor.fetchall()}
+            for col_sql in (
+                ("origen_linea", "TEXT DEFAULT 'VENTA'"),
+                ("responsable_usuario_id", "INTEGER DEFAULT NULL"),
+                ("responsable_nombre", "TEXT DEFAULT NULL"),
+            ):
+                if col_sql[0] not in det_cols:
+                    cursor.execute(f"ALTER TABLE detalle_ventas ADD COLUMN {col_sql[0]} {col_sql[1]}")
+        except Exception:
+            pass
         
         # 4. Tabla de Clientes
         cursor.execute("""

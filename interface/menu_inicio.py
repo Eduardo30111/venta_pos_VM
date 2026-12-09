@@ -2001,18 +2001,30 @@ class VmPOSDashboard(tk.Toplevel):
             return None
 
     def _abrir_ventas(self):
-        """Abre el módulo de ventas in-process con control estricto de instancia única."""
-        if session_mgr.enfocar_o_restaurar_modulo("ventas"):
-            return session_mgr.obtener_modulo("ventas")
+        """Abre una ventana independiente del módulo de Ventas (permite múltiples ventanas simultáneas)."""
         try:
             try:
                 from interface.ventas_menu import iniciar_ventas
             except ImportError:
                 from ventas_menu import iniciar_ventas
             uid = str(self.datos_usuario.get("id", ""))
+            ventanas_previas = session_mgr.obtener_ventanas_ventas()
             app = iniciar_ventas(parent=self, user_id=uid, rol=self.rol_usuario, usuario_nombre=str(self.usuario))
             if app and hasattr(app, "ventana"):
-                session_mgr.registrar_modulo("ventas", app.ventana)
+                if ventanas_previas:
+                    try:
+                        offset = len(ventanas_previas) * 28
+                        app.ventana.update_idletasks()
+                        x_pos = app.ventana.winfo_x() + offset
+                        y_pos = app.ventana.winfo_y() + offset
+                        w_cur = app.ventana.winfo_width() or 1100
+                        h_cur = app.ventana.winfo_height() or 720
+                        app.ventana.geometry(f"{w_cur}x{h_cur}+{x_pos}+{y_pos}")
+                        app.ventana.deiconify()
+                        app.ventana.lift()
+                        app.ventana.focus_force()
+                    except Exception:
+                        pass
                 return app.ventana
         except Exception as e:
             import traceback
@@ -2028,7 +2040,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Ventas", "Ocurrió un problema al iniciar el módulo de ventas.", error=e, contexto="menu_inicio", operacion="abrir_ventas")
 
     def _abrir_inventario(self):
-        """Abre el módulo de inventario in-process con control estricto de instancia única."""
+        """Abre el módulo de inventario in-process cerrando cualquier otro módulo normal abierto."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="inventario")
         if session_mgr.enfocar_o_restaurar_modulo("inventario"):
             return session_mgr.obtener_modulo("inventario")
         try:
@@ -2050,7 +2063,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Inventario", "Ocurrió un problema al iniciar el módulo de inventario.", error=e, contexto="menu_inicio", operacion="abrir_inventario")
 
     def _abrir_usuarios(self):
-        """Abre el módulo de gestión de usuarios in-process con control estricto de instancia única."""
+        """Abre el módulo de gestión de usuarios in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="usuarios")
         if session_mgr.enfocar_o_restaurar_modulo("usuarios"):
             return session_mgr.obtener_modulo("usuarios")
         try:
@@ -2072,7 +2086,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Usuarios", "Ocurrió un problema al iniciar la gestión de usuarios.", error=e, contexto="menu_inicio", operacion="abrir_usuarios")
 
     def _abrir_clientes(self):
-        """Abre el módulo de clientes in-process con control estricto de instancia única."""
+        """Abre el módulo de clientes in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="clientes")
         if session_mgr.enfocar_o_restaurar_modulo("clientes"):
             return session_mgr.obtener_modulo("clientes")
         try:
@@ -2094,7 +2109,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Clientes", "Ocurrió un problema al iniciar el módulo de clientes.", error=e, contexto="menu_inicio", operacion="abrir_clientes")
 
     def _abrir_generador_codigo_barras(self):
-        """Abre el generador de códigos de barras in-process con control estricto de instancia única."""
+        """Abre el generador de códigos de barras in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="codigo_barras")
         if session_mgr.enfocar_o_restaurar_modulo("codigo_barras"):
             return session_mgr.obtener_modulo("codigo_barras")
         try:
@@ -2115,7 +2131,8 @@ class VmPOSDashboard(tk.Toplevel):
             mostrar_error("No pudimos abrir Códigos de Barras", "Ocurrió un problema al iniciar el diseñador de etiquetas.", error=e, contexto="menu_inicio", operacion="abrir_codigo_barras")
 
     def _abrir_control_gastos(self):
-        """Abre el módulo de control de gastos in-process con control estricto de instancia única."""
+        """Abre el módulo de control de gastos in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="gastos")
         if session_mgr.enfocar_o_restaurar_modulo("gastos"):
             return session_mgr.obtener_modulo("gastos")
         try:
@@ -2350,7 +2367,8 @@ class VmPOSDashboard(tk.Toplevel):
             messagebox.showerror("❌ Error", f"Error al abrir {nombre}:\n{str(e)}")
 
     def _abrir_configuracion(self):
-        """Abre el módulo de configuración in-process con control estricto de instancia única."""
+        """Abre el módulo de configuración in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="configuracion")
         if session_mgr.enfocar_o_restaurar_modulo("configuracion"):
             return session_mgr.obtener_modulo("configuracion")
         try:
@@ -2366,7 +2384,8 @@ class VmPOSDashboard(tk.Toplevel):
             mostrar_error("No pudimos abrir Configuración", "Ocurrió un problema al abrir la configuración del sistema.", error=e, contexto="menu_inicio", operacion="abrir_configuracion")
 
     def _abrir_contabilidad(self):
-        """Abre el módulo central de Contabilidad e Inteligencia Financiera in-process con control estricto de instancia única."""
+        """Abre el módulo central de Contabilidad e Inteligencia Financiera cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="contabilidad")
         if session_mgr.enfocar_o_restaurar_modulo("contabilidad"):
             return session_mgr.obtener_modulo("contabilidad")
         try:
@@ -2389,7 +2408,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Contabilidad", "Ocurrió un problema al iniciar el módulo de contabilidad.", error=e, contexto="menu_inicio", operacion="abrir_contabilidad")
 
     def _abrir_caja(self):
-        """Abre el módulo de Control de Caja y Arqueo Físico in-process con control estricto de instancia única."""
+        """Abre el módulo de Control de Caja y Arqueo Físico cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="caja")
         if session_mgr.enfocar_o_restaurar_modulo("caja"):
             return session_mgr.obtener_modulo("caja")
         try:
@@ -2416,7 +2436,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Control de Caja", "Ocurrió un problema al iniciar el control de caja.", error=e, contexto="menu_inicio", operacion="abrir_caja")
 
     def _abrir_gestion_ventas(self):
-        """Abre la supervisión y control de ventas con control estricto de instancia única."""
+        """Abre la supervisión y control de ventas cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="gestion_ventas")
         if session_mgr.enfocar_o_restaurar_modulo("gestion_ventas"):
             return session_mgr.obtener_modulo("gestion_ventas")
         try:
@@ -2435,7 +2456,8 @@ class VmPOSDashboard(tk.Toplevel):
             mostrar_error("No pudimos abrir Gestión de Ventas", "Ocurrió un problema al abrir la supervisión de ventas.", error=e, contexto="menu_inicio", operacion="abrir_gestion_ventas")
 
     def _abrir_nomina(self):
-        """Abre el módulo de nómina y liquidación in-process con control estricto de instancia única."""
+        """Abre el módulo de nómina y liquidación cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="nomina")
         if session_mgr.enfocar_o_restaurar_modulo("nomina"):
             return session_mgr.obtener_modulo("nomina")
         try:
@@ -2457,7 +2479,8 @@ class VmPOSDashboard(tk.Toplevel):
                 mostrar_error("No pudimos abrir Nómina", "Ocurrió un problema al iniciar el módulo de nómina y proveedores.", error=e, contexto="menu_inicio", operacion="abrir_nomina")
 
     def _abrir_turnos(self):
-        """Abre el módulo de Control del Turno in-process con control estricto de instancia única."""
+        """Abre el módulo de Control del Turno in-process cerrando otros módulos normales."""
+        session_mgr.cerrar_otros_modulos(excepto_clave="turnos")
         if session_mgr.enfocar_o_restaurar_modulo("turnos"):
             return session_mgr.obtener_modulo("turnos")
         try:

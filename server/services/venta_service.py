@@ -241,6 +241,19 @@ class VentaService:
         return com
 
     @staticmethod
+    def _calcular_subtotal_neto_linea(item: Any, cantidad_item: float) -> float:
+        """Calcula el neto de línea sin restar dos veces el descuento si `item.subtotal` ya viene neto."""
+        bruto = round(float(getattr(item, "precio_vendido", 0.0) or 0.0) * float(cantidad_item), 2)
+        desc_linea = round(float(getattr(item, "descuento", 0.0) or 0.0), 2)
+        sub_raw = getattr(item, "subtotal", None)
+        if sub_raw is not None and float(sub_raw) >= 0.0:
+            sub_val = round(float(sub_raw), 2)
+            if desc_linea > 0.0 and abs(sub_val - bruto) < 0.01:
+                return round(max(0.0, bruto - desc_linea), 2)
+            return sub_val
+        return round(max(0.0, bruto - desc_linea), 2)
+
+    @staticmethod
     async def _registrar_linea_venta(
         db: AsyncSession,
         venta: Venta,
@@ -255,6 +268,7 @@ class VentaService:
         responsable_usuario_id: int,
         responsable_nombre: str,
         solo_servicios_compartidos_caja: bool = False,
+        factor_descuento_orden: float = 1.0,
     ) -> DetalleVenta:
         tipo_raw = (item.tipo_item or "Producto").strip()
         es_servicio = tipo_raw.lower() == "servicio"
@@ -266,11 +280,14 @@ class VentaService:
             )
 
         numero = venta.numero
+        rol_usuario_com = str(getattr(usuario_comision, "rol", "") or "").strip().lower()
+        es_usuario_operario = rol_usuario_com in ("operario", "operador")
         tipo_rem = str(getattr(usuario_comision, "tipo_remuneracion", "") or "").strip().lower()
         porcentaje = float(getattr(usuario_comision, "porcentaje_comision", 0.0) or 0.0) if tipo_rem != "fija" else 0.0
         es_porcentual = (tipo_rem in ("porcentual", "mixta") or (tipo_rem != "fija" and porcentaje > 0))
         estado_comision = "Pendiente_Caja" if estado_destino == "Pendiente_Caja" else "Pendiente"
         estado_cxp = "Pendiente_Caja" if estado_destino == "Pendiente_Caja" else "Pendiente"
+        factor_desc = max(0.0, min(1.0, float(factor_descuento_orden or 1.0)))
 
         if not es_servicio:
             producto = None
@@ -330,7 +347,9 @@ class VentaService:
 
             costo_hist = float(producto.precio_costo or item.costo_unitario or 0.0)
             unidad_med = producto.unidad_medida or "Unidad"
-            subtotal_calc = round(float(item.subtotal or (float(item.precio_vendido) * cantidad_item)), 2)
+            desc_linea_prod = float(item.descuento or 0.0)
+            subtotal_calc = VentaService._calcular_subtotal_neto_linea(item, cantidad_item)
+            neto_cobrado_prod = round(subtotal_calc * factor_desc, 2)
 
             det = DetalleVenta(
                 venta_id=venta.id,
@@ -379,11 +398,11 @@ class VentaService:
             )
             db.add(mov)
 
-            if es_porcentual and porcentaje > 0 and tipo_rem != "fija":
-                precio_prod = float(item.precio_vendido)
-                utilidad_prod = max(0.0, precio_prod - costo_hist)
-                base_com = utilidad_prod if utilidad_prod > 0 else precio_prod
-                comision_monto = round((base_com * cantidad_item) * (porcentaje / 100.0), 2)
+            if (not es_usuario_operario) and es_porcentual and porcentaje > 0 and tipo_rem != "fija":
+                costo_total_prod = round(costo_hist * cantidad_item, 2)
+                utilidad_prod = max(0.0, neto_cobrado_prod - costo_total_prod)
+                base_com = utilidad_prod if utilidad_prod > 0 else neto_cobrado_prod
+                comision_monto = round(base_com * (porcentaje / 100.0), 2)
                 await VentaService._crear_comision_si_no_existe(
                     db=db,
                     usuario_id=usuario_comision.id,
@@ -391,9 +410,9 @@ class VentaService:
                     detalle_venta_id=det.id,
                     servicio_id=None,
                     producto_id=producto.id,
-                    valor_servicio=round(precio_prod * cantidad_item, 2),
-                    costo_servicio=round(costo_hist * cantidad_item, 2),
-                    utilidad=round(utilidad_prod * cantidad_item, 2),
+                    valor_servicio=neto_cobrado_prod,
+                    costo_servicio=costo_total_prod,
+                    utilidad=round(utilidad_prod, 2),
                     porcentaje=porcentaje,
                     monto_comision=comision_monto,
                     estado=estado_comision,
@@ -465,16 +484,32 @@ class VentaService:
                 status_code=404,
                 detail=f"Servicio '{item.item_nombre}' ({item.item_codigo}) no encontrado o inactivo.",
             )
-        if solo_servicios_compartidos_caja and (bool(servicio.solo_operarios) or servicio.creado_por_operario_id is not None):
-            raise HTTPException(
-                status_code=403,
-                detail=f"El servicio '{servicio.nombre}' pertenece al catálogo privado de un operario.",
-            )
+
+        # Atribuir automáticamente la procedencia y comisión al operario dueño si el servicio es privado
+        usuario_com_srv = usuario_comision
+        origen_srv = origen_linea
+        resp_uid_srv = responsable_usuario_id
+        resp_nom_srv = responsable_nombre
+        if servicio.creado_por_operario_id is not None:
+            dueno_res = await db.execute(select(Usuario).where(Usuario.id == int(servicio.creado_por_operario_id)))
+            dueno_op = dueno_res.scalars().first()
+            if dueno_op:
+                dueno_nom = (f"{dueno_op.nombre or ''} {dueno_op.apellidos or ''}".strip() or dueno_op.usuario)
+                usuario_com_srv = dueno_op
+                origen_srv = "OPERARIO"
+                resp_uid_srv = dueno_op.id
+                resp_nom_srv = dueno_nom
+
+        srv_tipo_rem = str(getattr(usuario_com_srv, "tipo_remuneracion", "") or "").strip().lower()
+        srv_pct = float(getattr(usuario_com_srv, "porcentaje_comision", 0.0) or 0.0) if srv_tipo_rem != "fija" else 0.0
+        srv_es_porc = (srv_tipo_rem in ("porcentual", "mixta") or (srv_tipo_rem != "fija" and srv_pct > 0))
 
         prov_id_serv = servicio.proveedor_id or getattr(item, "proveedor_id", None)
         costo_prov = float(servicio.costo_proveedor or item.costo_unitario or 0.0)
         pct_prov = float(getattr(servicio, "porcentaje_comision", 0.0) or getattr(item, "porcentaje_comision", 0.0) or 0.0)
-        precio_total_item = round(float(item.precio_vendido) * cantidad_item, 2)
+        desc_linea_srv = float(item.descuento or 0.0)
+        precio_total_item = VentaService._calcular_subtotal_neto_linea(item, cantidad_item)
+        neto_cobrado_srv = round(precio_total_item * factor_desc, 2)
 
         if prov_id_serv:
             if pct_prov > 0:
@@ -501,12 +536,12 @@ class VentaService:
             precio_original=float(item.precio_original),
             precio_vendido=float(item.precio_vendido),
             cantidad=cantidad_item,
-            descuento=float(item.descuento or 0.0),
+            descuento=desc_linea_srv,
             subtotal=precio_total_item,
             costo_unitario=monto_costo_unitario,
-            origen_linea=origen_linea,
-            responsable_usuario_id=responsable_usuario_id,
-            responsable_nombre=responsable_nombre,
+            origen_linea=origen_srv,
+            responsable_usuario_id=resp_uid_srv,
+            responsable_nombre=resp_nom_srv,
         )
         db.add(det)
         await db.flush()
@@ -516,22 +551,22 @@ class VentaService:
             if servicio.genera_comision is not None
             else (servicio.proveedor_id is None)
         )
-        if genera_com and es_porcentual and porcentaje > 0 and tipo_rem != "fija":
-            utilidad_unitaria = float(item.precio_vendido) - monto_costo_unitario
-            base_com = utilidad_unitaria if utilidad_unitaria > 0 else float(item.precio_vendido)
-            utilidad_total = round(max(0.0, utilidad_unitaria) * cantidad_item, 2)
-            comision_monto = round((base_com * cantidad_item) * (porcentaje / 100.0), 2)
+        if genera_com and srv_es_porc and srv_pct > 0 and srv_tipo_rem != "fija":
+            costo_total_srv = round(monto_costo_unitario * cantidad_item, 2)
+            utilidad_total = round(max(0.0, neto_cobrado_srv - costo_total_srv), 2)
+            base_com = utilidad_total if costo_total_srv > 0 else neto_cobrado_srv
+            comision_monto = round(base_com * (srv_pct / 100.0), 2)
             await VentaService._crear_comision_si_no_existe(
                 db=db,
-                usuario_id=usuario_comision.id,
+                usuario_id=usuario_com_srv.id,
                 venta_id=venta.id,
                 detalle_venta_id=det.id,
                 servicio_id=servicio.id,
                 producto_id=None,
-                valor_servicio=precio_total_item,
-                costo_servicio=round(monto_costo_unitario * cantidad_item, 2),
+                valor_servicio=neto_cobrado_srv,
+                costo_servicio=costo_total_srv,
                 utilidad=utilidad_total,
-                porcentaje=porcentaje,
+                porcentaje=srv_pct,
                 monto_comision=comision_monto,
                 estado=estado_comision,
             )
@@ -804,6 +839,16 @@ class VentaService:
 
                 # 6. Procesar detalles e inventario de forma atómica (vía helper compartido)
                 origen_det = "OPERARIO" if estado_venta == "Pendiente_Caja" else "VENTA"
+                subtotal_bruto_req = sum(
+                    VentaService._calcular_subtotal_neto_linea(it, float(it.cantidad))
+                    for it in venta_data.detalles
+                )
+                desc_req = float(venta_data.descuento or 0.0)
+                factor_desc_req = (
+                    round(max(0.0, subtotal_bruto_req - desc_req) / subtotal_bruto_req, 8)
+                    if (subtotal_bruto_req > 0 and desc_req > 0)
+                    else 1.0
+                )
                 for item in venta_data.detalles:
                     await VentaService._registrar_linea_venta(
                         db=db,
@@ -819,6 +864,7 @@ class VentaService:
                         responsable_usuario_id=usuario_id,
                         responsable_nombre=op_nombre,
                         solo_servicios_compartidos_caja=False,
+                        factor_descuento_orden=factor_desc_req,
                     )
 
                 # 7. Registrar pagos, cuentas por cobrar y movimientos contables/caja (TODO en la misma transacción)
@@ -1029,7 +1075,6 @@ class VentaService:
 
                 # Procesar productos/servicios adicionales agregados por Caja antes de validar pagos
                 items_agregados_caja = list(getattr(cobro_data, "detalles_adicionales", None) or [])
-                es_admin_cobro_flag = is_admin_role(admin_user)
                 for item_add in items_agregados_caja:
                     await VentaService._registrar_linea_venta(
                         db=db,
@@ -1044,7 +1089,7 @@ class VentaService:
                         origen_linea="CAJA",
                         responsable_usuario_id=admin_id,
                         responsable_nombre=admin_nombre,
-                        solo_servicios_compartidos_caja=not es_admin_cobro_flag,
+                        solo_servicios_compartidos_caja=False,
                     )
 
                 # Recalcular total definitivo con todas las líneas (originales del operario + agregadas en caja)
@@ -1053,6 +1098,11 @@ class VentaService:
                 subtotal_def = round(sum(float(d.subtotal or 0.0) for d in todos_detalles), 2)
                 desc_orden = round(float(venta.descuento or 0.0), 2)
                 total_orden = round(max(0.0, subtotal_def - desc_orden), 2)
+                factor_desc_orden = (
+                    round(total_orden / subtotal_def, 8)
+                    if (subtotal_def > 0 and desc_orden > 0)
+                    else 1.0
+                )
                 venta.subtotal = subtotal_def
                 venta.total = total_orden
 
@@ -1246,47 +1296,69 @@ class VentaService:
 
                 com_res = await db.execute(select(Comision).with_for_update().where(Comision.venta_id == venta.id))
                 for c in com_res.scalars().all():
+                    if factor_desc_orden < 0.999999 and c.estado in ("Pendiente_Caja", "Pendiente"):
+                        val_orig = float(c.valor_servicio or 0.0)
+                        costo_c = float(c.costo_servicio or 0.0)
+                        val_neto = round(val_orig * factor_desc_orden, 2)
+                        util_neta = round(max(0.0, val_neto - costo_c), 2)
+                        base_c = util_neta if costo_c > 0 else val_neto
+                        c.valor_servicio = val_neto
+                        c.utilidad = util_neta
+                        c.monto_comision = round(base_c * (float(c.porcentaje or 0.0) / 100.0), 2)
                     if c.estado == "Pendiente_Caja":
                         c.estado = "Pendiente"
 
-                # Asegurar comisión al operario creador únicamente sobre SUS ítems originales (origen_linea='OPERARIO')
-                op_user_res = await db.execute(select(Usuario).where(Usuario.id == venta.usuario_id))
-                op_user = op_user_res.scalars().first()
-                if op_user:
+                # Asegurar comisión individual únicamente sobre líneas de SERVICIO con origen_linea='OPERARIO'
+                # (nunca sobre productos físicos ni sobre artículos agregados por Caja)
+                usuarios_cache: Dict[int, Usuario] = {}
+                for d_op in todos_detalles:
+                    if (d_op.origen_linea or "OPERARIO") != "OPERARIO":
+                        continue
+                    if str(d_op.tipo_item or "").strip().lower() != "servicio":
+                        continue
+
+                    resp_op_id = int(d_op.responsable_usuario_id or venta.usuario_id)
+                    if resp_op_id not in usuarios_cache:
+                        u_r = await db.execute(select(Usuario).where(Usuario.id == resp_op_id))
+                        usuarios_cache[resp_op_id] = u_r.scalars().first()
+                    op_user = usuarios_cache.get(resp_op_id)
+                    if not op_user:
+                        continue
+
                     op_tipo_rem = str(op_user.tipo_remuneracion or "").strip().lower()
                     op_pct = float(op_user.porcentaje_comision or 0.0) if op_tipo_rem != "fija" else 0.0
                     op_es_porc = (op_tipo_rem in ("porcentual", "mixta") or (op_tipo_rem != "fija" and op_pct > 0))
-                    if op_es_porc and op_pct > 0 and op_tipo_rem != "fija":
-                        for d_op in todos_detalles:
-                            if (d_op.origen_linea or "OPERARIO") != "OPERARIO":
-                                continue
-                            genera_op = True
-                            if d_op.tipo_item == "Servicio":
-                                s_op_res = await db.execute(select(Servicio).where(Servicio.id == d_op.item_id))
-                                s_op = s_op_res.scalars().first()
-                                if s_op is not None and s_op.genera_comision is not None:
-                                    genera_op = bool(s_op.genera_comision)
-                            if not genera_op:
-                                continue
-                            valor_base = round(float(d_op.subtotal or (float(d_op.precio_vendido) * float(d_op.cantidad))), 2)
-                            costo_tot_op = round(float(d_op.costo_unitario or 0.0) * float(d_op.cantidad or 1.0), 2)
-                            utilidad_op = max(0.0, valor_base - costo_tot_op)
-                            base_calc = utilidad_op if utilidad_op > 0 else valor_base
-                            monto_com_op = round(base_calc * (op_pct / 100.0), 2)
-                            await VentaService._crear_comision_si_no_existe(
-                                db=db,
-                                usuario_id=op_user.id,
-                                venta_id=venta.id,
-                                detalle_venta_id=d_op.id,
-                                servicio_id=(d_op.item_id if d_op.tipo_item == "Servicio" else None),
-                                producto_id=(d_op.item_id if d_op.tipo_item == "Producto" else None),
-                                valor_servicio=valor_base,
-                                costo_servicio=costo_tot_op,
-                                utilidad=round(utilidad_op, 2),
-                                porcentaje=op_pct,
-                                monto_comision=monto_com_op,
-                                estado="Pendiente",
-                            )
+                    if not (op_es_porc and op_pct > 0 and op_tipo_rem != "fija"):
+                        continue
+
+                    genera_op = True
+                    s_op_res = await db.execute(select(Servicio).where(Servicio.id == d_op.item_id))
+                    s_op = s_op_res.scalars().first()
+                    if s_op is not None and s_op.genera_comision is not None:
+                        genera_op = bool(s_op.genera_comision)
+                    if not genera_op:
+                        continue
+
+                    sub_bruto = round(float(d_op.subtotal or (float(d_op.precio_vendido) * float(d_op.cantidad))), 2)
+                    val_neto = round(sub_bruto * factor_desc_orden, 2)
+                    costo_tot_op = round(float(d_op.costo_unitario or 0.0) * float(d_op.cantidad or 1.0), 2)
+                    utilidad_op = max(0.0, val_neto - costo_tot_op)
+                    base_calc = utilidad_op if costo_tot_op > 0 else val_neto
+                    monto_com_op = round(base_calc * (op_pct / 100.0), 2)
+                    await VentaService._crear_comision_si_no_existe(
+                        db=db,
+                        usuario_id=op_user.id,
+                        venta_id=venta.id,
+                        detalle_venta_id=d_op.id,
+                        servicio_id=d_op.item_id,
+                        producto_id=None,
+                        valor_servicio=val_neto,
+                        costo_servicio=costo_tot_op,
+                        utilidad=round(utilidad_op, 2),
+                        porcentaje=op_pct,
+                        monto_comision=monto_com_op,
+                        estado="Pendiente",
+                    )
 
                 cxp_res = await db.execute(select(CuentaPorPagar).with_for_update().where(CuentaPorPagar.venta_id == venta.id))
                 provs_activar = set()

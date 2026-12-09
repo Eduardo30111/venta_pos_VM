@@ -445,35 +445,119 @@ def _iniciar_flujo_principal_ejecutar(datos_usuario, usuario_actual):
     else:
         _abrir_dashboard_seguro()
 
-def mostrar_alerta_bonita(titulo, mensaje, tipo="error"):
+_LOGIN_EN_PROCESO = False
+_ALERTA_LOGIN_ACTIVA = None
+_LOGIN_AFTER_ID = None
+
+
+def _restaurar_estado_login():
+    global _LOGIN_EN_PROCESO
+    _LOGIN_EN_PROCESO = False
+    try:
+        if "btn_login" in globals() and btn_login.winfo_exists():
+            btn_login.config(state="normal")
+    except Exception:
+        pass
+
+
+def mostrar_alerta_bonita(titulo, mensaje, tipo="error", on_continue=None, auto_close_ms=None):
+    global _ALERTA_LOGIN_ACTIVA, _LOGIN_AFTER_ID
+    if _ALERTA_LOGIN_ACTIVA is not None:
+        try:
+            if _ALERTA_LOGIN_ACTIVA.winfo_exists():
+                _ALERTA_LOGIN_ACTIVA.deiconify()
+                _ALERTA_LOGIN_ACTIVA.lift()
+                _ALERTA_LOGIN_ACTIVA.focus_force()
+                return _ALERTA_LOGIN_ACTIVA
+        except Exception:
+            pass
+        _ALERTA_LOGIN_ACTIVA = None
+
     alerta = tk.Toplevel()
+    _ALERTA_LOGIN_ACTIVA = alerta
     session_mgr.registrar_ventana(alerta)
     alerta.title("Notificación")
     t_alert = aplicar_tema(alerta)
     calcular_geometria_segura(alerta, 420, 300, min_w=360, min_h=240)
     alerta.configure(bg=t_alert["bg_app"])
     alerta.resizable(False, False)
-    alerta.grab_set()
-    
+    try:
+        alerta.grab_set()
+    except Exception:
+        pass
+
     color_header = "#DC2626" if tipo == "error" else "#047857"
     icono = "❌" if tipo == "error" else "✅"
-    
+
     main_f = tk.Frame(alerta, bg=t_alert["bg_surface"], bd=1, relief="solid")
     main_f.pack(fill="both", expand=True, padx=15, pady=15)
-    
+
     header = tk.Frame(main_f, bg=color_header, height=75)
     header.pack(fill="x")
     header.pack_propagate(False)
     tk.Label(header, text=icono, font=(FONT_EMOJI, 26), bg=color_header, fg="#FFFFFF").pack(pady=(8, 2))
     tk.Label(header, text=titulo, font=(FONT_FAMILY, 12, "bold"), bg=color_header, fg="#FFFFFF").pack()
-    
+
     content = tk.Frame(main_f, bg=t_alert["bg_surface"])
     content.pack(fill="both", expand=True, pady=10, padx=15)
     tk.Label(content, text=mensaje, font=(FONT_FAMILY, 10), bg=t_alert["bg_surface"], fg=t_alert["text_primary"], justify="center", wraplength=340).pack(expand=True)
-    
+
+    ejecutado = [False]
+    btn_ok_ref = [None]
+
+    def _continuar_una_vez(_event=None):
+        global _ALERTA_LOGIN_ACTIVA, _LOGIN_AFTER_ID
+        if ejecutado[0]:
+            return "break"
+        ejecutado[0] = True
+        if _LOGIN_AFTER_ID is not None:
+            try:
+                ventana.after_cancel(_LOGIN_AFTER_ID)
+            except Exception:
+                pass
+            _LOGIN_AFTER_ID = None
+        if btn_ok_ref[0] is not None:
+            try:
+                btn_ok_ref[0].config(state="disabled")
+            except Exception:
+                pass
+        try:
+            if alerta.winfo_exists():
+                alerta.grab_release()
+                alerta.destroy()
+        except Exception:
+            pass
+        if _ALERTA_LOGIN_ACTIVA is alerta:
+            _ALERTA_LOGIN_ACTIVA = None
+        if callable(on_continue):
+            on_continue()
+        else:
+            _restaurar_estado_login()
+        return "break"
+
     btn_box = tk.Frame(main_f, bg=t_alert["bg_surface"])
     btn_box.pack(pady=10)
-    crear_boton(btn_box, text="CONTINUAR", bg_color=t_alert["accent"], fg_color="#FFFFFF", command=alerta.destroy).pack()
+    btn_ok = crear_boton(
+        btn_box,
+        text="OK" if tipo != "error" else "Entendido",
+        bg_color=t_alert["accent"],
+        fg_color="#FFFFFF",
+        command=_continuar_una_vez,
+    )
+    btn_ok.pack()
+    btn_ok_ref[0] = btn_ok
+
+    alerta.protocol("WM_DELETE_WINDOW", _continuar_una_vez)
+    alerta.bind("<Return>", _continuar_una_vez)
+    alerta.bind("<Escape>", _continuar_una_vez)
+    try:
+        btn_ok.focus_set()
+    except Exception:
+        pass
+
+    if auto_close_ms and int(auto_close_ms) > 0:
+        _LOGIN_AFTER_ID = ventana.after(int(auto_close_ms), _continuar_una_vez)
+    return alerta
 
 def abrir_configuracion_red():
     try:
@@ -484,15 +568,30 @@ def abrir_configuracion_red():
 
 
 def validar_usuario(event=None):
+    global _LOGIN_EN_PROCESO
+    if _LOGIN_EN_PROCESO:
+        return "break"
     usuario = usuario_var.get().strip()
     clave = pass_var.get().strip()
     
     if not usuario or not clave:
         messagebox.showwarning("Campos vacíos", "Por favor ingresa usuario y contraseña")
-        return
+        return "break"
+
+    _LOGIN_EN_PROCESO = True
+    try:
+        if "btn_login" in globals() and btn_login.winfo_exists():
+            btn_login.config(state="disabled")
+    except Exception:
+        pass
 
     # Usar la nueva API
-    success, message = api.login(usuario, clave)
+    try:
+        success, message = api.login(usuario, clave)
+    except Exception as e_log:
+        _restaurar_estado_login()
+        messagebox.showerror("Error", str(e_log))
+        return "break"
     
     if not success:
         # Modo Offline Fallback: Si el servidor central no responde o está en subproceso, autenticar contra SQLite local
@@ -520,15 +619,17 @@ def validar_usuario(event=None):
                     mostrar_alerta_bonita(
                         "¡Bienvenida! ✨ (Modo Local)",
                         f"Hola {usuario_actual}!\n\nAcceso local verificado como {datos_usuario['rol']}\nIniciando sistema...",
-                        "success"
+                        "success",
+                        on_continue=lambda du=datos_usuario, ua=usuario_actual: _iniciar_flujo_principal(du, ua),
+                        auto_close_ms=1400,
                     )
-                    ventana.after(1500, lambda: _iniciar_flujo_principal(datos_usuario, usuario_actual))
-                    return
+                    return "break"
             except Exception as e_off:
                 print(f"Aviso en login offline: {e_off}")
 
+        _restaurar_estado_login()
         messagebox.showerror("Error", message)
-        return
+        return "break"
 
     # Obtener datos del perfil
     resp = api.get("/auth/me")
@@ -540,12 +641,14 @@ def validar_usuario(event=None):
         mostrar_alerta_bonita(
             "¡Bienvenida! ✨",
             f"Hola {usuario_actual}!\n\nAcceso concedido como {datos_usuario['rol']}\nIniciando sistema...",
-            "success"
+            "success",
+            on_continue=lambda du=datos_usuario, ua=usuario_actual: _iniciar_flujo_principal(du, ua),
+            auto_close_ms=1400,
         )
-        
-        ventana.after(1500, lambda: _iniciar_flujo_principal(datos_usuario, usuario_actual))
     else:
+        _restaurar_estado_login()
         messagebox.showerror("Error", "No se pudo cargar el perfil del usuario")
+    return "break"
 
 def limpiar_campos(event=None):
     usuario_var.set("")
@@ -558,7 +661,7 @@ def limpiar_campos(event=None):
 
 ventana = tk.Tk()
 business_mgr.recargar()
-titulo_login = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.7)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.7)"
+titulo_login = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.8)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.8)"
 ventana.title(titulo_login)
 
 t = aplicar_tema(ventana)
@@ -829,7 +932,7 @@ def recargar_identidad_login():
     if not ventana.winfo_exists():
         return
     try:
-        nuevo_titulo = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.7)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.7)"
+        nuevo_titulo = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.8)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.8)"
         ventana.title(nuevo_titulo)
         _renderizar_panel_institucional()
         c_login = business_mgr.color_login or t["accent"]
@@ -858,6 +961,22 @@ entry_user.focus()
 
 def limpiar_para_nuevo_login():
     """Restaura los campos de login listos para la autenticación de un nuevo usuario in-process."""
+    global _ALERTA_LOGIN_ACTIVA, _LOGIN_AFTER_ID
+    if _LOGIN_AFTER_ID is not None:
+        try:
+            ventana.after_cancel(_LOGIN_AFTER_ID)
+        except Exception:
+            pass
+        _LOGIN_AFTER_ID = None
+    if _ALERTA_LOGIN_ACTIVA is not None:
+        try:
+            if _ALERTA_LOGIN_ACTIVA.winfo_exists():
+                _ALERTA_LOGIN_ACTIVA.grab_release()
+                _ALERTA_LOGIN_ACTIVA.destroy()
+        except Exception:
+            pass
+        _ALERTA_LOGIN_ACTIVA = None
+    _restaurar_estado_login()
     try:
         if 'entry_pass' in globals() and entry_pass.winfo_exists():
             entry_pass.delete(0, tk.END)
