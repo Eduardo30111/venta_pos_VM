@@ -37,6 +37,21 @@ class TrasladoFondoRequest(BaseModel):
 
 
 class AsignacionFondoRequest(BaseModel):
+    fondo_origen: Optional[str] = None
+    fondo_destino: Optional[str] = None
+    codigo_fondo: Optional[str] = None  # Alias compatible hacia atrás para fondo_destino
+    monto: float
+    motivo: str
+    concepto: Optional[str] = "Asignación entre fondos"
+    referencia: Optional[str] = ""
+    sesion_id: Optional[int] = None
+    terminal: Optional[str] = "CAJA-01"
+    fecha: Optional[str] = None
+    hora: Optional[str] = None
+    idempotency_key: Optional[str] = None
+
+
+class AporteCapitalRequest(BaseModel):
     codigo_fondo: str
     monto: float
     motivo: str
@@ -47,12 +62,37 @@ class AsignacionFondoRequest(BaseModel):
     idempotency_key: Optional[str] = None
 
 
+class LiquidacionDuenoRequest(BaseModel):
+    origen_fondo: str
+    monto: float
+    concepto: str
+    destinatario: Optional[str] = "Dueño"
+    motivo: Optional[str] = ""
+    referencia: Optional[str] = ""
+    sesion_id: Optional[int] = None
+    terminal: Optional[str] = "CAJA-01"
+    fecha: Optional[str] = None
+    hora: Optional[str] = None
+    idempotency_key: Optional[str] = None
+
+
+class AjusteConciliacionRequest(BaseModel):
+    codigo_fondo: str
+    direccion: str  # ENTRADA / SALIDA
+    monto: float
+    motivo: str
+    evidencia_referencia: str
+    idempotency_key: Optional[str] = None
+
+
 class CuentaBancariaCreateRequest(BaseModel):
     nombre: str
     entidad_bancaria: Optional[str] = ""
     numero_cuenta: Optional[str] = ""
     saldo_inicial: float = 0.0
     descripcion: Optional[str] = ""
+    fondo_origen: Optional[str] = None
+    origen_externo: bool = False
 
 
 class ReversoFondoRequest(BaseModel):
@@ -161,10 +201,13 @@ async def post_asignar_fondos(
     async with _FONDOS_LOCK:
         try:
             u_nom = _nombre_usuario(current_user)
+            dest = (req.fondo_destino or req.codigo_fondo or "").strip()
             res = await FondosService.asignar_fondos(
                 db=db,
-                codigo_fondo=req.codigo_fondo,
+                fondo_origen=req.fondo_origen,
+                fondo_destino=dest,
                 monto=req.monto,
+                concepto=req.concepto or "Asignación entre fondos",
                 motivo=req.motivo,
                 usuario=u_nom,
                 referencia=req.referencia or "",
@@ -182,6 +225,61 @@ async def post_asignar_fondos(
                     usuario_id=current_user.id,
                     usuario_nombre=u_nom,
                     valor_nuevo={
+                        "origen": res.get("fondo_origen"),
+                        "destino": res.get("fondo_destino"),
+                        "monto": res.get("monto"),
+                        "saldo_origen_anterior": res.get("saldo_origen_anterior"),
+                        "saldo_origen_posterior": res.get("saldo_origen_posterior"),
+                        "saldo_destino_anterior": res.get("saldo_destino_anterior"),
+                        "saldo_destino_posterior": res.get("saldo_destino_posterior"),
+                        "referencia": res.get("referencia"),
+                        "motivo": req.motivo,
+                    },
+                    auto_commit=False,
+                )
+            await db.commit()
+            return res
+        except HTTPException:
+            await db.rollback()
+            raise
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Asignación duplicada o conflicto de concurrencia.")
+        except Exception as e:
+            await db.rollback()
+            raise HTTPException(status_code=500, detail=f"Error asignando fondos: {e}")
+
+
+@router.post("/aporte-capital")
+async def post_aporte_capital_externo(
+    req: AporteCapitalRequest = Body(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    async with _FONDOS_LOCK:
+        try:
+            u_nom = _nombre_usuario(current_user)
+            res = await FondosService.registrar_aporte_capital_externo(
+                db=db,
+                codigo_fondo=req.codigo_fondo,
+                monto=req.monto,
+                motivo=req.motivo,
+                usuario=u_nom,
+                referencia=req.referencia or "",
+                sesion_id=req.sesion_id,
+                fecha_str=req.fecha,
+                hora_str=req.hora,
+                idempotency_key=req.idempotency_key,
+            )
+            if not res.get("repetido"):
+                await log_audit(
+                    db=db,
+                    modulo="FONDOS",
+                    accion="APORTE_CAPITAL_EXTERNO",
+                    entidad_id=res.get("movimiento_id"),
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_nom,
+                    valor_nuevo={
                         "fondo": res.get("fondo_codigo"),
                         "monto": res.get("monto"),
                         "saldo_anterior": res.get("saldo_anterior"),
@@ -195,9 +293,130 @@ async def post_asignar_fondos(
         except HTTPException:
             await db.rollback()
             raise
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Aporte duplicado o conflicto de concurrencia.")
         except Exception as e:
             await db.rollback()
-            raise HTTPException(status_code=500, detail=f"Error asignando fondos: {e}")
+            raise HTTPException(status_code=500, detail=f"Error registrando aporte de capital: {e}")
+
+
+@router.post("/liquidar-dueno")
+async def post_liquidar_dueno(
+    req: LiquidacionDuenoRequest = Body(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    async with _FONDOS_LOCK:
+        try:
+            u_nom = _nombre_usuario(current_user)
+            res = await FondosService.liquidar_al_dueno(
+                db=db,
+                origen_fondo=req.origen_fondo,
+                monto=req.monto,
+                concepto=req.concepto,
+                destinatario=req.destinatario or "Dueño",
+                motivo=req.motivo or "",
+                referencia=req.referencia or "",
+                usuario=u_nom,
+                autorizado_por=u_nom,
+                sesion_id=req.sesion_id,
+                terminal=req.terminal or "CAJA-01",
+                fecha_str=req.fecha,
+                hora_str=req.hora,
+                idempotency_key=req.idempotency_key,
+            )
+            if not res.get("repetido"):
+                await log_audit(
+                    db=db,
+                    modulo="FONDOS",
+                    accion="LIQUIDACION_DUENO",
+                    entidad_id=res.get("movimiento_id"),
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_nom,
+                    valor_nuevo={
+                        "origen_fondo": res.get("origen_fondo"),
+                        "destinatario": res.get("destinatario"),
+                        "monto": res.get("monto"),
+                        "saldo_anterior": res.get("saldo_anterior"),
+                        "saldo_posterior": res.get("saldo_posterior"),
+                        "referencia": res.get("referencia"),
+                        "concepto": req.concepto,
+                    },
+                    auto_commit=False,
+                )
+            await db.commit()
+            return res
+        except HTTPException:
+            await db.rollback()
+            raise
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Liquidación duplicada o conflicto de concurrencia.")
+        except Exception as e:
+            await db.rollback()
+            raise HTTPException(status_code=500, detail=f"Error registrando liquidación al dueño: {e}")
+
+
+@router.get("/conciliacion")
+async def get_conciliacion_fondos(
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    return await FondosService.auditar_conciliacion_fondos(db)
+
+
+@router.post("/conciliacion/corregir")
+async def post_corregir_conciliacion_fondos(
+    req: AjusteConciliacionRequest = Body(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(require_admin),
+) -> Dict[str, Any]:
+    async with _FONDOS_LOCK:
+        try:
+            u_nom = _nombre_usuario(current_user)
+            res = await FondosService.aplicar_ajuste_conciliacion(
+                db=db,
+                codigo_fondo=req.codigo_fondo,
+                direccion=req.direccion,
+                monto=req.monto,
+                motivo=req.motivo,
+                evidencia_referencia=req.evidencia_referencia,
+                usuario=u_nom,
+                autorizado_por=u_nom,
+                idempotency_key=req.idempotency_key,
+            )
+            if not res.get("repetido"):
+                await log_audit(
+                    db=db,
+                    modulo="FONDOS",
+                    accion="CONCILIACION_FONDOS",
+                    entidad_id=res.get("movimiento_id"),
+                    usuario_id=current_user.id,
+                    usuario_nombre=u_nom,
+                    valor_anterior={"saldo_anterior": res.get("saldo_anterior")},
+                    valor_nuevo={
+                        "fondo": res.get("fondo_codigo"),
+                        "direccion": res.get("direccion"),
+                        "monto": res.get("monto"),
+                        "saldo_posterior": res.get("saldo_posterior"),
+                        "evidencia": req.evidencia_referencia,
+                        "backup_path": res.get("backup_path"),
+                        "motivo": req.motivo,
+                    },
+                    auto_commit=False,
+                )
+            await db.commit()
+            return res
+        except HTTPException:
+            await db.rollback()
+            raise
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Ajuste de conciliación duplicado.")
+        except Exception as e:
+            await db.rollback()
+            raise HTTPException(status_code=500, detail=f"Error aplicando corrección de conciliación: {e}")
 
 
 @router.post("/cuentas-bancarias")
@@ -235,14 +454,26 @@ async def post_crear_cuenta_bancaria(
 
         u_nom = _nombre_usuario(current_user)
         if saldo_ini > 0:
-            await FondosService.asignar_fondos(
-                db=db,
-                codigo_fondo=codigo,
-                monto=saldo_ini,
-                motivo=f"Saldo inicial cuenta bancaria {nom}",
-                usuario=u_nom,
-                referencia=f"INI-{codigo}",
-            )
+            if req.fondo_origen and str(req.fondo_origen).strip():
+                await FondosService.asignar_fondos(
+                    db=db,
+                    fondo_origen=req.fondo_origen,
+                    fondo_destino=codigo,
+                    monto=saldo_ini,
+                    concepto=f"Apertura cuenta bancaria {nom}",
+                    motivo=f"Fondeo inicial de cuenta bancaria {nom}",
+                    usuario=u_nom,
+                    referencia=f"INI-{codigo}",
+                )
+            else:
+                await FondosService.registrar_aporte_capital_externo(
+                    db=db,
+                    codigo_fondo=codigo,
+                    monto=saldo_ini,
+                    motivo=f"Saldo inicial externo cuenta bancaria {nom}",
+                    usuario=u_nom,
+                    referencia=f"INI-{codigo}",
+                )
         await log_audit(
             db=db,
             modulo="FONDOS",

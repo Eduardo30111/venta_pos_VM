@@ -565,6 +565,17 @@ class SyncManager:
                 es_conf = resp.status_code in (400, 403, 404, 409, 422)
                 return False, f"Servidor rechazó asignación de fondos ({resp.status_code}): {resp.text}", es_conf
 
+            elif tipo == "LIQUIDAR_DUENO":
+                resp = api.post("/fondos/liquidar-dueno", json=payload, timeout=10.0)
+                if getattr(resp, "status_code", 0) == 401:
+                    return False, "Sesión de servidor expirada (401). Pendiente de re-autenticación.", False
+                if self._es_duplicado_idempotente(resp):
+                    return True, "", False
+                if getattr(resp, "is_network_error", False):
+                    return False, f"Fallo de conexión liquidando fondos al dueño: {resp.text}", False
+                es_conf = resp.status_code in (400, 403, 404, 409, 422)
+                return False, f"Servidor rechazó liquidación al dueño ({resp.status_code}): {resp.text}", es_conf
+
             elif tipo == "PAGAR_GASTO":
                 gid = payload.get("id_gasto")
                 resp = api.post(f"/gastos/{gid}/pagar", json=payload, timeout=10.0)

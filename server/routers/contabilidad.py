@@ -779,14 +779,14 @@ async def get_metricas_contables(
         ref_b = str(bmf.referencia_origen or "")
         if bmf.tipo in ("GASTO_PAGADO", "PAGO_PROVEEDOR", "EGRESO_PROVEEDOR", "PAGO_NOMINA", "COMPRA_INVENTARIO"):
             egresos_banco_mf += val_b
-        elif bmf.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO"):
+        elif bmf.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO", "APORTE_CAPITAL_EXTERNO", "REVERSO_LIQUIDACION_DUENO"):
             ingresos_banco_extra += val_b
-        elif bmf.tipo == "TRANSFERENCIA_INTERNA":
+        elif bmf.tipo in ("TRANSFERENCIA_INTERNA", "LIQUIDACION_DUENO"):
             salidas_internas_banco += abs(val_b)
         elif bmf.tipo == "DEVOLUCION_VENTA":
             if ref_b not in refs_anul_periodo:
                 devoluciones_banco_mf += val_b
-        elif bmf.tipo == "AJUSTE_AUTORIZADO":
+        elif bmf.tipo in ("AJUSTE_AUTORIZADO", "AJUSTE_CONCILIACION_ENTRADA", "AJUSTE_CONCILIACION_SALIDA"):
             if ref_b not in refs_edit_periodo:
                 ajustes_banco_mf += val_b
 
@@ -869,8 +869,109 @@ async def get_metricas_contables(
     }
 
     # 12. Disponibilidad real de los 3 fondos independientes (NO es utilidad neta contable)
-    from ..services.fondos_service import FondosService
+    from ..services.fondos_service import FondosService, FONDO_CAJA, FONDO_GANANCIAS
+    from ..models.caja import MovimientoFondo
+
     resumen_fondos = await FondosService.obtener_resumen_fondos(db)
+    res_mf_fnd = await db.execute(
+        select(MovimientoFondo)
+        .where(
+            MovimientoFondo.fecha >= f_ini,
+            MovimientoFondo.fecha <= f_fin,
+            MovimientoFondo.estado == "Aplicado",
+        )
+        .order_by(MovimientoFondo.id.desc())
+    )
+    dinero_trasladado_p = 0.0
+    dinero_asignado_p = 0.0
+    dinero_liq_bruto_p = 0.0
+    dinero_liq_rev_p = 0.0
+    liq_desde_caja = 0.0
+    liq_desde_ganancias = 0.0
+    liq_desde_bancos = 0.0
+    historico_liquidaciones_dueno: List[Dict[str, Any]] = []
+    historico_traslados_asignaciones: List[Dict[str, Any]] = []
+
+    for m_fnd in res_mf_fnd.scalars().all():
+        tm = str(m_fnd.tipo_movimiento or "").upper()
+        val_m = round(float(m_fnd.monto or 0.0), 2)
+        if tm == "TRASLADO_SALIDA":
+            dinero_trasladado_p = round(dinero_trasladado_p + val_m, 2)
+            historico_traslados_asignaciones.append({
+                "id": m_fnd.id,
+                "tipo": "TRASLADO",
+                "fecha": m_fnd.fecha,
+                "hora": m_fnd.hora,
+                "origen": m_fnd.fondo_codigo,
+                "destino": m_fnd.fondo_destino_codigo or "",
+                "valor": val_m,
+                "usuario": m_fnd.usuario,
+                "motivo": m_fnd.motivo or m_fnd.concepto,
+                "referencia": m_fnd.referencia_documento or "",
+            })
+        elif tm == "ASIGNACION_SALIDA":
+            dinero_asignado_p = round(dinero_asignado_p + val_m, 2)
+            historico_traslados_asignaciones.append({
+                "id": m_fnd.id,
+                "tipo": "ASIGNACION",
+                "fecha": m_fnd.fecha,
+                "hora": m_fnd.hora,
+                "origen": m_fnd.fondo_codigo,
+                "destino": m_fnd.fondo_destino_codigo or "",
+                "valor": val_m,
+                "usuario": m_fnd.usuario,
+                "motivo": m_fnd.motivo or m_fnd.concepto,
+                "referencia": m_fnd.referencia_documento or "",
+            })
+        elif tm == "LIQUIDACION_DUENO":
+            dinero_liq_bruto_p = round(dinero_liq_bruto_p + val_m, 2)
+            fc = str(m_fnd.fondo_codigo or "").upper()
+            if fc == FONDO_CAJA:
+                liq_desde_caja = round(liq_desde_caja + val_m, 2)
+            elif fc == FONDO_GANANCIAS:
+                liq_desde_ganancias = round(liq_desde_ganancias + val_m, 2)
+            else:
+                liq_desde_bancos = round(liq_desde_bancos + val_m, 2)
+            historico_liquidaciones_dueno.append({
+                "id": m_fnd.id,
+                "codigo_movimiento": m_fnd.codigo_movimiento,
+                "fecha": m_fnd.fecha,
+                "hora": m_fnd.hora,
+                "origen_fondo": m_fnd.fondo_codigo,
+                "valor": val_m,
+                "saldo_anterior": float(m_fnd.saldo_anterior or 0.0),
+                "saldo_posterior": float(m_fnd.saldo_posterior or 0.0),
+                "usuario": m_fnd.usuario,
+                "autorizado_por": m_fnd.autorizado_por or m_fnd.usuario,
+                "concepto": m_fnd.concepto,
+                "motivo": m_fnd.motivo or "",
+                "referencia": m_fnd.referencia_documento or "",
+            })
+        elif tm == "REVERSO_LIQUIDACION_DUENO":
+            dinero_liq_rev_p = round(dinero_liq_rev_p + val_m, 2)
+            fc = str(m_fnd.fondo_codigo or "").upper()
+            if fc == FONDO_CAJA:
+                liq_desde_caja = round(max(0.0, liq_desde_caja - val_m), 2)
+            elif fc == FONDO_GANANCIAS:
+                liq_desde_ganancias = round(max(0.0, liq_desde_ganancias - val_m), 2)
+            else:
+                liq_desde_bancos = round(max(0.0, liq_desde_bancos - val_m), 2)
+
+    dinero_liq_neto_p = round(max(0.0, dinero_liq_bruto_p - dinero_liq_rev_p), 2)
+    dinero_recibido_ventas_p = round(ventas_efectivo + ventas_transferencia + ingresos_abonos_cartera + abonos_transferencia, 2)
+
+    flujo_fondos_periodo = {
+        "dinero_recibido_ventas": dinero_recibido_ventas_p,
+        "dinero_trasladado_entre_fondos": dinero_trasladado_p,
+        "dinero_asignado_entre_fondos": dinero_asignado_p,
+        "dinero_liquidado_dueno": dinero_liq_neto_p,
+        "liquidado_desde_caja": liq_desde_caja,
+        "liquidado_desde_ganancias": liq_desde_ganancias,
+        "liquidado_desde_bancos": liq_desde_bancos,
+        "dinero_disponible_actual": resumen_fondos.get("total_fondos_disponibles", 0.0),
+        "historico_liquidaciones": historico_liquidaciones_dueno,
+        "historico_traslados": historico_traslados_asignaciones,
+    }
 
     return {
         "periodo": {"inicio": f_ini, "fin": f_fin},
@@ -879,6 +980,7 @@ async def get_metricas_contables(
         "conceptos_22": conceptos_22,
         "ventas_diarias": ventas_diarias,
         "disponibilidad_fondos": resumen_fondos,
+        "flujo_fondos_periodo": flujo_fondos_periodo,
         "analisis_negocio": {
             "dia_mejor": dia_mejor,
             "dia_peor": dia_peor,

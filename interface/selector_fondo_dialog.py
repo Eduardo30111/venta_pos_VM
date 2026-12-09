@@ -4,6 +4,8 @@ Conserva exactamente la identidad visual, tokens de color y tipografía nativa d
 """
 import tkinter as tk
 from tkinter import ttk
+import uuid
+from datetime import datetime
 try:
     from .notificaciones import messagebox, mostrar_error
 except ImportError:
@@ -20,7 +22,10 @@ try:
         obtener_saldos_fondos,
         trasladar_entre_fondos,
         asignar_fondos,
+        liquidar_al_dueno,
         crear_cuenta_bancaria,
+        obtener_conciliacion_fondos,
+        aplicar_correccion_conciliacion,
         nombre_legible_fondo,
     )
 except ImportError:
@@ -33,9 +38,29 @@ except ImportError:
         obtener_saldos_fondos,
         trasladar_entre_fondos,
         asignar_fondos,
+        liquidar_al_dueno,
         crear_cuenta_bancaria,
+        obtener_conciliacion_fondos,
+        aplicar_correccion_conciliacion,
         nombre_legible_fondo,
     )
+
+
+_DIALOGOS_FONDOS: Dict[str, Any] = {}
+
+
+def _traer_dialogo_existente(clave: str) -> bool:
+    win = _DIALOGOS_FONDOS.get(clave)
+    if win is not None:
+        try:
+            if win.winfo_exists():
+                win.lift()
+                win.focus_force()
+                return True
+        except Exception:
+            pass
+        _DIALOGOS_FONDOS.pop(clave, None)
+    return False
 
 
 def solicitar_origen_dinero(
@@ -359,6 +384,9 @@ def abrir_modal_traslado_fondos(
     on_success: Optional[Callable[[Dict[str, Any]], None]] = None,
 ):
     """Ventana modal para trasladar dinero entre Caja física, Fondo de ganancias operativas y Banco."""
+    if _traer_dialogo_existente("traslado"):
+        return
+
     saldos = obtener_saldos_fondos()
     fondos_list = saldos.get("fondos") or []
     mapa_f = {f"{f['nombre']} (Disp: ${float(f.get('saldo_actual', 0.0)):,.0f} COP)": f for f in fondos_list}
@@ -368,11 +396,14 @@ def abrir_modal_traslado_fondos(
         return
 
     dlg = tk.Toplevel(parent)
+    _DIALOGOS_FONDOS["traslado"] = dlg
     dlg.title("⇄ Traslado entre Fondos")
     tokens = aplicar_tema(dlg)
-    calcular_geometria_segura(dlg, 520, 440, min_w=460, min_h=400, modal_padre=parent)
+    calcular_geometria_segura(dlg, 540, 480, min_w=480, min_h=430, modal_padre=parent)
     dlg.transient(parent)
     dlg.grab_set()
+
+    idem_op = f"TR-FND-{uuid.uuid4().hex[:12].upper()}"
 
     footer = tk.Frame(dlg, bg=tokens.get("bg_surface", "#FFFFFF"), pady=12, padx=18)
     footer.pack(side="bottom", fill="x")
@@ -390,7 +421,7 @@ def abrir_modal_traslado_fondos(
     ).pack(anchor="w")
     tk.Label(
         body,
-        text="Un traslado mueve liquidez real entre fondos SIN crear ingresos ni gastos contables.",
+        text="Descuenta del fondo de origen y acredita el mismo importe en el destino sin crear dinero nuevo.",
         font=(FONT_FAMILY, 8),
         bg=tokens.get("bg_app", "#F8FAFC"),
         fg=tokens.get("text_muted", "#64748B"),
@@ -398,15 +429,38 @@ def abrir_modal_traslado_fondos(
 
     tk.Label(body, text="Fondo de Origen (sale el dinero):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     orig_var = tk.StringVar(value=labels_f[0])
-    ttk.Combobox(body, textvariable=orig_var, values=labels_f, state="readonly", width=55).pack(fill="x", pady=(2, 8))
+    cb_o = ttk.Combobox(body, textvariable=orig_var, values=labels_f, state="readonly", width=55)
+    cb_o.pack(fill="x", pady=(2, 8))
 
     tk.Label(body, text="Fondo de Destino (entra el dinero):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     dest_var = tk.StringVar(value=labels_f[1])
-    ttk.Combobox(body, textvariable=dest_var, values=labels_f, state="readonly", width=55).pack(fill="x", pady=(2, 8))
+    cb_d = ttk.Combobox(body, textvariable=dest_var, values=labels_f, state="readonly", width=55)
+    cb_d.pack(fill="x", pady=(2, 8))
+
+    lbl_prev = tk.Label(body, text="", font=(FONT_FAMILY, 8, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("info", "#0369A1"), justify="left", wraplength=480)
+
+    def _refrescar_prev(*_a):
+        f_o = mapa_f.get(orig_var.get())
+        f_d = mapa_f.get(dest_var.get())
+        try:
+            mv = float(e_monto.get_value() or 0)
+        except Exception:
+            mv = 0.0
+        if f_o and f_d:
+            so = float(f_o.get("saldo_actual", 0.0) or 0.0)
+            sd = float(f_d.get("saldo_actual", 0.0) or 0.0)
+            lbl_prev.config(
+                text=f"{f_o['nombre']}: ${so:,.0f} → ${(so - mv):,.0f}   |   {f_d['nombre']}: ${sd:,.0f} → ${(sd + mv):,.0f}",
+                fg=tokens.get("danger", "#DC2626") if (mv > so + 0.005 or f_o["codigo"] == f_d["codigo"]) else tokens.get("success", "#047857"),
+            )
 
     tk.Label(body, text="Valor a trasladar (COP):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
-    e_monto = CurrencyEntry(body)
-    e_monto.pack(fill="x", pady=(2, 8))
+    e_monto = CurrencyEntry(body, on_change=lambda _v: _refrescar_prev())
+    e_monto.pack(fill="x", pady=(2, 6))
+    lbl_prev.pack(anchor="w", pady=(0, 6))
+
+    cb_o.bind("<<ComboboxSelected>>", _refrescar_prev)
+    cb_d.bind("<<ComboboxSelected>>", _refrescar_prev)
 
     tk.Label(body, text="Concepto / Motivo obligatorio:", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     mot_var = tk.StringVar(value="Traslado operativo entre fondos")
@@ -415,6 +469,10 @@ def abrir_modal_traslado_fondos(
     tk.Label(body, text="Referencia (opcional):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     ref_var = tk.StringVar(value="")
     tk.Entry(body, textvariable=ref_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 6))
+
+    def _cerrar():
+        _DIALOGOS_FONDOS.pop("traslado", None)
+        dlg.destroy()
 
     def _ejecutar():
         f_o = mapa_f.get(orig_var.get())
@@ -443,12 +501,13 @@ def abrir_modal_traslado_fondos(
         if not messagebox.askyesno(
             "Confirmar Traslado",
             f"¿Confirmar traslado de ${monto_v:,.0f} COP?\n\n"
-            f"• Sale de: {f_o['nombre']}\n"
-            f"• Entra a: {f_d['nombre']}\n"
+            f"• Sale de: {f_o['nombre']} (Nuevo saldo: ${(sal_o - monto_v):,.0f} COP)\n"
+            f"• Entra a: {f_d['nombre']} (Nuevo saldo: ${(float(f_d.get('saldo_actual', 0.0)) + monto_v):,.0f} COP)\n"
             f"• Motivo: {mot}",
             parent=dlg,
         ):
             return
+        btn_ok.config(state="disabled")
         try:
             res = trasladar_entre_fondos(
                 fondo_origen=f_o["codigo"],
@@ -458,20 +517,28 @@ def abrir_modal_traslado_fondos(
                 motivo=mot,
                 referencia=ref_var.get().strip(),
                 usuario=usuario,
+                idempotency_key=idem_op,
             )
             messagebox.showinfo(
                 "Traslado Registrado",
-                f"✅ Traslado de ${monto_v:,.0f} COP registrado correctamente.\nReferencia: {res.get('referencia', '')}",
+                f"✅ Traslado de ${monto_v:,.0f} COP registrado correctamente.\n"
+                f"• Origen ({f_o['nombre']}): ${float(res.get('saldo_origen_anterior', sal_o)):,.0f} → ${float(res.get('saldo_origen_posterior', sal_o - monto_v)):,.0f} COP\n"
+                f"• Destino ({f_d['nombre']}): ${float(res.get('saldo_destino_anterior', f_d.get('saldo_actual', 0.0))):,.0f} → ${float(res.get('saldo_destino_posterior', 0.0)):,.0f} COP\n"
+                f"Referencia: {res.get('referencia', '')}",
                 parent=dlg,
             )
-            dlg.destroy()
+            _cerrar()
             if on_success:
                 on_success(res)
         except Exception as exc:
+            btn_ok.config(state="normal")
             messagebox.showerror("Error en Traslado", str(exc), parent=dlg)
 
-    crear_boton(footer, "Cancelar", dlg.destroy, tipo="secondary").pack(side="right", padx=(8, 0))
-    crear_boton(footer, "✅ Confirmar Traslado", _ejecutar, tipo="success").pack(side="right")
+    dlg.protocol("WM_DELETE_WINDOW", _cerrar)
+    crear_boton(footer, "Cancelar", _cerrar, tipo="secondary").pack(side="right", padx=(8, 0))
+    btn_ok = crear_boton(footer, "✅ Confirmar Traslado", _ejecutar, tipo="success")
+    btn_ok.pack(side="right")
+    _refrescar_prev()
 
 
 def abrir_modal_asignar_fondo(
@@ -479,61 +546,170 @@ def abrir_modal_asignar_fondo(
     usuario: str = "Administrador",
     on_success: Optional[Callable[[Dict[str, Any]], None]] = None,
 ):
-    """Modal administrativo para asignar saldo inicial / aporte a un fondo o crear una cuenta bancaria."""
+    """
+    Modal administrativo para asignar dinero DESDE una cuenta origen HACIA una cuenta destino
+    (sin duplicar saldos) o crear una nueva cuenta bancaria.
+    """
+    if _traer_dialogo_existente("asignar"):
+        return
+
     saldos = obtener_saldos_fondos()
     fondos_list = saldos.get("fondos") or []
-    mapa_f = {f"{f['nombre']} (Actual: ${float(f.get('saldo_actual', 0.0)):,.0f} COP)": f for f in fondos_list}
+    mapa_f = {f"{f['nombre']} (Disp: ${float(f.get('saldo_actual', 0.0)):,.0f} COP)": f for f in fondos_list}
     labels_f = list(mapa_f.keys())
 
     dlg = tk.Toplevel(parent)
-    dlg.title("➕ Asignar Fondos / Cuentas Bancarias")
+    _DIALOGOS_FONDOS["asignar"] = dlg
+    dlg.title("➕ Asignar Fondos (Origen → Destino) / Cuentas Bancarias")
     tokens = aplicar_tema(dlg)
-    calcular_geometria_segura(dlg, 520, 440, min_w=460, min_h=390, modal_padre=parent)
+    calcular_geometria_segura(dlg, 560, 520, min_w=500, min_h=460, modal_padre=parent)
     dlg.transient(parent)
     dlg.grab_set()
+
+    idem_asig = f"ASIG-FND-{uuid.uuid4().hex[:12].upper()}"
+
+    def _cerrar():
+        _DIALOGOS_FONDOS.pop("asignar", None)
+        dlg.destroy()
+
+    dlg.protocol("WM_DELETE_WINDOW", _cerrar)
 
     nb = ttk.Notebook(dlg)
     nb.pack(fill="both", expand=True, padx=12, pady=10)
 
-    # Pestaña 1: Asignar saldo explícito a un fondo
+    # Pestaña 1: Asignar dinero entre fondos (SIEMPRE origen -> destino)
     tab1 = tk.Frame(nb, bg=tokens.get("bg_app", "#F8FAFC"), padx=14, pady=12)
-    nb.add(tab1, text="💰 Asignar Dinero a Fondo")
+    nb.add(tab1, text="💰 Asignar entre Fondos")
 
-    tk.Label(tab1, text="Fondo destino:", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
-    f_var = tk.StringVar(value=labels_f[1] if len(labels_f) > 1 else (labels_f[0] if labels_f else ""))
-    ttk.Combobox(tab1, textvariable=f_var, values=labels_f, state="readonly", width=52).pack(fill="x", pady=(2, 8))
+    tk.Label(
+        tab1,
+        text="Toda asignación descuenta el valor de la cuenta de origen antes de acreditarlo en el destino.",
+        font=(FONT_FAMILY, 8, "italic"),
+        bg=tokens.get("bg_app", "#F8FAFC"),
+        fg=tokens.get("text_muted", "#64748B"),
+        wraplength=500,
+        justify="left",
+    ).pack(anchor="w", pady=(0, 8))
+
+    idx_orig_def = 0
+    for idx_i, f_i in enumerate(fondos_list):
+        if float(f_i.get("saldo_actual", 0.0) or 0.0) > 0:
+            idx_orig_def = idx_i
+            break
+    idx_dest_def = 1 if len(labels_f) > 1 and idx_orig_def != 1 else 0
+
+    tk.Label(tab1, text="Cuenta de origen (de dónde sale el dinero):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    orig_var = tk.StringVar(value=labels_f[idx_orig_def] if labels_f else "")
+    cb_orig = ttk.Combobox(tab1, textvariable=orig_var, values=labels_f, state="readonly", width=54)
+    cb_orig.pack(fill="x", pady=(2, 8))
+
+    tk.Label(tab1, text="Cuenta de destino (a dónde se asigna):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    dest_var = tk.StringVar(value=labels_f[idx_dest_def] if labels_f else "")
+    cb_dest = ttk.Combobox(tab1, textvariable=dest_var, values=labels_f, state="readonly", width=54)
+    cb_dest.pack(fill="x", pady=(2, 8))
+
+    lbl_prev_asig = tk.Label(tab1, text="", font=(FONT_FAMILY, 8, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("info", "#0369A1"), wraplength=500, justify="left")
+
+    def _refrescar_asig(*_a):
+        f_o = mapa_f.get(orig_var.get())
+        f_d = mapa_f.get(dest_var.get())
+        try:
+            mv = float(e_val.get_value() or 0)
+        except Exception:
+            mv = 0.0
+        if f_o and f_d:
+            so = float(f_o.get("saldo_actual", 0.0) or 0.0)
+            sd = float(f_d.get("saldo_actual", 0.0) or 0.0)
+            tot = float(saldos.get("total_fondos_disponibles", 0.0) or 0.0)
+            lbl_prev_asig.config(
+                text=(
+                    f"• Sale de {f_o['nombre']}: ${so:,.0f} → ${(so - mv):,.0f} COP\n"
+                    f"• Entra a {f_d['nombre']}: ${sd:,.0f} → ${(sd + mv):,.0f} COP   |   Total negocio: ${tot:,.0f} COP (invariante)"
+                ),
+                fg=tokens.get("danger", "#DC2626") if (mv > so + 0.005 or f_o["codigo"] == f_d["codigo"]) else tokens.get("success", "#047857"),
+            )
 
     tk.Label(tab1, text="Valor a asignar (COP):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
-    e_val = CurrencyEntry(tab1)
-    e_val.pack(fill="x", pady=(2, 8))
+    e_val = CurrencyEntry(tab1, on_change=lambda _v: _refrescar_asig())
+    e_val.pack(fill="x", pady=(2, 6))
+    lbl_prev_asig.pack(anchor="w", pady=(0, 8))
 
-    tk.Label(tab1, text="Motivo / Origen del dinero (obligatorio):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
-    m_var = tk.StringVar(value="Reserva inicial de fondo operativo")
+    cb_orig.bind("<<ComboboxSelected>>", _refrescar_asig)
+    cb_dest.bind("<<ComboboxSelected>>", _refrescar_asig)
+
+    tk.Label(tab1, text="Concepto / Motivo obligatorio:", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    m_var = tk.StringVar(value="Asignación operativa desde caja")
     tk.Entry(tab1, textvariable=m_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 8))
 
     tk.Label(tab1, text="Referencia (opcional):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     r_var = tk.StringVar(value="")
-    tk.Entry(tab1, textvariable=r_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 12))
+    tk.Entry(tab1, textvariable=r_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 10))
 
     def _guardar_asig():
-        f_obj = mapa_f.get(f_var.get())
-        if not f_obj:
+        f_o = mapa_f.get(orig_var.get())
+        f_d = mapa_f.get(dest_var.get())
+        if not f_o or not f_d:
+            return
+        if f_o["codigo"] == f_d["codigo"]:
+            messagebox.showwarning("Operación Inválida", "La cuenta de origen y la cuenta de destino deben ser diferentes.", parent=dlg)
             return
         val = float(e_val.get_value() or 0)
         mot = m_var.get().strip()
-        if val <= 0 or len(mot) < 3:
-            messagebox.showwarning("Datos Incompletos", "Ingrese un valor mayor a $0 y un motivo válido.", parent=dlg)
+        if val <= 0:
+            messagebox.showwarning("Valor Inválido", "Ingrese un valor mayor a $0.", parent=dlg)
             return
+        sal_o = float(f_o.get("saldo_actual", 0.0) or 0.0)
+        if sal_o + 0.005 < val:
+            messagebox.showerror(
+                "Dinero Insuficiente en Origen",
+                f"No hay dinero suficiente en {f_o['nombre']}.\n"
+                f"• Disponible en origen: ${sal_o:,.0f} COP\n"
+                f"• Solicitado: ${val:,.0f} COP",
+                parent=dlg,
+            )
+            return
+        if len(mot) < 3:
+            messagebox.showwarning("Motivo Requerido", "Ingrese un concepto o motivo válido (mínimo 3 caracteres).", parent=dlg)
+            return
+        if not messagebox.askyesno(
+            "Confirmar Asignación",
+            f"¿Confirmar asignación de ${val:,.0f} COP?\n\n"
+            f"• Sale de: {f_o['nombre']} (${sal_o:,.0f} → ${(sal_o - val):,.0f} COP)\n"
+            f"• Entra a: {f_d['nombre']} (${float(f_d.get('saldo_actual', 0.0)):,.0f} → ${(float(f_d.get('saldo_actual', 0.0)) + val):,.0f} COP)\n"
+            f"• Motivo: {mot}",
+            parent=dlg,
+        ):
+            return
+
+        btn_guardar_asig.config(state="disabled")
         try:
-            res = asignar_fondos(f_obj["codigo"], val, mot, referencia=r_var.get().strip(), usuario=usuario)
-            messagebox.showinfo("Asignación Exitosa", f"✅ Se asignaron ${val:,.0f} COP a {f_obj['nombre']}.", parent=dlg)
-            dlg.destroy()
+            res = asignar_fondos(
+                fondo_origen=f_o["codigo"],
+                fondo_destino=f_d["codigo"],
+                monto=val,
+                motivo=mot,
+                referencia=r_var.get().strip(),
+                usuario=usuario,
+                idempotency_key=idem_asig,
+            )
+            messagebox.showinfo(
+                "Asignación Exitosa",
+                f"✅ Se asignaron ${val:,.0f} COP correctamente sin duplicar saldos.\n"
+                f"• Origen ({f_o['nombre']}): ${float(res.get('saldo_origen_posterior', sal_o - val)):,.0f} COP\n"
+                f"• Destino ({f_d['nombre']}): ${float(res.get('saldo_destino_posterior', 0.0)):,.0f} COP\n"
+                f"• Referencia: {res.get('referencia', '')}",
+                parent=dlg,
+            )
+            _cerrar()
             if on_success:
                 on_success(res)
         except Exception as exc:
-            messagebox.showerror("Error", str(exc), parent=dlg)
+            btn_guardar_asig.config(state="normal")
+            messagebox.showerror("Error en Asignación", str(exc), parent=dlg)
 
-    crear_boton(tab1, "✅ Guardar Asignación", _guardar_asig, tipo="success").pack(anchor="e", pady=(6, 0))
+    btn_guardar_asig = crear_boton(tab1, "✅ Confirmar Asignación", _guardar_asig, tipo="success")
+    btn_guardar_asig.pack(anchor="e", pady=(4, 0))
+    _refrescar_asig()
 
     # Pestaña 2: Nueva Cuenta Bancaria
     tab2 = tk.Frame(nb, bg=tokens.get("bg_app", "#F8FAFC"), padx=14, pady=12)
@@ -551,22 +727,400 @@ def abrir_modal_asignar_fondo(
     num_var = tk.StringVar(value="")
     tk.Entry(tab2, textvariable=num_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 8))
 
-    tk.Label(tab2, text="Saldo inicial (COP):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    tk.Label(tab2, text="Saldo inicial a trasladar a la nueva cuenta (COP):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
     e_si = CurrencyEntry(tab2)
-    e_si.pack(fill="x", pady=(2, 12))
+    e_si.pack(fill="x", pady=(2, 8))
+
+    tk.Label(tab2, text="Origen del saldo inicial (si es > $0):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    ext_lbl = "Saldo externo preexistente en el banco (Capital externo)"
+    opc_banco_ini = labels_f + [ext_lbl]
+    orig_banco_var = tk.StringVar(value=labels_f[0] if labels_f else ext_lbl)
+    ttk.Combobox(tab2, textvariable=orig_banco_var, values=opc_banco_ini, state="readonly", width=54).pack(fill="x", pady=(2, 12))
 
     def _crear_banco():
         nom = nb_var.get().strip()
         if len(nom) < 2:
             messagebox.showwarning("Nombre Requerido", "Ingrese el nombre de la cuenta bancaria.", parent=dlg)
             return
+        si_v = float(e_si.get_value() or 0)
+        sel_b = orig_banco_var.get()
+        f_orig_b = None
+        es_ext = False
+        if si_v > 0:
+            if sel_b == ext_lbl:
+                es_ext = True
+            else:
+                obj_b = mapa_f.get(sel_b)
+                if obj_b:
+                    f_orig_b = obj_b["codigo"]
+        btn_crear_b.config(state="disabled")
         try:
-            res = crear_cuenta_bancaria(nom, ent_var.get().strip(), num_var.get().strip(), float(e_si.get_value() or 0))
+            res = crear_cuenta_bancaria(
+                nom,
+                ent_var.get().strip(),
+                num_var.get().strip(),
+                si_v,
+                fondo_origen=f_orig_b,
+                origen_externo=es_ext,
+            )
             messagebox.showinfo("Cuenta Creada", f"✅ Cuenta bancaria '{nom}' creada correctamente.", parent=dlg)
-            dlg.destroy()
+            _cerrar()
             if on_success:
                 on_success(res)
         except Exception as exc:
+            btn_crear_b.config(state="normal")
             messagebox.showerror("Error", str(exc), parent=dlg)
 
-    crear_boton(tab2, "✅ Crear Cuenta Bancaria", _crear_banco, tipo="primary").pack(anchor="e", pady=(6, 0))
+    btn_crear_b = crear_boton(tab2, "✅ Crear Cuenta Bancaria", _crear_banco, tipo="primary")
+    btn_crear_b.pack(anchor="e", pady=(6, 0))
+
+
+def abrir_modal_liquidar_dueno(
+    parent: tk.Misc,
+    fondo_inicial: str = FONDO_GANANCIAS,
+    usuario: str = "Administrador",
+    on_success: Optional[Callable[[Dict[str, Any]], None]] = None,
+):
+    """
+    Modal de LIQUIDACIÓN AL DUEÑO desde Fondo de Ganancias Operativas, Caja física o Bancos.
+    Descuenta del fondo seleccionado y reduce el total disponible del negocio (salida definitiva
+    al propietario), conservando el registro histórico fuera de los gastos operativos del P&G.
+    """
+    if _traer_dialogo_existente("liquidar_dueno"):
+        return
+
+    saldos = obtener_saldos_fondos()
+    fondos_list = saldos.get("fondos") or []
+    mapa_f = {f"{f['nombre']} (Disp: ${float(f.get('saldo_actual', 0.0)):,.0f} COP)": f for f in fondos_list}
+    labels_f = list(mapa_f.keys())
+    if not labels_f:
+        messagebox.showerror("Fondos", "No se encontraron fuentes de dinero disponibles.", parent=parent)
+        return
+
+    cod_ini = str(fondo_inicial or FONDO_GANANCIAS).strip().upper()
+    lbl_ini = next((lbl for lbl, obj in mapa_f.items() if obj.get("codigo") == cod_ini), labels_f[0])
+
+    dlg = tk.Toplevel(parent)
+    _DIALOGOS_FONDOS["liquidar_dueno"] = dlg
+    dlg.title("💸 Liquidación Definitiva al Dueño")
+    tokens = aplicar_tema(dlg)
+    calcular_geometria_segura(dlg, 560, 560, min_w=500, min_h=500, modal_padre=parent)
+    dlg.transient(parent)
+    dlg.grab_set()
+
+    idem_op = f"LIQ-D-{uuid.uuid4().hex[:12].upper()}"
+    ahora_txt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _cerrar():
+        _DIALOGOS_FONDOS.pop("liquidar_dueno", None)
+        dlg.destroy()
+
+    dlg.protocol("WM_DELETE_WINDOW", _cerrar)
+
+    footer = tk.Frame(dlg, bg=tokens.get("bg_surface", "#FFFFFF"), pady=12, padx=18)
+    footer.pack(side="bottom", fill="x")
+    tk.Frame(dlg, height=1, bg=tokens.get("border_main", "#CBD5E1")).pack(side="bottom", fill="x")
+
+    body = tk.Frame(dlg, bg=tokens.get("bg_app", "#F8FAFC"), padx=18, pady=14)
+    body.pack(fill="both", expand=True)
+
+    tk.Label(
+        body,
+        text="💸 Liquidar Dinero al Dueño",
+        font=(FONT_FAMILY, 13, "bold"),
+        bg=tokens.get("bg_app", "#F8FAFC"),
+        fg="#6D28D9",
+    ).pack(anchor="w")
+    tk.Label(
+        body,
+        text="Entrega definitiva al propietario: sale del dinero disponible del negocio sin distorsionar gastos operativos.",
+        font=(FONT_FAMILY, 8),
+        bg=tokens.get("bg_app", "#F8FAFC"),
+        fg=tokens.get("text_muted", "#64748B"),
+        wraplength=500,
+        justify="left",
+    ).pack(anchor="w", pady=(2, 10))
+
+    meta_box = tk.Frame(body, bg=tokens.get("bg_card", "#FFFFFF"), highlightbackground=tokens.get("border_main", "#CBD5E1"), highlightthickness=1, padx=10, pady=6)
+    meta_box.pack(fill="x", pady=(0, 10))
+    tk.Label(
+        meta_box,
+        text=f"📅 Fecha/Hora: {ahora_txt}   |   👤 Usuario: {usuario}   |   🎯 Destinatario: Dueño",
+        font=(FONT_FAMILY, 8, "bold"),
+        bg=tokens.get("bg_card", "#FFFFFF"),
+        fg=tokens.get("text_main", "#0F172A"),
+    ).pack(anchor="w")
+
+    tk.Label(body, text="Origen del dinero (¿de dónde sale la liquidación?):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    orig_var = tk.StringVar(value=lbl_ini)
+    cb_orig = ttk.Combobox(body, textvariable=orig_var, values=labels_f, state="readonly", width=55)
+    cb_orig.pack(fill="x", pady=(2, 8))
+
+    lbl_prev_liq = tk.Label(body, text="", font=(FONT_FAMILY, 8, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), wraplength=500, justify="left")
+
+    def _refrescar_liq(*_a):
+        f_o = mapa_f.get(orig_var.get())
+        try:
+            mv = float(e_monto.get_value() or 0)
+        except Exception:
+            mv = 0.0
+        if f_o:
+            so = float(f_o.get("saldo_actual", 0.0) or 0.0)
+            tot = float(saldos.get("total_fondos_disponibles", 0.0) or 0.0)
+            if mv > so + 0.005:
+                lbl_prev_liq.config(
+                    text=f"⛔ Saldo insuficiente en {f_o['nombre']}. Disponible: ${so:,.0f} COP | Solicitado: ${mv:,.0f} COP.",
+                    fg=tokens.get("danger", "#DC2626"),
+                )
+            else:
+                lbl_prev_liq.config(
+                    text=(
+                        f"• {f_o['nombre']}: ${so:,.0f} → ${(so - mv):,.0f} COP (los demás fondos NO cambian)\n"
+                        f"• Total disponible del negocio: ${tot:,.0f} → ${(tot - mv):,.0f} COP"
+                    ),
+                    fg=tokens.get("success", "#047857"),
+                )
+
+    tk.Label(body, text="Valor a liquidar al dueño (COP):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    e_monto = CurrencyEntry(body, on_change=lambda _v: _refrescar_liq())
+    e_monto.pack(fill="x", pady=(2, 6))
+    lbl_prev_liq.pack(anchor="w", pady=(0, 8))
+    cb_orig.bind("<<ComboboxSelected>>", _refrescar_liq)
+
+    tk.Label(body, text="Destinatario:", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    dest_var = tk.StringVar(value="Dueño / Propietario")
+    tk.Entry(body, textvariable=dest_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 8))
+
+    tk.Label(body, text="Concepto / Descripción obligatoria:", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    conc_var = tk.StringVar(value="Entrega de utilidades al dueño")
+    tk.Entry(body, textvariable=conc_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 8))
+
+    tk.Label(body, text="Referencia / Comprobante (opcional):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    ref_var = tk.StringVar(value="")
+    tk.Entry(body, textvariable=ref_var, font=(FONT_FAMILY, 9)).pack(fill="x", pady=(2, 6))
+
+    def _ejecutar_liq():
+        f_o = mapa_f.get(orig_var.get())
+        if not f_o:
+            return
+        monto_v = float(e_monto.get_value() or 0)
+        if monto_v <= 0:
+            messagebox.showwarning("Valor Inválido", "Ingrese un valor a liquidar mayor a $0.", parent=dlg)
+            return
+        sal_o = float(f_o.get("saldo_actual", 0.0) or 0.0)
+        if sal_o + 0.005 < monto_v:
+            messagebox.showerror(
+                "Saldo Insuficiente",
+                f"No hay dinero suficiente en {f_o['nombre']}.\nDisponible: ${sal_o:,.0f} COP | Solicitado: ${monto_v:,.0f} COP.",
+                parent=dlg,
+            )
+            return
+        conc = conc_var.get().strip()
+        if len(conc) < 3:
+            messagebox.showwarning("Concepto Requerido", "Ingrese un concepto o descripción para la liquidación.", parent=dlg)
+            return
+        dest_txt = dest_var.get().strip() or "Dueño"
+        tot = float(saldos.get("total_fondos_disponibles", 0.0) or 0.0)
+        if not messagebox.askyesno(
+            "Confirmar Liquidación al Dueño",
+            f"¿Confirmar entrega definitiva de ${monto_v:,.0f} COP?\n\n"
+            f"• Sale de: {f_o['nombre']} (${sal_o:,.0f} → ${(sal_o - monto_v):,.0f} COP)\n"
+            f"• Destinatario: {dest_txt}\n"
+            f"• Nuevo total disponible del negocio: ${(tot - monto_v):,.0f} COP\n"
+            f"• Concepto: {conc}\n\n"
+            "El dinero saldrá del saldo disponible y quedará auditado en los informes históricos.",
+            parent=dlg,
+        ):
+            return
+
+        btn_liq.config(state="disabled")
+        try:
+            res = liquidar_al_dueno(
+                origen_fondo=f_o["codigo"],
+                monto=monto_v,
+                concepto=conc,
+                destinatario=dest_txt,
+                motivo=conc,
+                referencia=ref_var.get().strip(),
+                usuario=usuario,
+                idempotency_key=idem_op,
+            )
+            messagebox.showinfo(
+                "Liquidación Registrada",
+                f"✅ Liquidación al dueño por ${monto_v:,.0f} COP registrada correctamente.\n"
+                f"• Fondo descontado: {f_o['nombre']} (Saldo nuevo: ${float(res.get('saldo_posterior', sal_o - monto_v)):,.0f} COP)\n"
+                f"• Referencia: {res.get('referencia', '')}",
+                parent=dlg,
+            )
+            _cerrar()
+            if on_success:
+                on_success(res)
+        except Exception as exc:
+            btn_liq.config(state="normal")
+            messagebox.showerror("Error en Liquidación", str(exc), parent=dlg)
+
+    crear_boton(footer, "Cancelar", _cerrar, tipo="secondary").pack(side="right", padx=(8, 0))
+    btn_liq = crear_boton(footer, "💸 Confirmar Liquidación", _ejecutar_liq, tipo="primary")
+    btn_liq.pack(side="right")
+    _refrescar_liq()
+
+
+def abrir_modal_conciliacion_fondos(
+    parent: tk.Misc,
+    usuario: str = "Administrador",
+    on_success: Optional[Callable[[Dict[str, Any]], None]] = None,
+):
+    """Herramienta segura de auditoría y conciliación de fondos (solo lectura + ajuste auditado con respaldo)."""
+    if _traer_dialogo_existente("conciliacion_fondos"):
+        return
+
+    try:
+        rep = obtener_conciliacion_fondos()
+    except Exception as exc:
+        messagebox.showerror("Conciliación de Fondos", str(exc), parent=parent)
+        return
+
+    dlg = tk.Toplevel(parent)
+    _DIALOGOS_FONDOS["conciliacion_fondos"] = dlg
+    dlg.title("🔎 Auditoría y Conciliación de Fondos Contables")
+    tokens = aplicar_tema(dlg)
+    calcular_geometria_segura(dlg, 780, 620, min_w=700, min_h=540, modal_padre=parent)
+    dlg.transient(parent)
+    dlg.grab_set()
+
+    def _cerrar():
+        _DIALOGOS_FONDOS.pop("conciliacion_fondos", None)
+        dlg.destroy()
+
+    dlg.protocol("WM_DELETE_WINDOW", _cerrar)
+
+    footer = tk.Frame(dlg, bg=tokens.get("bg_surface", "#FFFFFF"), pady=10, padx=16)
+    footer.pack(side="bottom", fill="x")
+    crear_boton(footer, "Cerrar", _cerrar, tipo="secondary").pack(side="right")
+
+    body = tk.Frame(dlg, bg=tokens.get("bg_app", "#F8FAFC"), padx=16, pady=12)
+    body.pack(fill="both", expand=True)
+
+    est_g = rep.get("estado_general", "CONCILIADO")
+    anoms = rep.get("anomalias") or []
+    ro = rep.get("resumen_origenes") or {}
+
+    color_est = "#047857" if est_g == "CONCILIADO" else "#B45309"
+    tk.Label(
+        body,
+        text=f"Estado de Conciliación: {est_g}  |  Hallazgos detectados: {len(anoms)}",
+        font=(FONT_FAMILY, 11, "bold"),
+        bg=tokens.get("bg_app", "#F8FAFC"),
+        fg=color_est,
+    ).pack(anchor="w")
+
+    tk.Label(
+        body,
+        text=(
+            f"Ventas recaudadas: ${float(ro.get('ventas_recaudadas', 0)):,.0f}   |   "
+            f"Traslados: ${float(ro.get('traslados_internos_movilizados', 0)):,.0f}   |   "
+            f"Asignaciones: ${float(ro.get('asignaciones_internas_movilizadas', 0)):,.0f}   |   "
+            f"Liquidado al dueño: ${float(ro.get('liquidaciones_dueno_neto', 0)):,.0f}"
+        ),
+        font=(FONT_FAMILY, 8),
+        bg=tokens.get("bg_app", "#F8FAFC"),
+        fg=tokens.get("text_muted", "#64748B"),
+    ).pack(anchor="w", pady=(2, 8))
+
+    # Tabla comparativa por fondo
+    cols_c = ("Fondo", "Saldo Actual", "Saldo Reconstruido", "Diferencia", "Estado")
+    t_comp = ttk.Treeview(body, columns=cols_c, show="headings", height=4)
+    for c in cols_c:
+        t_comp.heading(c, text=c)
+        t_comp.column(c, width=140, anchor="e" if c not in ("Fondo", "Estado") else "w")
+    t_comp.pack(fill="x", pady=(0, 8))
+    for item in rep.get("comparativo_fondos") or []:
+        t_comp.insert(
+            "",
+            "end",
+            values=(
+                item.get("nombre"),
+                f"${float(item.get('saldo_actual', 0)):,.0f}",
+                f"${float(item.get('saldo_segun_movimientos', 0)):,.0f}",
+                f"${float(item.get('diferencia', 0)):,.0f}",
+                "✅ OK" if item.get("conciliado") else "⚠ DESCUADRE",
+            ),
+        )
+
+    tk.Label(body, text="Anomalías o Asignaciones sin Origen Detectadas (para revisión administrativa):", font=(FONT_FAMILY, 9, "bold"), bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A")).pack(anchor="w")
+    cols_a = ("Tipo", "Severidad", "Fondo", "Monto", "Referencia", "Descripción")
+    t_an = ttk.Treeview(body, columns=cols_a, show="headings", height=5)
+    for c, w in zip(cols_a, [130, 80, 110, 90, 120, 260]):
+        t_an.heading(c, text=c)
+        t_an.column(c, width=w, anchor="e" if c == "Monto" else "w")
+    t_an.pack(fill="both", expand=True, pady=(2, 8))
+    for a in anoms:
+        t_an.insert(
+            "",
+            "end",
+            values=(
+                a.get("tipo"),
+                a.get("severidad"),
+                a.get("fondo_codigo"),
+                f"${float(a.get('monto', 0)):,.0f}",
+                a.get("referencia", ""),
+                a.get("descripcion", ""),
+            ),
+        )
+
+    # Panel controlado de corrección manual auditada (requiere evidencia y genera backup)
+    aj_frame = tk.LabelFrame(body, text="Ajuste Manual de Conciliación (Respaldo Automático + Evidencia Obligatoria)", bg=tokens.get("bg_app", "#F8FAFC"), fg=tokens.get("text_main", "#0F172A"), padx=10, pady=8)
+    aj_frame.pack(fill="x")
+
+    fondos_list = (rep.get("saldos_actuales") or {}).get("fondos") or []
+    cod_list = [f["codigo"] for f in fondos_list] or [FONDO_CAJA, FONDO_GANANCIAS, FONDO_BANCO]
+
+    r1 = tk.Frame(aj_frame, bg=tokens.get("bg_app", "#F8FAFC"))
+    r1.pack(fill="x", pady=(0, 4))
+    tk.Label(r1, text="Fondo:", bg=tokens.get("bg_app", "#F8FAFC")).pack(side="left")
+    aj_f_var = tk.StringVar(value=cod_list[0])
+    ttk.Combobox(r1, textvariable=aj_f_var, values=cod_list, state="readonly", width=22).pack(side="left", padx=(4, 10))
+    tk.Label(r1, text="Acción:", bg=tokens.get("bg_app", "#F8FAFC")).pack(side="left")
+    aj_dir_var = tk.StringVar(value="SALIDA")
+    ttk.Combobox(r1, textvariable=aj_dir_var, values=["SALIDA", "ENTRADA"], state="readonly", width=10).pack(side="left", padx=(4, 10))
+    tk.Label(r1, text="Valor:", bg=tokens.get("bg_app", "#F8FAFC")).pack(side="left")
+    e_aj_m = CurrencyEntry(r1, width=14)
+    e_aj_m.pack(side="left", padx=4)
+
+    r2 = tk.Frame(aj_frame, bg=tokens.get("bg_app", "#F8FAFC"))
+    r2.pack(fill="x")
+    tk.Label(r2, text="Evidencia/Ref:", bg=tokens.get("bg_app", "#F8FAFC")).pack(side="left")
+    ev_var = tk.StringVar(value="")
+    tk.Entry(r2, textvariable=ev_var, width=18).pack(side="left", padx=(4, 10))
+    tk.Label(r2, text="Motivo (mín. 10 car.):", bg=tokens.get("bg_app", "#F8FAFC")).pack(side="left")
+    mot_aj_var = tk.StringVar(value="")
+    tk.Entry(r2, textvariable=mot_aj_var).pack(side="left", fill="x", expand=True, padx=(4, 8))
+
+    def _aplicar_aj():
+        mv = float(e_aj_m.get_value() or 0)
+        ev = ev_var.get().strip()
+        mo = mot_aj_var.get().strip()
+        if mv <= 0 or len(ev) < 3 or len(mo) < 10:
+            messagebox.showwarning("Datos Requeridos", "Ingrese un valor > $0, evidencia/referencia y un motivo de al menos 10 caracteres.", parent=dlg)
+            return
+        if not messagebox.askyesno(
+            "Confirmar Ajuste de Conciliación",
+            f"Se creará un respaldo automático de la base de datos antes de registrar un ajuste {aj_dir_var.get()} de ${mv:,.0f} COP en {aj_f_var.get()}.\n\n¿Continuar?",
+            parent=dlg,
+        ):
+            return
+        try:
+            res = aplicar_correccion_conciliacion(aj_f_var.get(), aj_dir_var.get(), mv, mo, ev)
+            messagebox.showinfo(
+                "Conciliación Aplicada",
+                f"✅ Ajuste registrado con respaldo previo en:\n{res.get('backup_path', '')}\n\n"
+                f"Saldo anterior: ${float(res.get('saldo_anterior', 0)):,.0f} → Nuevo: ${float(res.get('saldo_posterior', 0)):,.0f} COP",
+                parent=dlg,
+            )
+            _cerrar()
+            if on_success:
+                on_success(res)
+        except Exception as exc:
+            messagebox.showerror("Error en Conciliación", str(exc), parent=dlg)
+
+    crear_boton(r2, "Aplicar Ajuste Auditado", _aplicar_aj, tipo="primary", tam_fuente=8).pack(side="right")

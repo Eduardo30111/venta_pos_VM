@@ -1,10 +1,10 @@
 ; ==============================================================================
 ; Script: packaging/installer_windows.iss
-; Instalador Inno Setup para VmPOS v4.1.9 (Windows 10 / 11)
+; Instalador Inno Setup para VmPOS v4.1.10 (Windows 10 / 11)
 ; ==============================================================================
 
 #define MyAppName "VmPOS"
-#define MyAppVersion "4.1.9"
+#define MyAppVersion "4.1.10"
 #define MyAppPublisher "VmPOS Software"
 #define MyAppURL "https://github.com/Eduardo30111/venta_pos_VM"
 #define MyAppExeName "VmPOS.exe"
@@ -20,7 +20,7 @@ AppUpdatesURL={#MyAppURL}
 DefaultDirName={autopf}\{#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=VmPOS_Setup_v4.1.9
+OutputBaseFilename=VmPOS_Setup_v4.1.10
 SetupIconFile=..\assets\Salome.ico
 Compression=lzma2/ultra64
 SolidCompression=yes

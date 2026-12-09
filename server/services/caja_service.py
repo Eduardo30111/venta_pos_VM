@@ -267,6 +267,11 @@ class CajaService:
             "TRANSFERENCIA_INTERNA": ("Transferencia Interna", "NEUTRO", "CAJA"),
             "CONSIGNACION_BANCO": ("Transferencia Interna", "NEUTRO", "CAJA"),
             "INGRESO_EXTRAORDINARIO": ("Otros Ingresos", "INGRESO", "CAJA"),
+            "APORTE_CAPITAL_EXTERNO": ("Capital Externo", "NEUTRO", "FONDOS"),
+            "LIQUIDACION_DUENO": ("Liquidación al Dueño", "NEUTRO", "FONDOS"),
+            "REVERSO_LIQUIDACION_DUENO": ("Liquidación al Dueño", "NEUTRO", "FONDOS"),
+            "AJUSTE_CONCILIACION_ENTRADA": ("Conciliación Contable", "NEUTRO", "RECONCILIACION"),
+            "AJUSTE_CONCILIACION_SALIDA": ("Conciliación Contable", "NEUTRO", "RECONCILIACION"),
             "DEVOLUCION_VENTA": ("Devoluciones", "EGRESO", "VENTAS"),
             "AJUSTE_AUTORIZADO": ("Ajustes", "NEUTRO", "CAJA"),
             "REVERSO_PAGO_PROVEEDOR": ("Proveedores", "INGRESO", "PROVEEDORES"),
@@ -415,6 +420,11 @@ class CajaService:
                 "PAGO_NOMINA": "EGRESO",
                 "COMPRA_INVENTARIO": "EGRESO",
                 "RETIRO_CAJA": "RETIRO",
+                "LIQUIDACION_DUENO": "RETIRO",
+                "REVERSO_LIQUIDACION_DUENO": "AJUSTE",
+                "APORTE_CAPITAL_EXTERNO": "AJUSTE",
+                "AJUSTE_CONCILIACION_SALIDA": "RETIRO",
+                "AJUSTE_CONCILIACION_ENTRADA": "AJUSTE",
                 "TRANSFERENCIA_INTERNA": "RETIRO" if monto_flt >= 0 else "AJUSTE",
                 "INGRESO_TRANSFERENCIA_INTERNA": "AJUSTE",
                 "INGRESO_EXTRAORDINARIO": "AJUSTE",
@@ -634,9 +644,9 @@ class CajaService:
             ref_bm = str(bm.referencia_origen or "")
             if bm.tipo == "ABONO_TRANSFERENCIA":
                 abonos_transferencia += val_m
-            elif bm.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO"):
+            elif bm.tipo in ("CONSIGNACION_BANCO", "INGRESO_EXTRAORDINARIO", "APORTE_CAPITAL_EXTERNO", "REVERSO_LIQUIDACION_DUENO"):
                 consignaciones_banco += val_m
-            elif bm.tipo == "TRANSFERENCIA_INTERNA":
+            elif bm.tipo in ("TRANSFERENCIA_INTERNA", "LIQUIDACION_DUENO"):
                 salidas_internas_banco += abs(val_m)
             elif bm.tipo in ("GASTO_PAGADO", "PAGO_PROVEEDOR", "EGRESO_PROVEEDOR", "PAGO_NOMINA", "COMPRA_INVENTARIO"):
                 gastos_transferencia += val_m

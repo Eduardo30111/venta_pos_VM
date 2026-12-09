@@ -172,7 +172,7 @@ class TestControlFondosOrigenDinero(unittest.TestCase):
 
     def _asignar(self, codigo_fondo: str, monto: float, motivo: str = "Saldo inicial prueba"):
         r = self.client.post(
-            "/fondos/asignar",
+            "/fondos/aporte-capital",
             json={"codigo_fondo": codigo_fondo, "monto": monto, "motivo": motivo},
             headers=self.headers,
         )

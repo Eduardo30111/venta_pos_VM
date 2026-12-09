@@ -101,6 +101,9 @@ def exportar_excel_financiero(metricas: dict, ruta_destino: str) -> bool:
         ws1.append(["7. Efectivo Físico en Caja", kpis["G_efectivo_en_caja"], "Saldo esperado en gaveta"])
         ws1.append(["8. Cuentas por Cobrar (Cartera)", kpis["H_cuentas_por_cobrar"], "Deuda de clientes fiadores"])
         ws1.append(["9. Bancos / Transferencias", kpis["I_dinero_en_bancos"], "Recaudos digitales conciliados"])
+        ff_p = metricas.get("flujo_fondos_periodo") or {}
+        ws1.append(["10. Liquidado al Dueño (Retiros Propietario)", ff_p.get("dinero_liquidado_dueno", 0.0), "No afecta gastos operativos ni utilidad"])
+        ws1.append(["11. Traslados / Asignaciones Internas", ff_p.get("dinero_trasladado_entre_fondos", 0.0) + ff_p.get("dinero_asignado_entre_fondos", 0.0), "Movimientos internos neutros"])
 
         # 2. Conceptos Contables (22)
         ws2 = wb.create_sheet("2. Conceptos Contables")
@@ -667,19 +670,30 @@ class ContabilidadApp:
             fg=self.c_text_muted,
         ).pack(side="left")
 
+        def _usr_actual():
+            u = str(getattr(session_mgr, "usuario_actual", "") or "").strip()
+            return u or "Administrador"
+
         def _abrir_traslado_cont():
             try:
                 from interface.selector_fondo_dialog import abrir_modal_traslado_fondos
             except ImportError:
                 from selector_fondo_dialog import abrir_modal_traslado_fondos
-            abrir_modal_traslado_fondos(self.root, usuario="Administrador", on_success=lambda _r: self.actualizar_todo())
+            abrir_modal_traslado_fondos(self.root, usuario=_usr_actual(), on_success=lambda _r: self.actualizar_todo())
 
         def _abrir_asignar_cont():
             try:
                 from interface.selector_fondo_dialog import abrir_modal_asignar_fondo
             except ImportError:
                 from selector_fondo_dialog import abrir_modal_asignar_fondo
-            abrir_modal_asignar_fondo(self.root, usuario="Administrador", on_success=lambda _r: self.actualizar_todo())
+            abrir_modal_asignar_fondo(self.root, usuario=_usr_actual(), on_success=lambda _r: self.actualizar_todo())
+
+        def _abrir_liquidar_dueno_cont(fondo_def="FONDO_GANANCIAS"):
+            try:
+                from interface.selector_fondo_dialog import abrir_modal_liquidar_dueno
+            except ImportError:
+                from selector_fondo_dialog import abrir_modal_liquidar_dueno
+            abrir_modal_liquidar_dueno(self.root, fondo_inicial=fondo_def, usuario=_usr_actual(), on_success=lambda _r: self.actualizar_todo())
 
         tk.Button(
             f_fnd_hdr,
@@ -720,7 +734,24 @@ class ContabilidadApp:
         for idx_f, (k_f, tit_f, fg_c, bg_c, bd_c, sub_f) in enumerate(fondos_defs):
             fc = tk.Frame(f_fnd_grid, bg=bg_c, highlightbackground=bd_c, highlightthickness=1, padx=12, pady=8)
             fc.pack(side="left", fill="both", expand=True, padx=(0 if idx_f == 0 else 6, 0))
-            tk.Label(fc, text=tit_f, font=("Segoe UI", 8, "bold"), bg=bg_c, fg=fg_c).pack(anchor="w")
+            top_card_row = tk.Frame(fc, bg=bg_c)
+            top_card_row.pack(fill="x")
+            tk.Label(top_card_row, text=tit_f, font=("Segoe UI", 8, "bold"), bg=bg_c, fg=fg_c).pack(side="left", anchor="w")
+            if k_f == "fondo_ganancias":
+                tk.Button(
+                    top_card_row,
+                    text="LIQUIDAR",
+                    font=("Segoe UI", 7, "bold"),
+                    bg="#7C3AED",
+                    fg="white",
+                    activebackground="#6D28D9",
+                    activeforeground="white",
+                    relief="flat",
+                    cursor="hand2",
+                    padx=8,
+                    pady=2,
+                    command=lambda: _abrir_liquidar_dueno_cont("FONDO_GANANCIAS"),
+                ).pack(side="right")
             lv = tk.Label(fc, text="$0", font=("Segoe UI", 15, "bold"), bg=bg_c, fg=fg_c)
             lv.pack(anchor="w", pady=(2, 1))
             ls = tk.Label(fc, text=sub_f, font=("Segoe UI", 7), bg=bg_c, fg=self.c_text_muted)
@@ -1159,19 +1190,26 @@ class ContabilidadApp:
             textvariable=self.filtro_fnd_tipo,
             values=[
                 "Todos",
+                "LIQUIDACION_DUENO",
+                "REVERSO_LIQUIDACION_DUENO",
+                "TRASLADO_SALIDA",
+                "TRASLADO_ENTRADA",
+                "ASIGNACION_SALIDA",
+                "ASIGNACION_ENTRADA",
+                "APORTE_CAPITAL_EXTERNO",
+                "AJUSTE_CONCILIACION_SALIDA",
+                "AJUSTE_CONCILIACION_ENTRADA",
+                "ASIGNACION_FONDO",
                 "PAGO_NOMINA",
                 "PAGO_PROVEEDOR",
                 "GASTO_PAGADO",
-                "TRASLADO_SALIDA",
-                "TRASLADO_ENTRADA",
-                "ASIGNACION_FONDO",
                 "REVERSO_PAGO",
                 "RETIRO_CAJA",
                 "VENTA_EFECTIVO",
                 "VENTA_TRANSFERENCIA",
             ],
             state="readonly",
-            width=22,
+            width=26,
         )
         cb_ft.pack(side="left", padx=(4, 10))
         cb_ft.bind("<<ComboboxSelected>>", lambda _e: self._cargar_movimientos_fondos())
@@ -1189,6 +1227,14 @@ class ContabilidadApp:
             command=self._cargar_movimientos_fondos,
         ).pack(side="left", padx=4)
 
+        def _abrir_conciliacion_fondos_ui():
+            try:
+                from interface.selector_fondo_dialog import abrir_modal_conciliacion_fondos
+            except ImportError:
+                from selector_fondo_dialog import abrir_modal_conciliacion_fondos
+            u_act = str(getattr(session_mgr, "usuario_actual", "") or "").strip() or "Administrador"
+            abrir_modal_conciliacion_fondos(self.root, usuario=u_act, on_success=lambda _r: self.actualizar_todo())
+
         tk.Button(
             f_flt_fnd,
             text="↩ Revertir Movimiento",
@@ -1202,15 +1248,28 @@ class ContabilidadApp:
             command=self._revertir_movimiento_fondo_seleccionado,
         ).pack(side="right", padx=4)
 
+        tk.Button(
+            f_flt_fnd,
+            text="🔎 Conciliar Fondos",
+            font=("Segoe UI", 8, "bold"),
+            bg="#4F46E5",
+            fg="white",
+            relief="flat",
+            cursor="hand2",
+            padx=10,
+            pady=3,
+            command=_abrir_conciliacion_fondos_ui,
+        ).pack(side="right", padx=4)
+
         f_tbl_fnd = tk.Frame(tab_fondos, bg=self.c_card, highlightbackground=self.c_border, highlightthickness=1)
         f_tbl_fnd.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        cols_fnd = ("ID", "Fecha", "Tipo", "Concepto", "Fuente", "Destino", "Valor", "Usuario", "Estado", "Documento")
-        w_fnd = [45, 115, 125, 220, 145, 130, 105, 100, 75, 125]
+        cols_fnd = ("ID", "Fecha", "Tipo", "Concepto", "Fuente", "Destino", "Valor", "Saldo Ant.", "Saldo Post.", "Usuario", "Estado", "Documento")
+        w_fnd = [40, 110, 125, 200, 130, 115, 95, 90, 90, 95, 70, 120]
         self.tree_fondos = ttk.Treeview(f_tbl_fnd, columns=cols_fnd, show="headings", height=12)
         for c, w in zip(cols_fnd, w_fnd):
             self.tree_fondos.heading(c, text=c)
-            self.tree_fondos.column(c, width=w, anchor="e" if c == "Valor" else ("center" if c in ("ID", "Estado", "Fecha") else "w"))
+            self.tree_fondos.column(c, width=w, anchor="e" if c in ("Valor", "Saldo Ant.", "Saldo Post.") else ("center" if c in ("ID", "Estado", "Fecha") else "w"))
         sb_fnd = ttk.Scrollbar(f_tbl_fnd, orient="vertical", command=self.tree_fondos.yview)
         self.tree_fondos.configure(yscrollcommand=sb_fnd.set)
         self.tree_fondos.pack(side="left", fill="both", expand=True)
@@ -1247,8 +1306,10 @@ class ContabilidadApp:
                         m.get("tipo_movimiento", ""),
                         m.get("concepto", ""),
                         m.get("fondo_nombre", m.get("fondo_codigo", "")),
-                        m.get("fondo_destino_nombre", "") or "—",
+                        m.get("fondo_destino_nombre", "") or (m.get("fondo_destino_codigo") or "—"),
                         val_txt,
+                        f"${float(m.get('saldo_anterior', 0.0)):,.0f}",
+                        f"${float(m.get('saldo_posterior', 0.0)):,.0f}",
                         m.get("usuario", ""),
                         m.get("estado", "Aplicado"),
                         m.get("referencia_documento", ""),
@@ -1266,7 +1327,7 @@ class ContabilidadApp:
         if not vals:
             return
         mov_id = int(vals[0])
-        estado = str(vals[8])
+        estado = str(vals[10])
         if estado == "Revertido":
             messagebox.showinfo("Ya Revertido", f"El movimiento #{mov_id} ya fue revertido anteriormente.", parent=self.root)
             return
@@ -1627,6 +1688,14 @@ class ContabilidadApp:
             cuentas_b = disp_f.get("cuentas_bancarias") or []
             if len(cuentas_b) > 1:
                 self.lbl_fondos_cards["banco_disponible"][1].config(text=f"{len(cuentas_b)} cuentas bancarias activas")
+            ff_p = self.metricas_actuales.get("flujo_fondos_periodo") or {}
+            liq_d = float(ff_p.get("dinero_liquidado_dueno", 0.0) or 0.0)
+            if liq_d > 0:
+                self.lbl_fondos_cards["fondo_ganancias"][1].config(
+                    text=f"Liquidado al dueño (período): ${liq_d:,.0f} | ≠ utilidad P&G"
+                )
+            else:
+                self.lbl_fondos_cards["fondo_ganancias"][1].config(text="Reservado por traslado explícito (≠ utilidad)")
         self._cargar_movimientos_fondos()
 
         # 3. Sección "¿Cómo se movió el dinero?"

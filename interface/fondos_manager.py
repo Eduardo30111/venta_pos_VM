@@ -148,6 +148,8 @@ def _usar_api() -> bool:
 
 
 def _es_error_red(exc: Exception) -> bool:
+    if isinstance(exc, _NetworkFallbackError):
+        return True
     msg = str(exc).lower()
     return any(
         k in msg
@@ -161,8 +163,55 @@ def _es_error_red(exc: Exception) -> bool:
             "network",
             "failed to establish",
             "name or service not known",
+            "servidor central no disponible",
         )
     )
+
+
+class _NetworkFallbackError(RuntimeError):
+    """Error de conectividad temporal que habilita el respaldo local SQLite."""
+
+
+def _procesar_respuesta_api(resp: Any, permitir_fallback_red: bool = False) -> Any:
+    """
+    Extrae el payload JSON de una respuesta de APIClient (`httpx.Response` / `DummyResponse` / dict).
+    - Si hay error de red y `permitir_fallback_red=True`, lanza `_NetworkFallbackError`.
+    - Si el servidor respondió 4xx/5xx (regla de negocio o validación), lanza `RuntimeError` sin caer al fallback.
+    """
+    if resp is None:
+        raise _NetworkFallbackError("Sin respuesta del servidor central.")
+    if isinstance(resp, (dict, list)):
+        return resp
+    if getattr(resp, "is_network_error", False):
+        msg = "Servidor central no disponible."
+        try:
+            d = resp.json()
+            if isinstance(d, dict) and d.get("detail"):
+                msg = str(d["detail"])
+        except Exception:
+            pass
+        if permitir_fallback_red:
+            raise _NetworkFallbackError(msg)
+        raise RuntimeError(msg)
+
+    status = int(getattr(resp, "status_code", 0) or 0)
+    data = None
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+
+    if 200 <= status < 300:
+        return data
+    if status in (502, 503, 504) and permitir_fallback_red:
+        raise _NetworkFallbackError(f"Servidor temporalmente no disponible ({status}).")
+
+    detail = None
+    if isinstance(data, dict):
+        detail = data.get("detail") or data.get("message")
+    if not detail:
+        detail = getattr(resp, "text", None) or f"Error en operación de fondos (código {status})."
+    raise RuntimeError(str(detail))
 
 
 def obtener_saldos_fondos() -> Dict[str, Any]:
@@ -170,8 +219,11 @@ def obtener_saldos_fondos() -> Dict[str, Any]:
     if _usar_api():
         try:
             resp = api.get("/fondos/saldos")
-            if isinstance(resp, dict) and "caja_fisica" in resp:
-                return resp
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, dict) and "caja_fisica" in data:
+                return data
+        except _NetworkFallbackError:
+            pass
         except Exception as e:
             if not _es_error_red(e):
                 pass
@@ -267,8 +319,9 @@ def obtener_ultima_base_cambio() -> Dict[str, Any]:
     if _usar_api():
         try:
             resp = api.get("/fondos/ultima-base-cambio")
-            if isinstance(resp, dict) and "monto_reservado_cambio" in resp:
-                return resp
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, dict) and "monto_reservado_cambio" in data:
+                return data
         except Exception:
             pass
 
@@ -326,8 +379,9 @@ def listar_movimientos_fondos(
             if estado and estado not in ("Todos", "Todas"):
                 params["estado"] = estado
             resp = api.get("/fondos/movimientos", params=params)
-            if isinstance(resp, list):
-                return resp
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, list):
+                return data
         except Exception:
             pass
 
@@ -476,8 +530,11 @@ def trasladar_entre_fondos(
     if _usar_api():
         try:
             resp = api.post("/fondos/trasladar", json=payload)
-            if isinstance(resp, dict) and resp.get("ok"):
-                return resp
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+        except _NetworkFallbackError:
+            pass
         except Exception as e:
             if not _es_error_red(e):
                 raise RuntimeError(str(e))
@@ -547,17 +604,34 @@ def trasladar_entre_fondos(
 
 
 def asignar_fondos(
-    codigo_fondo: str,
-    monto: float,
-    motivo: str,
+    fondo_origen: Optional[str] = None,
+    fondo_destino: Optional[str] = None,
+    monto: float = 0.0,
+    motivo: str = "",
     referencia: str = "",
     usuario: str = "Administrador",
     idempotency_key: Optional[str] = None,
+    codigo_fondo: Optional[str] = None,
+    concepto: str = "Asignación entre fondos",
 ) -> Dict[str, Any]:
+    """
+    Asigna dinero entre dos cuentas del negocio descontando el origen y acreditando el destino.
+    Nunca puede crear saldo sin cuenta de origen válida.
+    """
+    dest_req = (fondo_destino or codigo_fondo or "").strip()
+    orig_req = (fondo_origen or "").strip()
+    if not orig_req:
+        raise ValueError("Debe seleccionar una cuenta de origen con saldo disponible para realizar la asignación.")
+    if not dest_req:
+        raise ValueError("Debe seleccionar una cuenta de destino válida.")
+
     idem = idempotency_key or f"ASIG-FND-{uuid.uuid4().hex[:12].upper()}"
     payload = {
-        "codigo_fondo": codigo_fondo,
+        "fondo_origen": orig_req,
+        "fondo_destino": dest_req,
+        "codigo_fondo": dest_req,
         "monto": float(monto),
+        "concepto": concepto or "Asignación entre fondos",
         "motivo": motivo,
         "referencia": referencia or "",
         "idempotency_key": idem,
@@ -565,36 +639,169 @@ def asignar_fondos(
     if _usar_api():
         try:
             resp = api.post("/fondos/asignar", json=payload)
-            if isinstance(resp, dict) and resp.get("ok"):
-                return resp
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+        except _NetworkFallbackError:
+            pass
         except Exception as e:
             if not _es_error_red(e):
                 raise RuntimeError(str(e))
 
     conn = sqlite3.connect(DB_VENTAS_PATH, timeout=10)
     try:
-        res = aplicar_movimiento_fondo_local(
+        orig_c, _ = normalizar_origen_fondo_cliente(orig_req)
+        dest_c, _ = normalizar_origen_fondo_cliente(dest_req)
+        if orig_c == dest_c:
+            raise ValueError("La cuenta de origen y destino deben ser diferentes.")
+        ref = referencia or f"ASIG-LOC-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        r_out = aplicar_movimiento_fondo_local(
             conn,
-            codigo_fondo=codigo_fondo,
-            direccion="ENTRADA",
+            codigo_fondo=orig_c,
+            fondo_destino_codigo=dest_c,
+            direccion="SALIDA",
             monto=monto,
-            tipo_movimiento="ASIGNACION_FONDO",
-            concepto=f"Asignación explícita a {nombre_legible_fondo(codigo_fondo)}: {motivo}",
+            tipo_movimiento="ASIGNACION_SALIDA",
+            concepto=f"{concepto or 'Asignación entre fondos'} ({nombre_legible_fondo(orig_c)} → {nombre_legible_fondo(dest_c)})",
             modulo_origen="FONDOS",
             usuario=usuario,
-            referencia_documento=referencia or "",
+            referencia_documento=ref,
             motivo=motivo,
             autorizado_por=usuario,
-            idempotency_key=idem,
+            idempotency_key=f"{idem}:OUT",
+            validar_saldo=True,
+        )
+        r_in = aplicar_movimiento_fondo_local(
+            conn,
+            codigo_fondo=dest_c,
+            fondo_destino_codigo=dest_c,
+            direccion="ENTRADA",
+            monto=monto,
+            tipo_movimiento="ASIGNACION_ENTRADA",
+            concepto=f"{concepto or 'Asignación entre fondos'} ({nombre_legible_fondo(orig_c)} → {nombre_legible_fondo(dest_c)})",
+            modulo_origen="FONDOS",
+            usuario=usuario,
+            referencia_documento=ref,
+            motivo=motivo,
+            autorizado_por=usuario,
+            idempotency_key=f"{idem}:IN",
             validar_saldo=False,
         )
         conn.commit()
         if sync_mgr is not None:
             try:
-                sync_mgr.encolar_operacion("ASIGNAR_FONDO", payload, id_local=res.get("id"))
+                sync_mgr.encolar_operacion("ASIGNAR_FONDO", payload, id_local=r_out.get("id"))
             except Exception:
                 pass
-        return {"ok": True, "offline": True, **res, "saldos": obtener_saldos_fondos()}
+        return {
+            "ok": True,
+            "offline": True,
+            "referencia": ref,
+            "fondo_origen": orig_c,
+            "fondo_destino": dest_c,
+            "monto": float(monto),
+            "saldo_origen_anterior": r_out.get("saldo_anterior"),
+            "saldo_origen_posterior": r_out.get("saldo_posterior"),
+            "saldo_destino_anterior": r_in.get("saldo_anterior"),
+            "saldo_destino_posterior": r_in.get("saldo_posterior"),
+            "salida_id": r_out.get("id"),
+            "entrada_id": r_in.get("id"),
+            "saldos": obtener_saldos_fondos(),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def liquidar_al_dueno(
+    origen_fondo: str,
+    monto: float,
+    concepto: str,
+    destinatario: str = "Dueño",
+    motivo: str = "",
+    referencia: str = "",
+    usuario: str = "Administrador",
+    idempotency_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Entrega definitiva de dinero al dueño / propietario desde Caja, Fondo de Ganancias o Bancos.
+    Reduce el saldo del fondo elegido y disminuye el total disponible del negocio sin registrarse como gasto P&G.
+    """
+    orig_req = (origen_fondo or "").strip()
+    if not orig_req:
+        raise ValueError("Debe seleccionar de qué fondo sale el dinero para liquidar al dueño.")
+    monto_v = round(float(monto or 0.0), 2)
+    if monto_v <= 0:
+        raise ValueError("El valor a liquidar al dueño debe ser mayor a $0.")
+    conc_clean = (concepto or motivo or "").strip()
+    if len(conc_clean) < 3:
+        raise ValueError("Debe ingresar un concepto o descripción para la liquidación.")
+
+    idem = idempotency_key or f"LIQ-D-{uuid.uuid4().hex[:12].upper()}"
+    payload = {
+        "origen_fondo": orig_req,
+        "monto": monto_v,
+        "concepto": conc_clean,
+        "destinatario": (destinatario or "Dueño").strip() or "Dueño",
+        "motivo": (motivo or conc_clean).strip(),
+        "referencia": referencia or "",
+        "idempotency_key": idem,
+    }
+    if _usar_api():
+        try:
+            resp = api.post("/fondos/liquidar-dueno", json=payload)
+            data = _procesar_respuesta_api(resp, permitir_fallback_red=True)
+            if isinstance(data, dict) and data.get("ok"):
+                return data
+        except _NetworkFallbackError:
+            pass
+        except Exception as e:
+            if not _es_error_red(e):
+                raise RuntimeError(str(e))
+
+    conn = sqlite3.connect(DB_VENTAS_PATH, timeout=10)
+    try:
+        orig_c, _ = normalizar_origen_fondo_cliente(orig_req)
+        ref = referencia or f"LIQ-DUENO-LOC-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        res = aplicar_movimiento_fondo_local(
+            conn,
+            codigo_fondo=orig_c,
+            fondo_destino_codigo="PROPIETARIO",
+            direccion="SALIDA",
+            monto=monto_v,
+            tipo_movimiento="LIQUIDACION_DUENO",
+            concepto=f"Liquidación a {payload['destinatario']}: {conc_clean}",
+            modulo_origen="FONDOS",
+            usuario=usuario,
+            referencia_documento=ref,
+            motivo=payload["motivo"],
+            autorizado_por=usuario,
+            idempotency_key=idem,
+            validar_saldo=True,
+        )
+        conn.commit()
+        if sync_mgr is not None:
+            try:
+                sync_mgr.encolar_operacion("LIQUIDAR_DUENO", payload, id_local=res.get("id"))
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "offline": True,
+            "referencia": ref,
+            "origen_fondo": orig_c,
+            "destinatario": payload["destinatario"],
+            "monto": monto_v,
+            "saldo_anterior": res.get("saldo_anterior"),
+            "saldo_posterior": res.get("saldo_posterior"),
+            "movimiento_id": res.get("id"),
+            "saldos": obtener_saldos_fondos(),
+        }
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -605,6 +812,8 @@ def crear_cuenta_bancaria(
     numero_cuenta: str = "",
     saldo_inicial: float = 0.0,
     descripcion: str = "",
+    fondo_origen: Optional[str] = None,
+    origen_externo: bool = False,
 ) -> Dict[str, Any]:
     payload = {
         "nombre": nombre,
@@ -612,13 +821,46 @@ def crear_cuenta_bancaria(
         "numero_cuenta": numero_cuenta,
         "saldo_inicial": float(saldo_inicial or 0.0),
         "descripcion": descripcion,
+        "fondo_origen": fondo_origen,
+        "origen_externo": bool(origen_externo),
     }
     if _usar_api():
-        return api.post("/fondos/cuentas-bancarias", json=payload)
+        resp = api.post("/fondos/cuentas-bancarias", json=payload)
+        return _procesar_respuesta_api(resp, permitir_fallback_red=False)
     raise RuntimeError("Se requiere conexión con el servidor central para crear una cuenta bancaria adicional.")
 
 
 def revertir_movimiento_fondo(movimiento_id: int, motivo: str) -> Dict[str, Any]:
     if _usar_api():
-        return api.post(f"/fondos/movimientos/{movimiento_id}/revertir", json={"motivo": motivo})
+        resp = api.post(f"/fondos/movimientos/{movimiento_id}/revertir", json={"motivo": motivo})
+        return _procesar_respuesta_api(resp, permitir_fallback_red=False)
     raise RuntimeError("Se requiere conexión con el servidor central para revertir un movimiento de fondo.")
+
+
+def obtener_conciliacion_fondos() -> Dict[str, Any]:
+    if _usar_api():
+        resp = api.get("/fondos/conciliacion")
+        return _procesar_respuesta_api(resp, permitir_fallback_red=False)
+    raise RuntimeError("Se requiere conexión con el servidor central para ejecutar la conciliación de fondos.")
+
+
+def aplicar_correccion_conciliacion(
+    codigo_fondo: str,
+    direccion: str,
+    monto: float,
+    motivo: str,
+    evidencia_referencia: str,
+    idempotency_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    payload = {
+        "codigo_fondo": codigo_fondo,
+        "direccion": direccion,
+        "monto": float(monto),
+        "motivo": motivo,
+        "evidencia_referencia": evidencia_referencia,
+        "idempotency_key": idempotency_key or f"CONC-{uuid.uuid4().hex[:12].upper()}",
+    }
+    if _usar_api():
+        resp = api.post("/fondos/conciliacion/corregir", json=payload)
+        return _procesar_respuesta_api(resp, permitir_fallback_red=False)
+    raise RuntimeError("Se requiere conexión con el servidor central para aplicar correcciones de conciliación.")

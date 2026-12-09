@@ -197,7 +197,7 @@ class TestAuditoriaContableIntegral(unittest.TestCase):
     def test_02_nomina_por_transferencia_40000(self):
         # Fondear cuenta bancaria con saldo real disponible antes de pagar por transferencia
         r_fnd = self.client.post(
-            "/fondos/asignar",
+            "/fondos/aporte-capital",
             json={"codigo_fondo": "BANCO_TRANSFERENCIA", "monto": 200000.0, "motivo": "Saldo inicial bancario prueba 2"},
             headers=self.headers,
         )
