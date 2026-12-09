@@ -232,7 +232,10 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
         try:
             from .selector_fondo_dialog import abrir_modal_traslado_fondos
         except ImportError:
-            from selector_fondo_dialog import abrir_modal_traslado_fondos
+            try:
+                from interface.selector_fondo_dialog import abrir_modal_traslado_fondos
+            except ImportError:
+                from selector_fondo_dialog import abrir_modal_traslado_fondos
         abrir_modal_traslado_fondos(ventana, usuario=usuario_actual, on_success=lambda _r: refrescar_vista())
 
     btn_traslado_f = crear_boton(acciones_panel, "⇄ Trasladar entre Fondos", _abrir_traslado, tipo="info", icono="⇄", tam_fuente=9)
@@ -1030,7 +1033,10 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             try:
                 from .selector_fondo_dialog import solicitar_origen_dinero
             except ImportError:
-                from selector_fondo_dialog import solicitar_origen_dinero
+                try:
+                    from interface.selector_fondo_dialog import solicitar_origen_dinero
+                except ImportError:
+                    from selector_fondo_dialog import solicitar_origen_dinero
 
             sel_f = solicitar_origen_dinero(
                 dlg,

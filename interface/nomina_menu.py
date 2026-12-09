@@ -139,6 +139,19 @@ def parsear_monto_colombiano(txt):
         return 0.0
 
 
+def _importar_solicitar_origen_dinero():
+    try:
+        from .selector_fondo_dialog import solicitar_origen_dinero
+        return solicitar_origen_dinero
+    except ImportError:
+        try:
+            from interface.selector_fondo_dialog import solicitar_origen_dinero
+            return solicitar_origen_dinero
+        except ImportError:
+            from selector_fondo_dialog import solicitar_origen_dinero
+            return solicitar_origen_dinero
+
+
 def iniciar_nomina(parent_pid="", parent=None):
     inicializar_tablas_nomina()
     inicializar_tablas_proveedores()
@@ -764,6 +777,9 @@ def iniciar_nomina(parent_pid="", parent=None):
             font=("Segoe UI", 13, "bold"), bg=t_d["primary"], fg="white", pady=10
         ).pack(fill="x")
 
+        footer = tk.Frame(dlg, bg=t_d["bg_app"])
+        footer.pack(side="bottom", fill="x", padx=15, pady=(0, 10))
+
         body = tk.Frame(dlg, bg=t_d["bg_surface"], padx=18, pady=12, bd=1, relief="solid")
         body.pack(fill="both", expand=True, padx=15, pady=10)
 
@@ -826,9 +842,6 @@ def iniciar_nomina(parent_pid="", parent=None):
         obs_var = tk.StringVar(value="")
         tk.Entry(body, textvariable=obs_var, width=42).pack(anchor="w", pady=(2, 4))
 
-        footer = tk.Frame(dlg, bg=t_d["bg_app"])
-        footer.pack(fill="x", padx=15, pady=(0, 10))
-
         def confirmar_pago():
             try:
                 m_limpio = float(monto_var.get().replace("$", "").replace(",", "").replace("COP", "").strip() or 0)
@@ -848,63 +861,79 @@ def iniciar_nomina(parent_pid="", parent=None):
             mot_exc = ""
             nom_fondo_txt = "Ninguno (Obligación Pendiente)"
 
-            if est_p != "Pendiente":
-                try:
-                    from .selector_fondo_dialog import solicitar_origen_dinero
-                except ImportError:
-                    from selector_fondo_dialog import solicitar_origen_dinero
-                sel_f = solicitar_origen_dinero(
-                    dlg,
-                    titulo="Origen del Dinero — Pago de Nómina",
-                    concepto=f"{tipo_var.get()} a {nombre_emp}",
-                    monto=m_limpio,
+            try:
+                if est_p != "Pendiente":
+                    solicitar_origen_dinero = _importar_solicitar_origen_dinero()
+                    sel_f = solicitar_origen_dinero(
+                        dlg,
+                        titulo="Origen del Dinero — Pago de Nómina",
+                        concepto=f"{tipo_var.get()} a {nombre}",
+                        monto=m_limpio,
+                    )
+                    if not sel_f:
+                        return
+                    origen_f = sel_f["origen_fondo"]
+                    met_f = sel_f["metodo_pago"]
+                    ref_f = sel_f.get("referencia", "")
+                    exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
+                    mot_exc = sel_f.get("motivo_excepcion", "")
+                    nom_fondo_txt = sel_f["nombre_fondo"]
+
+                btn_confirmar_pago.config(state="disabled", text="⏳ Procesando pago...")
+                dlg.update_idletasks()
+
+                res = registrar_pago_nomina(
+                    usuario_id=id_emp,
+                    monto_pagado=m_limpio,
+                    tipo_pago=tipo_var.get(),
+                    metodo_pago=met_f,
+                    origen_fondo=origen_f,
+                    estado_pago=est_p,
+                    excepcion_saldo_negativo=exc_neg,
+                    motivo_excepcion=mot_exc,
+                    comprobante=ref_f,
+                    periodo_inicio=p_ini_var.get().strip(),
+                    periodo_fin=p_fin_var.get().strip(),
+                    responsable=resp_var.get().strip() or "Administrador",
+                    observaciones=obs_var.get().strip(),
+                    permitir_caja_cerrada=True
                 )
-                if not sel_f:
+                if not res.get("exito"):
+                    messagebox.showerror("No se pudo registrar el pago", res.get("mensaje", "Error desconocido"), parent=dlg)
+                    btn_confirmar_pago.config(state="normal", text="✅ Confirmar y Contabilizar Pago")
                     return
-                origen_f = sel_f["origen_fondo"]
-                met_f = sel_f["metodo_pago"]
-                ref_f = sel_f.get("referencia", "")
-                exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
-                mot_exc = sel_f.get("motivo_excepcion", "")
-                nom_fondo_txt = sel_f["nombre_fondo"]
 
-            res = registrar_pago_nomina(
-                usuario_id=id_emp,
-                monto_pagado=m_limpio,
-                tipo_pago=tipo_var.get(),
-                metodo_pago=met_f,
-                origen_fondo=origen_f,
-                estado_pago=est_p,
-                excepcion_saldo_negativo=exc_neg,
-                motivo_excepcion=mot_exc,
-                comprobante=ref_f,
-                periodo_inicio=p_ini_var.get().strip(),
-                periodo_fin=p_fin_var.get().strip(),
-                responsable=resp_var.get().strip() or "Administrador",
-                observaciones=obs_var.get().strip(),
-                permitir_caja_cerrada=True
-            )
-            if not res.get("exito"):
-                messagebox.showerror("No se pudo registrar el pago", res.get("mensaje", "Error desconocido"), parent=dlg)
-                return
+                sync_st = res.get("sync_estado", "CONFIRMADO")
+                sync_txt = "✅ Confirmado en servidor central" if sync_st == "CONFIRMADO" else f"⏳ {sync_st} (encolado para sincronización segura)"
 
-            sync_st = res.get("sync_estado", "CONFIRMADO")
-            sync_txt = "✅ Confirmado en servidor central" if sync_st == "CONFIRMADO" else f"⏳ {sync_st} (encolado para sincronización segura)"
-
-            messagebox.showinfo(
-                "✅ Pago de Nómina Registrado",
-                f"{res.get('mensaje')}\n\n"
-                f"• Fondo debitado: {nom_fondo_txt}\n"
-                f"• Saldo pendiente restante: {_fmt_cop(res.get('saldo_restante', 0.0))}\n"
-                f"• Estado de sincronización: {sync_txt}",
-                parent=dlg
-            )
-            dlg.destroy()
-            cargar_empleados()
-            actualizar_combo_meses_emp()
+                messagebox.showinfo(
+                    "✅ Pago de Nómina Registrado",
+                    f"{res.get('mensaje')}\n\n"
+                    f"• Fondo debitado: {nom_fondo_txt}\n"
+                    f"• Saldo pendiente restante: {_fmt_cop(res.get('saldo_restante', 0.0))}\n"
+                    f"• Estado de sincronización: {sync_txt}",
+                    parent=dlg
+                )
+                dlg.destroy()
+                cargar_empleados()
+                actualizar_combo_meses_emp()
+            except Exception as ex:
+                try:
+                    btn_confirmar_pago.config(state="normal", text="✅ Confirmar y Contabilizar Pago")
+                except Exception:
+                    pass
+                mostrar_error(
+                    "No se pudo completar el pago",
+                    "Ocurrió un problema al registrar el pago de nómina.",
+                    error=ex,
+                    parent=dlg,
+                    contexto="nomina.pago",
+                    operacion="registrar_pago_nomina",
+                )
 
         crear_boton(footer, text="❌ Cancelar", command=dlg.destroy, bg=t_d["btn_secondary_bg"], fg=t_d["btn_secondary_fg"], font=("Segoe UI", 9, "bold"), padx=12, pady=6).pack(side="right", padx=5)
-        crear_boton(footer, text="✅ Confirmar y Contabilizar Pago", command=confirmar_pago, bg=t_d["success"], fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=6).pack(side="right", padx=5)
+        btn_confirmar_pago = crear_boton(footer, text="✅ Confirmar y Contabilizar Pago", command=confirmar_pago, bg=t_d["success"], fg="white", font=("Segoe UI", 9, "bold"), padx=12, pady=6)
+        btn_confirmar_pago.pack(side="right", padx=5)
 
     def modal_registrar_ajuste():
         sel = tree_emp.selection()
@@ -1759,7 +1788,7 @@ def iniciar_nomina(parent_pid="", parent=None):
     def abrir_dialogo_liquidacion():
         datos = obtener_datos_proveedor_seleccionado()
         if not datos:
-            messagebox.showwarning("Atención", "Seleccione un proveedor de la tabla para realizar una liquidación o abono.")
+            messagebox.showwarning("Atención", "Seleccione un proveedor de la tabla para realizar una liquidación o abono.", parent=ventana)
             return
 
         id_prov = datos["id"]
@@ -1774,16 +1803,22 @@ def iniciar_nomina(parent_pid="", parent=None):
         except Exception:
             saldo_tabla = 0.0
 
-        # Obtener saldo fresco recalculado directamente de base de datos
-        res_calc = recalcular_saldo_proveedor(id_prov)
-        saldo_calc = float(res_calc.get("saldo_pendiente", 0.0))
+        # Obtener saldo fresco recalculado directamente de base de datos con respaldo seguro
+        saldo_calc = saldo_tabla
+        try:
+            res_calc = recalcular_saldo_proveedor(id_prov)
+            if isinstance(res_calc, dict):
+                saldo_calc = float(res_calc.get("saldo_pendiente", saldo_tabla) or 0.0)
+        except Exception:
+            saldo_calc = saldo_tabla
 
         saldo_actual = max(saldo_calc, saldo_tabla)
 
         if saldo_actual <= 0:
             messagebox.showinfo(
                 "Sin saldo pendiente",
-                f"El proveedor '{nombre}' se encuentra al día. No tiene saldo pendiente por liquidar ($0 COP)."
+                f"El proveedor '{nombre}' se encuentra al día. No tiene saldo pendiente por liquidar ($0 COP).",
+                parent=ventana,
             )
             return
 
@@ -1793,7 +1828,7 @@ def iniciar_nomina(parent_pid="", parent=None):
         modal.transient(ventana)
         modal.grab_set()
         modal.configure(bg=t["bg_app"])
-        calcular_geometria_segura(modal, 540, 660, min_w=480, min_h=580)
+        calcular_geometria_segura(modal, 540, 660, min_w=480, min_h=580, modal_padre=ventana)
 
         # Encabezado
         f_top = tk.Frame(modal, bg=t["primary"], padx=16, pady=12)
@@ -1806,6 +1841,10 @@ def iniciar_nomina(parent_pid="", parent=None):
             f_top, text=f"Beneficiario: {nombre} | NIT: {doc}",
             font=("Segoe UI", 10), fg="#E0E7FF", bg=t["primary"]
         ).pack(anchor="w", pady=(2, 0))
+
+        # Botones de Acción fijos abajo (empaquetados antes del cuerpo para evitar recortes)
+        f_btns = tk.Frame(modal, bg=t["bg_surface"], padx=16, pady=12)
+        f_btns.pack(fill="x", side="bottom")
 
         # Cuerpo del formulario
         body = tk.Frame(modal, bg=t["bg_app"], padx=20, pady=16)
@@ -1979,10 +2018,6 @@ def iniciar_nomina(parent_pid="", parent=None):
         e_notas = ttk.Entry(f_extra, font=("Segoe UI", 10))
         e_notas.pack(fill="x", pady=(2, 0))
 
-        # Botones de Acción
-        f_btns = tk.Frame(modal, bg=t["bg_surface"], padx=16, pady=12)
-        f_btns.pack(fill="x", side="bottom")
-
         def procesar_pago():
             try:
                 monto_val = float(e_monto.get().strip().replace("$", "").replace(",", "") or 0.0)
@@ -2019,34 +2054,30 @@ def iniciar_nomina(parent_pid="", parent=None):
             ref = e_ref.get().strip()
             notas = e_notas.get().strip()
 
-            # Selección obligatoria de origen del dinero mostrando los 3 saldos disponibles en vivo
             try:
-                from .selector_fondo_dialog import solicitar_origen_dinero
-            except ImportError:
-                from selector_fondo_dialog import solicitar_origen_dinero
+                # Selección obligatoria de origen del dinero mostrando los 3 saldos disponibles en vivo
+                solicitar_origen_dinero = _importar_solicitar_origen_dinero()
+                sel_f = solicitar_origen_dinero(
+                    modal,
+                    titulo="Origen del Dinero — Pago a Proveedor",
+                    concepto=f"Liquidación / Abono a '{nombre}' (Fecha contable: {f_norm})",
+                    monto=monto_val,
+                    referencia_default=ref,
+                )
+                if not sel_f:
+                    return
 
-            sel_f = solicitar_origen_dinero(
-                modal,
-                titulo=f"Origen del Dinero — Pago a Proveedor",
-                concepto=f"Liquidación / Abono a '{nombre}' (Fecha contable: {f_norm})",
-                monto=monto_val,
-                referencia_default=ref,
-            )
-            if not sel_f:
-                return
+                origen_f = sel_f["origen_fondo"]
+                metodo = sel_f["metodo_pago"]
+                if sel_f.get("referencia"):
+                    ref = sel_f["referencia"]
+                exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
+                mot_exc = sel_f.get("motivo_excepcion", "")
 
-            origen_f = sel_f["origen_fondo"]
-            metodo = sel_f["metodo_pago"]
-            if sel_f.get("referencia"):
-                ref = sel_f["referencia"]
-            exc_neg = bool(sel_f.get("excepcion_saldo_negativo", False))
-            mot_exc = sel_f.get("motivo_excepcion", "")
+                # Protección contra doble clic
+                btn_confirmar.config(state="disabled", text="⏳ Procesando pago...")
+                modal.update_idletasks()
 
-            # Protección contra doble clic
-            btn_confirmar.config(state="disabled", text="⏳ Procesando pago...")
-            modal.update_idletasks()
-
-            try:
                 res = liquidar_proveedor_db(
                     proveedor_id=id_prov,
                     proveedor_nombre=nombre,
@@ -2091,6 +2122,10 @@ def iniciar_nomina(parent_pid="", parent=None):
                     )
                     btn_confirmar.config(state="normal", text="✅ Confirmar Pago")
             except Exception as ex:
+                try:
+                    btn_confirmar.config(state="normal", text="✅ Confirmar Pago")
+                except Exception:
+                    pass
                 mostrar_error(
                     "No se pudo completar el pago",
                     "Ocurrió un problema al registrar el pago al proveedor.",
@@ -2099,7 +2134,6 @@ def iniciar_nomina(parent_pid="", parent=None):
                     contexto="proveedor.pago",
                     operacion="registrar_pago_proveedor",
                 )
-                btn_confirmar.config(state="normal", text="✅ Confirmar Pago")
 
         btn_cancelar = crear_boton(
             f_btns, text="Cancelar", command=modal.destroy,

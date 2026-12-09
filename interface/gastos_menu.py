@@ -696,7 +696,10 @@ def iniciar_gastos(parent_pid="", parent=None):
                 try:
                     from .selector_fondo_dialog import solicitar_origen_dinero
                 except ImportError:
-                    from selector_fondo_dialog import solicitar_origen_dinero
+                    try:
+                        from interface.selector_fondo_dialog import solicitar_origen_dinero
+                    except ImportError:
+                        from selector_fondo_dialog import solicitar_origen_dinero
                 sel_f = solicitar_origen_dinero(
                     modal,
                     titulo="Origen del Dinero — Registrar Gasto",
@@ -784,7 +787,10 @@ def iniciar_gastos(parent_pid="", parent=None):
         try:
             from .selector_fondo_dialog import solicitar_origen_dinero
         except ImportError:
-            from selector_fondo_dialog import solicitar_origen_dinero
+            try:
+                from interface.selector_fondo_dialog import solicitar_origen_dinero
+            except ImportError:
+                from selector_fondo_dialog import solicitar_origen_dinero
 
         sel_f = solicitar_origen_dinero(
             ventana,

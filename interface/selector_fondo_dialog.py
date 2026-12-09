@@ -90,7 +90,10 @@ def solicitar_origen_dinero(
     o None si el usuario cancela.
     """
     monto_req = round(float(monto or 0.0), 2)
-    saldos = obtener_saldos_fondos()
+    try:
+        saldos = obtener_saldos_fondos() or {}
+    except Exception:
+        saldos = {}
     saldo_caja = float(saldos.get("caja_fisica", 0.0) or 0.0)
     saldo_gan = float(saldos.get("fondo_ganancias_operativas", 0.0) or 0.0)
     cuentas_banco = saldos.get("cuentas_bancarias") or [
@@ -102,8 +105,19 @@ def solicitar_origen_dinero(
     dlg.title(titulo or "Seleccionar Origen del Dinero")
     tokens = aplicar_tema(dlg)
     calcular_geometria_segura(dlg, 560, 560, min_w=500, min_h=500, modal_padre=parent)
-    dlg.transient(parent)
-    dlg.grab_set()
+    try:
+        dlg.transient(parent)
+    except Exception:
+        pass
+    try:
+        dlg.lift()
+        dlg.focus_force()
+    except Exception:
+        pass
+    try:
+        dlg.grab_set()
+    except Exception:
+        pass
 
     resultado: Dict[str, Any] = {"valor": None}
 
@@ -374,7 +388,16 @@ def solicitar_origen_dinero(
 
     dlg.protocol("WM_DELETE_WINDOW", _cancelar)
     _refrescar_estado()
-    dlg.wait_window()
+    try:
+        dlg.wait_window()
+    finally:
+        if parent is not None:
+            try:
+                if parent.winfo_exists():
+                    parent.lift()
+                    parent.grab_set()
+            except Exception:
+                pass
     return resultado["valor"]
 
 
