@@ -216,23 +216,23 @@ class TestLiquidarNominaProveedoresUI(unittest.TestCase):
             import interface.database_manager as dm
             import interface.config as cfg
 
-            dm.inicializar_base_datos(db_v)
-
-            # Redirigir rutas SQLite temporales y aislar API para probar flujo local determinista
+            # Redirigir rutas SQLite temporales y aislar variables de entorno / API para probar flujo local determinista
             with (
+                mock.patch.dict(os.environ, {"VMPOS_DB_VENTAS": db_v, "VMPOS_DB_USUARIOS": db_u}),
                 mock.patch.object(cfg, "DB_VENTAS_PATH", db_v),
                 mock.patch.object(cfg, "DB_USUARIOS_PATH", db_u),
                 mock.patch.object(dm, "DB_VENTAS_PATH", db_v),
                 mock.patch.object(dm, "DB_USUARIOS_PATH", db_u),
                 mock.patch.object(fm, "DB_VENTAS_PATH", db_v),
-                mock.patch.object(dm, "conectar_db", lambda db_path=None: sqlite3.connect(db_path or db_v, timeout=10)),
+                mock.patch.object(dm, "conectar_db", lambda db_path=None: sqlite3.connect(db_v, timeout=10)),
                 mock.patch.object(nm, "conectar_usuarios_db", lambda: sqlite3.connect(db_u, timeout=10)),
                 mock.patch.object(nm, "conectar_ventas_db", lambda: sqlite3.connect(db_v, timeout=10)),
                 mock.patch.object(cm, "conectar_ventas_db", lambda: sqlite3.connect(db_v, timeout=10), create=True),
-                mock.patch.object(pm, "conectar_db", lambda db_path=None: sqlite3.connect(db_path or db_v, timeout=10)),
+                mock.patch.object(pm, "conectar_db", lambda db_path=None: sqlite3.connect(db_v, timeout=10)),
                 mock.patch.object(pm, "api", None),
                 mock.patch.object(fm, "api", None),
             ):
+                dm.inicializar_base_datos(db_v)
                 # Sembrar usuarios.db mínimo
                 conn_u = sqlite3.connect(db_u)
                 conn_u.execute("""
