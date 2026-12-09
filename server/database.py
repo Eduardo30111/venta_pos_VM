@@ -457,10 +457,31 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     ("motivo_modificacion_fecha", "TEXT"),
                     ("fecha_modificacion", "TEXT"),
                     ("modificado_por", "TEXT"),
+                    ("cobrado_por_id", "INTEGER"),
+                    ("cobrado_por_nombre", "TEXT"),
+                    ("total_original_orden", "REAL"),
+                    ("cobro_idempotency_key", "TEXT"),
                 ]
                 for c_nom, c_def in cols_v_defs:
                     if c_nom not in cols_vta:
                         _safe_alter_column_direct(cur, f"ALTER TABLE ventas ADD COLUMN {c_nom} {c_def};", f"ventas.{c_nom}")
+                _safe_alter_column_direct(
+                    cur,
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_ventas_cobro_idempotency_key ON ventas(cobro_idempotency_key);",
+                    "uq_ventas_cobro_idempotency_key",
+                )
+
+            cur.execute("PRAGMA table_info(detalles_venta);")
+            cols_dv = {r[1] for r in cur.fetchall()}
+            if cols_dv:
+                cols_dv_defs = [
+                    ("origen_linea", "TEXT DEFAULT 'VENTA'"),
+                    ("responsable_usuario_id", "INTEGER"),
+                    ("responsable_nombre", "TEXT"),
+                ]
+                for c_nom, c_def in cols_dv_defs:
+                    if c_nom not in cols_dv:
+                        _safe_alter_column_direct(cur, f"ALTER TABLE detalles_venta ADD COLUMN {c_nom} {c_def};", f"detalles_venta.{c_nom}")
 
             # 9d. Liquidaciones proveedores, ajustes por dinero de más y auditoría
             cur.execute("PRAGMA table_info(liquidaciones_proveedores);")

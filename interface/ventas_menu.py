@@ -77,6 +77,77 @@ except ImportError:
         normalizar_hora, normalizar_fecha
     )
 
+def calcular_detalles_adicionales_orden(detalles_carrito, detalles_originales):
+    """
+    Compara los ítems actuales del carrito contra las líneas originales de una orden
+    enviada por un operario (`Pendiente_Caja`).
+
+    Devuelve `(detalles_adicionales, orig_faltantes)`:
+    - `detalles_adicionales`: solo las líneas nuevas o incrementos de cantidad agregados en caja.
+    - `orig_faltantes`: líneas originales que falten o tengan menor cantidad en el carrito.
+    """
+    pendientes_orig = []
+    for d in detalles_originales or []:
+        cod = str(d.get("item_codigo") or "").strip().upper()
+        nom = str(d.get("item_nombre") or "").strip().lower()
+        pre = round(float(d.get("precio_vendido", 0.0) or 0.0), 2)
+        cant_val = float(d.get("cantidad", 0.0) or 0.0)
+        if cant_val <= 0:
+            continue
+        pendientes_orig.append({
+            "codigo": cod,
+            "nombre": nom,
+            "precio": pre,
+            "restante": cant_val,
+            "raw": d,
+        })
+
+    detalles_adicionales = []
+    for item in detalles_carrito or []:
+        cod_c = str(item.get("item_codigo") or "").strip().upper()
+        nom_c = str(item.get("item_nombre") or "").strip().lower()
+        pre_c = round(float(item.get("precio_vendido", 0.0) or 0.0), 2)
+        cant_c = float(item.get("cantidad", 0.0) or 0.0)
+        if cant_c <= 0:
+            continue
+
+        restante_linea = cant_c
+        # Emparejamiento exacto (código, precio, nombre) primero; luego fallback por código y precio
+        for pass_exact in (True, False):
+            if restante_linea <= 1e-6:
+                break
+            for orig in pendientes_orig:
+                if orig["restante"] <= 1e-6:
+                    continue
+                if pass_exact:
+                    coincide = (
+                        orig["codigo"] == cod_c
+                        and abs(orig["precio"] - pre_c) < 0.01
+                        and orig["nombre"] == nom_c
+                    )
+                else:
+                    coincide = (
+                        orig["codigo"] == cod_c
+                        and abs(orig["precio"] - pre_c) < 0.01
+                    )
+                if coincide:
+                    usado = min(restante_linea, orig["restante"])
+                    orig["restante"] = round(orig["restante"] - usado, 4)
+                    restante_linea = round(restante_linea - usado, 4)
+                    if restante_linea <= 1e-6:
+                        break
+
+        if restante_linea > 1e-6:
+            nuevo_item = dict(item)
+            cant_extra = int(restante_linea) if float(restante_linea).is_integer() else round(restante_linea, 3)
+            nuevo_item["cantidad"] = cant_extra
+            nuevo_item["subtotal"] = round(pre_c * cant_extra, 2)
+            detalles_adicionales.append(nuevo_item)
+
+    orig_faltantes = [o["raw"] for o in pendientes_orig if o["restante"] > 1e-6]
+    return detalles_adicionales, orig_faltantes
+
+
 def _extraer_error_respuesta_venta(resp):
     """Extrae código HTTP y detalle crudo desde una respuesta de API de ventas."""
     if resp is None:
@@ -694,14 +765,20 @@ class VentanaCatalogo:
     def __init__(self, app):
         self.app = app
         self.top = tk.Toplevel(self.app.ventana)
-        self.top.title(f"{business_mgr.nombre} - Catálogo de Productos y Servicios")
+        self.es_operario = getattr(app, "es_operario", False)
+        titulo_cat = (
+            f"{business_mgr.nombre} - Mis Servicios (Operario)"
+            if self.es_operario
+            else f"{business_mgr.nombre} - Catálogo de Productos y Servicios"
+        )
+        self.top.title(titulo_cat)
         self.top.protocol("WM_DELETE_WINDOW", self.cerrar)
         self.t = aplicar_tema(self.top)
         self.top.configure(bg=self.t["bg_app"])
         calcular_geometria_segura(self.top, 980, 620, 750, 460)
 
         self.busqueda_var = tk.StringVar()
-        self.tipo_var = tk.StringVar(value="Todos")
+        self.tipo_var = tk.StringVar(value="Servicio" if self.es_operario else "Todos")
         self._debounce_id = None
 
         self._crear_ui()
@@ -720,7 +797,7 @@ class VentanaCatalogo:
         header.pack(side="top", fill="x")
         tk.Label(
             header,
-            text="📦 CATÁLOGO DE PRODUCTOS Y SERVICIOS",
+            text="🛎️ CATÁLOGO PRIVADO DE MIS SERVICIOS" if self.es_operario else "📦 CATÁLOGO DE PRODUCTOS Y SERVICIOS",
             font=("Segoe UI", 12, "bold"),
             bg=bg_h,
             fg=fg_h,
@@ -737,6 +814,20 @@ class VentanaCatalogo:
             padx=8,
         ).pack(side="right", padx=12, pady=6)
 
+        if self.es_operario:
+            crear_boton(
+                header,
+                "Gestionar Mis Servicios",
+                command=lambda: self.app._abrir_gestor_servicios_operario(
+                    parent_ref=self.top, on_saved=self.refrescar_datos
+                ),
+                tipo="warning",
+                icono="🛠️",
+                tam_fuente=9,
+                pady=2,
+                padx=8,
+            ).pack(side="right", padx=4, pady=6)
+
         # 2. Barra de Búsqueda y Filtros
         filtro_frame = tk.Frame(self.top, bg=bg_panel, bd=1, relief="solid")
         filtro_frame.pack(side="top", fill="x", padx=12, pady=(8, 4))
@@ -745,7 +836,8 @@ class VentanaCatalogo:
         tipo_box = tk.Frame(filtro_frame, bg=bg_panel)
         tipo_box.pack(side="left", padx=10, pady=6)
         tk.Label(tipo_box, text="Tipo:", font=("Segoe UI", 9, "bold"), bg=bg_panel, fg=fg_main).pack(side="left", padx=(0, 4))
-        for val, txt in [("Todos", "📑 Todos"), ("Fisico", "📦 Físicos"), ("Servicio", "🛎️ Servicios")]:
+        opciones_tipo = [("Servicio", "🛎️ Mis Servicios")] if self.es_operario else [("Todos", "📑 Todos"), ("Fisico", "📦 Físicos"), ("Servicio", "🛎️ Servicios")]
+        for val, txt in opciones_tipo:
             rb = tk.Radiobutton(
                 tipo_box,
                 text=txt,
@@ -852,7 +944,7 @@ class VentanaCatalogo:
 
     def limpiar_filtros(self):
         self.busqueda_var.set("")
-        self.tipo_var.set("Todos")
+        self.tipo_var.set("Servicio" if self.es_operario else "Todos")
         self.entry_busqueda.focus_set()
         self.filtrar_catalogo()
 
@@ -1198,6 +1290,8 @@ class App:
         self.puede_procesar_venta = not self.es_operario
         self.orden_id_activa = None
         self.orden_numero_activa = None
+        self._orden_activa_data = None
+        self._orden_detalles_originales = []
         self.ventas_pendientes_cache = {}
 
         # Registrar apertura de jornada (Fase 3: Para vendedor registra 'Asistencia Marcada (Sin Venta)' sin salario diario)
@@ -1411,13 +1505,22 @@ class App:
         )
         self.btn_catalogo_popup.pack(side="left", padx=6, pady=2)
 
-        # Botón Ventas de Operarios con Notificación Dinámica en Rojo/Verde
-        self.btn_operarios_popup = tk.Button(
-            info_frame, text="📥 Operarios [🟢 0]", command=self.abrir_operarios_popup,
-            font=("Segoe UI", 9, "bold"), bg="#16A34A", fg="white",
-            relief="flat", cursor="hand2", padx=8, pady=2
-        )
-        self.btn_operarios_popup.pack(side="left", padx=6, pady=2)
+        # Botón Ventas de Operarios (solo para roles con cobro en caja) / Gestor Mis Servicios (Operarios)
+        if self.puede_procesar_venta:
+            self.btn_operarios_popup = tk.Button(
+                info_frame, text="📥 Operarios [🟢 0]", command=self.abrir_operarios_popup,
+                font=("Segoe UI", 9, "bold"), bg="#16A34A", fg="white",
+                relief="flat", cursor="hand2", padx=8, pady=2
+            )
+            self.btn_operarios_popup.pack(side="left", padx=6, pady=2)
+        else:
+            self.btn_operarios_popup = None
+
+        if self.es_operario:
+            self.btn_mis_servicios = crear_boton(
+                info_frame, "Mis Servicios", command=self._abrir_gestor_servicios_operario, tipo="warning", icono="🛠️", tam_fuente=9, pady=1, padx=8
+            )
+            self.btn_mis_servicios.pack(side="left", padx=6, pady=2)
 
         if self.es_admin:
             self.btn_venta_atrasada = crear_boton(
@@ -1582,9 +1685,9 @@ class App:
         self.tabla_catalogo = None
         self.tabla_operarios = None
 
-        # Cargar catálogo inicial y arrancar sondeo de operarios
+        # Cargar catálogo inicial y arrancar sondeo de operarios para todo rol que cobra en caja
         self.actualizar_catalogo_live()
-        if self.es_admin:
+        if getattr(self, "puede_procesar_venta", False):
             self.actualizar_ventas_operarios()
         self.actualizar_estado_caja()
         self.actualizar_indicadores_empleado_pos()
@@ -1759,10 +1862,12 @@ class App:
                 self.formato_peso(sub)
             ))
 
-        self.total_general.set(orden.get("total", total_calc))
-        self.actualizar_total()
+        self._orden_activa_data = dict(orden)
+        self._orden_detalles_originales = [dict(d) for d in orden.get("detalles", [])]
         self.orden_id_activa = orden["id"]
         self.orden_numero_activa = orden.get("numero", "")
+        self.total_general.set(orden.get("total", total_calc))
+        self.actualizar_total()
         self.factura_num = self.orden_numero_activa
         self.lbl_factura.config(text=f"🧾 Factura (Operario): {self.factura_num}")
         self.cliente_id_seleccionado = orden.get("cliente_id")
@@ -1907,7 +2012,18 @@ class App:
 
             if hasattr(self, "lbl_ind_nomina_pend"):
                 nom_pend = float(resumen.get("nomina_por_cobrar", 0.0))
-                self.lbl_ind_nomina_pend.config(text=f"🧾 Mi Nómina pendiente: {self.formato_peso(nom_pend)}")
+                com_pend = float(resumen.get("comision_pendiente", 0.0))
+                porc_com = float(resumen.get("porcentaje_comision", 0.0))
+                if getattr(self, "es_operario", False) or porc_com > 0:
+                    suf_pct = f" ({porc_com:.0f}%)" if porc_com > 0 else ""
+                    val_show = com_pend if com_pend > 0 else nom_pend
+                    self.lbl_ind_nomina_pend.config(
+                        text=f"💼 Comisión Pend.{suf_pct}: {self.formato_peso(val_show)}"
+                    )
+                else:
+                    self.lbl_ind_nomina_pend.config(
+                        text=f"🧾 Mi Nómina pendiente: {self.formato_peso(nom_pend)}"
+                    )
 
             if hasattr(self, "lbl_ind_asistencia"):
                 est_asist = resumen.get("asistencia_estado", "No registrada")
@@ -2165,6 +2281,283 @@ class App:
                 stock_str,
                 precio_str
             ))
+
+    def _abrir_gestor_servicios_operario(self, parent_ref=None, on_saved=None):
+        """Gestor completo del catálogo privado de servicios de producción para el operario actual."""
+        parent_win = parent_ref or self.ventana
+        dlg = tk.Toplevel(parent_win)
+        dlg.title("🛠️ Mis Servicios Privados - Operario")
+        dlg.transient(parent_win)
+        dlg.grab_set()
+        t = aplicar_tema(dlg)
+        dlg.configure(bg=t["bg_app"])
+        calcular_geometria_segura(dlg, 920, 600, 740, 460)
+
+        header = tk.Frame(dlg, bg=t["bg_header"])
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text=f"🛠️ CATÁLOGO PRIVADO DE SERVICIOS — {self.user_nombre or 'Operario'}",
+            font=("Segoe UI", 12, "bold"),
+            bg=t["bg_header"],
+            fg=t["text_header"],
+        ).pack(side="left", padx=15, pady=10)
+
+        body = tk.Frame(dlg, bg=t["bg_app"], padx=14, pady=10)
+        body.pack(fill="both", expand=True)
+
+        # Panel superior: formulario de creación/edición
+        form = tk.LabelFrame(
+            body,
+            text=" 📝 Crear o Editar Servicio Privado ",
+            font=("Segoe UI", 10, "bold"),
+            bg=t["bg_surface"],
+            fg=t["text_main"],
+            padx=12,
+            pady=8,
+        )
+        form.pack(fill="x", pady=(0, 8))
+
+        servicio_sel_id = {"id": None, "codigo": None, "estado": "Activo"}
+        var_nombre = tk.StringVar()
+        var_desc = tk.StringVar()
+        var_categoria = tk.StringVar(value="Producción")
+        var_precio_var = tk.BooleanVar(value=False)
+        var_buscar = tk.StringVar()
+        servicios_cache = []
+
+        tk.Label(form, text="Nombre *:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_main"]).grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ent_nombre = tk.Entry(form, textvariable=var_nombre, font=("Segoe UI", 10), width=28, bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_insert"], relief="solid", bd=1)
+        ent_nombre.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+
+        tk.Label(form, text="Precio ($ COP) *:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_main"]).grid(row=0, column=2, sticky="w", padx=(12, 4), pady=4)
+        ent_precio = CurrencyEntry(form, initial_value=0, show_symbol=True, width=18, bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_insert"], relief="solid", bd=1)
+        ent_precio.grid(row=0, column=3, sticky="w", padx=4, pady=4)
+
+        tk.Label(form, text="Descripción:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_main"]).grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ent_desc = tk.Entry(form, textvariable=var_desc, font=("Segoe UI", 9), width=28, bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_insert"], relief="solid", bd=1)
+        ent_desc.grid(row=1, column=1, sticky="ew", padx=4, pady=4)
+
+        tk.Label(form, text="Categoría:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_main"]).grid(row=1, column=2, sticky="w", padx=(12, 4), pady=4)
+        ent_cat = tk.Entry(form, textvariable=var_categoria, font=("Segoe UI", 9), width=18, bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_insert"], relief="solid", bd=1)
+        ent_cat.grid(row=1, column=3, sticky="w", padx=4, pady=4)
+
+        chk_var = tk.Checkbutton(
+            form,
+            text="Permitir precio variable al agregar al carrito",
+            variable=var_precio_var,
+            bg=t["bg_surface"],
+            fg=t["text_main"],
+            activebackground=t["bg_surface"],
+            selectcolor=t["bg_surface_alt"],
+            font=("Segoe UI", 9),
+        )
+        chk_var.grid(row=2, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 4))
+
+        lbl_modo = tk.Label(form, text="➕ Modo: Nuevo servicio privado", font=("Segoe UI", 9, "italic"), bg=t["bg_surface"], fg="#2563EB")
+        lbl_modo.grid(row=2, column=2, columnspan=2, sticky="e", padx=4, pady=(2, 4))
+        form.columnconfigure(1, weight=1)
+
+        def _limpiar_form():
+            servicio_sel_id["id"] = None
+            servicio_sel_id["codigo"] = None
+            servicio_sel_id["estado"] = "Activo"
+            var_nombre.set("")
+            var_desc.set("")
+            var_categoria.set("Producción")
+            var_precio_var.set(False)
+            ent_precio.set_value(0)
+            lbl_modo.config(text="➕ Modo: Nuevo servicio privado", fg="#2563EB")
+            ent_nombre.focus_set()
+
+        # Barra de búsqueda y tabla
+        barra_busq = tk.Frame(body, bg=t["bg_app"])
+        barra_busq.pack(fill="x", pady=(0, 6))
+        tk.Label(barra_busq, text="🔍 Buscar servicio:", font=("Segoe UI", 9, "bold"), bg=t["bg_app"], fg=t["text_main"]).pack(side="left", padx=(0, 6))
+        ent_buscar = tk.Entry(barra_busq, textvariable=var_buscar, font=("Segoe UI", 10), bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_insert"], relief="solid", bd=1)
+        ent_buscar.pack(side="left", fill="x", expand=True, ipady=2)
+
+        table_box = tk.Frame(body, bg=t["bg_surface"], bd=1, relief="solid")
+        table_box.pack(fill="both", expand=True)
+        table_box.rowconfigure(0, weight=1)
+        table_box.columnconfigure(0, weight=1)
+
+        cols = ("ID", "Código", "Servicio", "Descripción", "Categoría", "Precio", "Variable", "Estado")
+        tree_srv = ttk.Treeview(table_box, columns=cols, show="headings", selectmode="browse")
+        anchos = {"ID": 50, "Código": 90, "Servicio": 190, "Descripción": 190, "Categoría": 100, "Precio": 110, "Variable": 65, "Estado": 80}
+        for c in cols:
+            tree_srv.heading(c, text=c)
+            tree_srv.column(c, width=anchos.get(c, 90), anchor="e" if c == "Precio" else ("w" if c in ("Servicio", "Descripción") else "center"))
+        sc_y = ttk.Scrollbar(table_box, orient="vertical", command=tree_srv.yview)
+        tree_srv.configure(yscrollcommand=sc_y.set)
+        tree_srv.grid(row=0, column=0, sticky="nsew")
+        sc_y.grid(row=0, column=1, sticky="ns")
+
+        def _poblar_tabla(*_args):
+            for it in tree_srv.get_children():
+                tree_srv.delete(it)
+            q = var_buscar.get().strip().lower()
+            for s in servicios_cache:
+                texto = f"{s.get('codigo', '')} {s.get('nombre', '')} {s.get('descripcion', '')} {s.get('categoria', '')}".lower()
+                if q and q not in texto:
+                    continue
+                tree_srv.insert(
+                    "",
+                    tk.END,
+                    values=(
+                        s.get("id"),
+                        s.get("codigo", ""),
+                        s.get("nombre", ""),
+                        s.get("descripcion") or "",
+                        s.get("categoria") or "Servicios",
+                        self.formato_peso(float(s.get("precio_venta") or 0.0)),
+                        "Sí" if s.get("precio_variable") else "No",
+                        s.get("estado") or "Activo",
+                    ),
+                )
+
+        def _cargar_servicios():
+            servicios_cache.clear()
+            try:
+                resp = api.get("/servicios?solo_activos=false&size=500")
+                if resp.status_code == 200:
+                    data = resp.json()
+                    items = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                    servicios_cache.extend(items)
+            except Exception as exc:
+                messagebox.showerror("Error", f"No fue posible consultar tus servicios: {exc}", parent=dlg)
+            _poblar_tabla()
+
+        def _sync_catalogo_pos():
+            self.productos_inventario = self.obtener_productos()
+            self.actualizar_catalogo_live()
+            if callable(on_saved):
+                try:
+                    on_saved()
+                except Exception:
+                    pass
+
+        def _guardar_servicio():
+            nom = var_nombre.get().strip()
+            pre = float(ent_precio.get_value() or 0.0)
+            if not nom or pre <= 0:
+                messagebox.showwarning("Datos incompletos", "Ingresa el nombre y un precio mayor a cero.", parent=dlg)
+                return
+            payload = {
+                "nombre": nom,
+                "descripcion": var_desc.get().strip(),
+                "categoria": var_categoria.get().strip() or "Producción",
+                "precio_venta": pre,
+                "tipo_servicio": "Interno",
+                "costo_proveedor": 0.0,
+                "genera_comision": True,
+                "precio_variable": bool(var_precio_var.get()),
+            }
+            try:
+                sid = servicio_sel_id["id"]
+                if sid:
+                    resp = api.put(f"/servicios/{sid}", json=payload)
+                else:
+                    resp = api.post("/servicios", json=payload)
+                if resp.status_code not in (200, 201):
+                    _st, raw = _extraer_error_respuesta_venta(resp)
+                    messagebox.showerror("Error", str(raw), parent=dlg)
+                    return
+                _limpiar_form()
+                _cargar_servicios()
+                _sync_catalogo_pos()
+                messagebox.showinfo("✅ Servicio Guardado", f"El servicio '{nom}' se guardó en tu catálogo privado.", parent=dlg)
+            except Exception as exc:
+                messagebox.showerror("Error", f"No se pudo guardar el servicio: {exc}", parent=dlg)
+
+        def _on_select(_e=None):
+            sel = tree_srv.selection()
+            if not sel:
+                return
+            vals = tree_srv.item(sel[0], "values")
+            if not vals:
+                return
+            sid = int(vals[0])
+            srv = next((s for s in servicios_cache if int(s.get("id", 0)) == sid), None)
+            if not srv:
+                return
+            servicio_sel_id["id"] = sid
+            servicio_sel_id["codigo"] = srv.get("codigo")
+            servicio_sel_id["estado"] = srv.get("estado") or "Activo"
+            var_nombre.set(srv.get("nombre") or "")
+            var_desc.set(srv.get("descripcion") or "")
+            var_categoria.set(srv.get("categoria") or "Producción")
+            var_precio_var.set(bool(srv.get("precio_variable", False)))
+            ent_precio.set_value(float(srv.get("precio_venta") or 0.0))
+            lbl_modo.config(text=f"✏️ Editando: {srv.get('codigo')} - {srv.get('nombre')}", fg="#D97706")
+
+        def _toggle_estado():
+            sel = tree_srv.selection()
+            if not sel:
+                messagebox.showwarning("Selecciona un servicio", "Elige primero un servicio de la tabla.", parent=dlg)
+                return
+            vals = tree_srv.item(sel[0], "values")
+            sid = int(vals[0])
+            srv = next((s for s in servicios_cache if int(s.get("id", 0)) == sid), None)
+            if not srv:
+                return
+            est_actual = str(srv.get("estado") or "Activo")
+            nuevo_est = "Inactivo" if est_actual == "Activo" else "Activo"
+            accion_txt = "desactivar (conservando su historial)" if nuevo_est == "Inactivo" else "reactivar"
+            if not messagebox.askyesno("Confirmar cambio", f"¿Deseas {accion_txt} el servicio '{srv.get('nombre')}'?", parent=dlg):
+                return
+            try:
+                if nuevo_est == "Inactivo":
+                    resp = api.delete(f"/servicios/{sid}")
+                else:
+                    resp = api.patch(f"/inventario/articulo/{srv.get('codigo')}/estado", json={"estado": "Activo"})
+                if resp.status_code not in (200, 204):
+                    _st, raw = _extraer_error_respuesta_venta(resp)
+                    messagebox.showerror("Error", str(raw), parent=dlg)
+                    return
+                _limpiar_form()
+                _cargar_servicios()
+                _sync_catalogo_pos()
+            except Exception as exc:
+                messagebox.showerror("Error", f"No se pudo cambiar el estado: {exc}", parent=dlg)
+
+        def _agregar_al_carrito_desde_gestor():
+            sel = tree_srv.selection()
+            if not sel:
+                messagebox.showwarning("Selecciona un servicio", "Elige primero un servicio de la tabla.", parent=dlg)
+                return
+            vals = tree_srv.item(sel[0], "values")
+            sid = int(vals[0])
+            srv = next((s for s in servicios_cache if int(s.get("id", 0)) == sid), None)
+            if not srv:
+                return
+            if str(srv.get("estado") or "Activo") != "Activo":
+                messagebox.showwarning("Servicio Inactivo", "Reactiva el servicio antes de agregarlo a una orden.", parent=dlg)
+                return
+            precio_u = float(srv.get("precio_venta") or 0.0)
+            if srv.get("precio_variable"):
+                p_in = self.solicitar_precio_variable(srv.get("nombre"), precio_u, parent=dlg)
+                if p_in is None:
+                    return
+                precio_u = p_in
+            self.agregar_producto(srv.get("codigo"), srv.get("nombre"), precio_u)
+            dlg.destroy()
+
+        tree_srv.bind("<<TreeviewSelect>>", _on_select)
+        tree_srv.bind("<Double-1>", lambda _e: _agregar_al_carrito_desde_gestor())
+        var_buscar.trace_add("write", _poblar_tabla)
+
+        footer = tk.Frame(body, bg=t["bg_app"])
+        footer.pack(fill="x", pady=(8, 0))
+        crear_boton(footer, "Guardar Servicio", command=_guardar_servicio, tipo="success", icono="💾", tam_fuente=9).pack(side="left", padx=(0, 6))
+        crear_boton(footer, "Nuevo / Limpiar", command=_limpiar_form, tipo="secondary", icono="➕", tam_fuente=9).pack(side="left", padx=4)
+        crear_boton(footer, "Activar / Desactivar", command=_toggle_estado, tipo="warning", icono="⏯️", tam_fuente=9).pack(side="left", padx=4)
+        crear_boton(footer, "Refrescar", command=_cargar_servicios, tipo="info", icono="🔄", tam_fuente=9).pack(side="left", padx=4)
+        crear_boton(footer, "Cerrar", command=dlg.destroy, tipo="secondary", icono="✖", tam_fuente=9).pack(side="right", padx=(6, 0))
+        crear_boton(footer, "Agregar al Carrito", command=_agregar_al_carrito_desde_gestor, tipo="primary", icono="🛒", tam_fuente=9).pack(side="right", padx=4)
+
+        _cargar_servicios()
+        ent_nombre.focus_set()
 
     def _abrir_modal_servicio_operario(self):
         """Crea un servicio privado visible únicamente para el operario actual."""
@@ -2557,11 +2950,13 @@ class App:
                 self.formato_peso(sub)
             ))
 
-        self.total_general.set(orden.get('total', total_calc))
-        self.actualizar_total()
-        
+        self._orden_activa_data = dict(orden)
+        self._orden_detalles_originales = [dict(d) for d in orden.get('detalles', [])]
         self.orden_id_activa = orden['id']
         self.orden_numero_activa = orden.get('numero', '')
+        self.total_general.set(orden.get('total', total_calc))
+        self.actualizar_total()
+
         self.factura_num = self.orden_numero_activa
         self.lbl_factura.config(text=f"🧾 Factura (Operario): {self.factura_num}")
         self.cliente_id_seleccionado = orden.get('cliente_id')
@@ -2577,6 +2972,8 @@ class App:
         """Cancela la selección de la orden de operario y vuelve a una venta nueva"""
         self.orden_id_activa = None
         self.orden_numero_activa = None
+        self._orden_activa_data = None
+        self._orden_detalles_originales = []
         if hasattr(self, 'banner_frame'):
             self.banner_frame.pack_forget()
         self.limpiar_formulario()
@@ -2938,10 +3335,11 @@ class App:
 
         # Respaldo directo contra `/productos` y `/servicios` centrales
         try:
-            resp_prod = api.get("/productos?size=1000")
+            es_op_rol = str(getattr(self, "rol", "") or "").strip().lower() == "operario"
+            resp_prod = None if es_op_rol else api.get("/productos?size=1000")
             resp_serv = api.get("/servicios?size=1000")
 
-            if resp_prod.status_code == 200:
+            if resp_prod is not None and resp_prod.status_code == 200:
                 prod_data = resp_prod.json()
                 productos = (
                     prod_data.get("items", [])
@@ -3040,9 +3438,16 @@ class App:
             valores = self.tabla.item(item_id, "values")
             if valores and len(valores) >= 4:
                 total_calculado += self.limpiar_precio(valores[3])
-        self.total_general.set(round(total_calculado, 2))
+        total_redondeado = round(total_calculado, 2)
+        self.total_general.set(total_redondeado)
         if hasattr(self, "total_label") and self.total_label:
-            self.total_label.config(text=self.formato_peso(total_calculado))
+            self.total_label.config(text=self.formato_peso(total_redondeado))
+        if getattr(self, "orden_id_activa", None) and hasattr(self, "lbl_banner_orden") and self.lbl_banner_orden:
+            op_nom = (getattr(self, "_orden_activa_data", None) or {}).get("operario_nombre", "Operario")
+            num_ord = getattr(self, "orden_numero_activa", "") or f"#{self.orden_id_activa}"
+            self.lbl_banner_orden.config(
+                text=f"👤 ATENDIENDO ORDEN DE: {op_nom}  |  🧾 {num_ord}  |  💸 Total Actualizado: {self.formato_peso(total_redondeado)}"
+            )
 
     def actualizar_hora(self):
         """Actualizar hora cada segundo"""
@@ -4947,6 +5352,33 @@ class App:
                 recibido_payload = float(recibido)
                 cambio_payload = max(0.0, float(recibido) - float(total))
             orden_id_actual = getattr(self, "orden_id_activa", None)
+            detalles_adicionales_orden = []
+            if orden_id_actual:
+                detalles_adicionales_orden, orig_faltantes = calcular_detalles_adicionales_orden(
+                    detalles_payload,
+                    getattr(self, "_orden_detalles_originales", []),
+                )
+                if orig_faltantes:
+                    if callable(on_error_restore):
+                        on_error_restore()
+                    messagebox.showwarning(
+                        "Trabajo del Operario Requerido",
+                        "No debes eliminar los servicios originales enviados por el operario.\n\n"
+                        "Si deseas complementar la orden, agrega los productos o servicios adicionales junto a los ítems originales.",
+                        parent=parent_err,
+                    )
+                    return None
+                for det_add in detalles_adicionales_orden:
+                    if not det_add.get("item_id"):
+                        if callable(on_error_restore):
+                            on_error_restore()
+                        messagebox.showerror(
+                            "Artículo no identificado",
+                            f"No se pudo identificar en el catálogo central el artículo adicional '{det_add.get('item_nombre') or det_add.get('item_codigo')}'.",
+                            parent=parent_err,
+                        )
+                        return None
+
             autorizado_exceso = bool(getattr(self, "_exceso_credito_autorizado", False))
             operario_nombre = getattr(self, "user_login", None) or getattr(self, "user_nombre", None) or getattr(self, "rol", None) or "Administrador"
 
@@ -4998,6 +5430,8 @@ class App:
                     cobro_payload = {
                         "idempotency_key": idem_key,
                         "pagos": pagos_a_enviar,
+                        "detalles_adicionales": detalles_adicionales_orden,
+                        "terminal_id": term_id,
                         "cliente_id": cliente_id_val,
                         "cliente_documento": doc_cli if doc_cli else None,
                         "autorizado_exceso_credito": autorizado_exceso,
@@ -5104,6 +5538,8 @@ class App:
                         except Exception as e_mat_desc:
                             print(f"Aviso descontando materiales en venta #{id_central}: {e_mat_desc}")
 
+                    operario_nombre_venta = str(venta_respuesta.get("operario_nombre") or operario_nombre)
+
                     # Persistencia local en SQLite para Registro de Ventas, auditoría permanente y modo offline
                     try:
                         guardar_venta_sqlite(
@@ -5111,7 +5547,7 @@ class App:
                             total=total,
                             metodo_pago=metodo_pago,
                             detalles=detalles_payload,
-                            operario_nombre=operario_nombre,
+                            operario_nombre=operario_nombre_venta,
                             cliente_id=cliente_id_val,
                             recibido=recibido_payload,
                             cambio=cambio_payload,
@@ -5131,7 +5567,7 @@ class App:
                     self.actualizar_catalogo_live()
                     self.actualizar_estado_caja()
                     self.actualizar_indicadores_empleado_pos()
-                    if self.es_admin:
+                    if getattr(self, "puede_procesar_venta", False):
                         self.actualizar_ventas_operarios()
 
                     msg_asistencia = self.confirmar_asistencia_y_recaudo_vendedor(
@@ -5580,6 +6016,8 @@ class App:
         self.factura_num = datetime.now().strftime("%Y%m%d%H%M%S")
         self.orden_id_activa = None
         self.orden_numero_activa = None
+        self._orden_activa_data = None
+        self._orden_detalles_originales = []
         self.cliente_id_seleccionado = None
         self._exceso_credito_autorizado = False
         self._venta_idempotency_key = None

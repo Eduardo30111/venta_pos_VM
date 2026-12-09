@@ -32,6 +32,10 @@ class Venta(Base):
     fecha_modificacion = Column(String, nullable=True)
     es_venta_atrasada = Column(Boolean, default=False, nullable=True)
     motivo_modificacion_fecha = Column(String, nullable=True)
+    cobrado_por_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True, index=True)
+    cobrado_por_nombre = Column(String, nullable=True)
+    total_original_orden = Column(Float, nullable=True)
+    cobro_idempotency_key = Column(String, unique=True, index=True, nullable=True)
     snapshot_negocio = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -50,6 +54,9 @@ class DetalleVenta(Base):
     descuento = Column(Float, default=0.0)
     subtotal = Column(Float, nullable=False)
     costo_unitario = Column(Float, nullable=False)
+    origen_linea = Column(String, default="VENTA", nullable=True)
+    responsable_usuario_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    responsable_nombre = Column(String, nullable=True)
 
 
 class Pago(Base):

@@ -54,9 +54,18 @@ async def list_ventas_pendientes_caja(
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
-    result = await db.execute(
-        select(Venta).where(Venta.estado == "Pendiente_Caja").order_by(Venta.id.desc())
-    )
+    rol_norm = (getattr(current_user, "rol", "") or "").strip().lower()
+    if rol_norm in ("administrador", "admin", "gerente", "cajero", "cajera", "vendedor", "vendedora"):
+        stmt = select(Venta).where(Venta.estado == "Pendiente_Caja").order_by(Venta.id.desc())
+    elif rol_norm in ("operario", "operador"):
+        stmt = (
+            select(Venta)
+            .where(Venta.estado == "Pendiente_Caja", Venta.usuario_id == current_user.id)
+            .order_by(Venta.id.desc())
+        )
+    else:
+        raise HTTPException(status_code=403, detail="No autorizado para consultar órdenes de caja.")
+    result = await db.execute(stmt)
     ventas = result.scalars().all()
     res = []
     for v in ventas:
@@ -239,9 +248,11 @@ async def autorizar_pago(
     id: int,
     cobro_data: CobroOrdenCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: Usuario = Depends(require_roles("administrador", "admin", "gerente", "cajero", "vendedor")),
+    current_user: Usuario = Depends(
+        require_roles("administrador", "admin", "gerente", "cajero", "cajera", "vendedor", "vendedora")
+    ),
 ):
-    terminal_id = 1
+    terminal_id = getattr(cobro_data, "terminal_id", None) or 1
     return await VentaService.autorizar_pago_orden(
         db, id, cobro_data, current_user.id, terminal_id, current_user
     )

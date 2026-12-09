@@ -172,7 +172,7 @@ def eliminar_usuario_db(id_usuario):
         return False, f"Error de conexión:\n{e}"
 
 def _actualizar_estado_entradas_remuneracion(*args):
-    """Activa el campo de salario o comisión según el tipo de remuneración, desactivando y reseteando a cero el otro."""
+    """Activa el campo de salario y/o comisión según el tipo de remuneración (`Porcentual`, `Fija`, `Mixta`)."""
     t_nom = tipo_nomina_var.get() if tipo_nomina_var else "Porcentual"
     if entrada_salario_widget and entrada_comision_widget:
         if t_nom == "Fija":
@@ -180,6 +180,9 @@ def _actualizar_estado_entradas_remuneracion(*args):
             entrada_comision_widget.config(state="disabled")
             if comision_porcentaje_var and comision_porcentaje_var.get() != "0.0":
                 comision_porcentaje_var.set("0.0")
+        elif t_nom == "Mixta":
+            entrada_salario_widget.config(state="normal")
+            entrada_comision_widget.config(state="normal")
         else:
             entrada_comision_widget.config(state="normal")
             entrada_salario_widget.config(state="disabled")
@@ -232,6 +235,8 @@ def actualizar_tabla():
         remun = f"{u.get('tipo_remuneracion', 'Porcentual')}"
         if u.get("tipo_remuneracion") == "Fija":
             remun += f" (${u.get('salario_diario', 0):,.0f})"
+        elif u.get("tipo_remuneracion") == "Mixta":
+            remun += f" (${u.get('salario_diario', 0):,.0f} + {u.get('porcentaje_comision', 0):.1f}%)"
         else:
             remun += f" ({u.get('porcentaje_comision', 0):.1f}%)"
 
@@ -302,6 +307,11 @@ def seleccionar_usuario(event=None):
                 salario_diario_var.set(str(u_encontrado.get('salario_diario', 0.0)))
                 if comision_porcentaje_var:
                     comision_porcentaje_var.set("0.0")
+            elif tipo_nom == 'Mixta':
+                salario_diario_var.set(str(u_encontrado.get('salario_diario', 0.0)))
+                comision_val = u_encontrado.get('porcentaje_comision') if u_encontrado.get('porcentaje_comision') is not None else u_encontrado.get('comision_porcentaje', 0.0)
+                if comision_porcentaje_var:
+                    comision_porcentaje_var.set(str(comision_val))
             else:
                 comision_val = u_encontrado.get('porcentaje_comision') if u_encontrado.get('porcentaje_comision') is not None else u_encontrado.get('comision_porcentaje', 0.0)
                 if comision_porcentaje_var:
@@ -342,6 +352,15 @@ def guardar_usuario():
         except ValueError:
             salario = 0.0
         comision = 0.0
+    elif tipo_nom == "Mixta":
+        try:
+            salario = float(salario_diario_var.get())
+        except ValueError:
+            salario = 0.0
+        try:
+            comision = float(comision_porcentaje_var.get()) if comision_porcentaje_var else 0.0
+        except ValueError:
+            comision = 0.0
     else:
         try:
             comision = float(comision_porcentaje_var.get()) if comision_porcentaje_var else 0.0
@@ -564,7 +583,7 @@ def iniciar_usuarios(parent_pid="", parent=None):
         # Fila 4: Esquema Remuneración y Estado
         lbl_tipo_nomina = tk.Label(form_frame, text="📄 Remuneración:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"])
         lbl_tipo_nomina.grid(row=4, column=0, padx=5, pady=2, sticky="w")
-        combo_tipo_nomina = ttk.Combobox(form_frame, textvariable=tipo_nomina_var, values=["Porcentual", "Fija"], state="readonly", width=22, font=("Segoe UI", 9))
+        combo_tipo_nomina = ttk.Combobox(form_frame, textvariable=tipo_nomina_var, values=["Porcentual", "Fija", "Mixta"], state="readonly", width=22, font=("Segoe UI", 9))
         combo_tipo_nomina.grid(row=4, column=1, padx=5, pady=2, sticky="w")
         combo_tipo_nomina.bind("<<ComboboxSelected>>", lambda e: _actualizar_estado_entradas_remuneracion())
 

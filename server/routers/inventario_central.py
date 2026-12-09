@@ -192,6 +192,7 @@ async def obtener_catalogo_endpoint(
     estado: Optional[str] = None,
     proveedor_id: Optional[int] = None,
     proveedor: Optional[str] = None,
+    operario_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -201,13 +202,15 @@ async def obtener_catalogo_endpoint(
     cat_map = {c.id: c.nombre for c in cat_res.scalars().all()}
 
     rol_norm = (current_user.rol or "").strip().lower()
+    es_admin = is_admin_role(current_user)
+    es_operario = (not es_admin) and rol_norm in ("operario", "operador")
     items: List[Dict[str, Any]] = []
 
     # Filtrado base por estado
     debe_ser_activo = solo_activos or (estado == "Activo")
     debe_ser_inactivo = (estado == "Inactivo")
 
-    if not tipo or tipo in ("Todos", "Fisico", "Producto"):
+    if (not es_operario) and (not tipo or tipo in ("Todos", "Fisico", "Producto")):
         q_prod = select(Producto)
         if debe_ser_activo:
             q_prod = q_prod.where(Producto.estado == "Activo")
@@ -223,12 +226,16 @@ async def obtener_catalogo_endpoint(
             q_serv = q_serv.where(Servicio.estado == "Activo")
         elif debe_ser_inactivo:
             q_serv = q_serv.where(Servicio.estado == "Inactivo")
-        if rol_norm == "operario":
+        if es_operario:
+            q_serv = q_serv.where(Servicio.creado_por_operario_id == current_user.id)
+        elif es_admin:
+            if operario_id is not None:
+                q_serv = q_serv.where(Servicio.creado_por_operario_id == int(operario_id))
+        else:
+            # Vendedor / Cajero: solo servicios comerciales compartidos del negocio
             q_serv = q_serv.where(
-                or_(
-                    Servicio.creado_por_operario_id.is_(None),
-                    Servicio.creado_por_operario_id == current_user.id,
-                )
+                Servicio.solo_operarios == False,
+                Servicio.creado_por_operario_id.is_(None),
             )
         res_s = await db.execute(q_serv)
         for s in res_s.scalars().all():
@@ -847,7 +854,7 @@ async def crear_articulo_endpoint(
     tipo = str(datos.tipo_producto or "Fisico").strip()
     rol_norm = (current_user.rol or "").strip().lower()
     if not is_admin_role(current_user):
-        if not (rol_norm == "operario" and tipo == "Servicio"):
+        if not (rol_norm in ("operario", "operador") and tipo == "Servicio"):
             raise HTTPException(
                 status_code=403,
                 detail="Operación restringida: solo un administrador puede crear productos físicos o servicios globales.",
@@ -904,8 +911,8 @@ async def crear_articulo_endpoint(
             porcentaje_comision=pct_com,
             genera_comision=(datos.proveedor_id is None),
             precio_variable=bool(datos.precio_variable),
-            solo_operarios=(rol_norm == "operario"),
-            creado_por_operario_id=(current_user.id if rol_norm == "operario" else None),
+            solo_operarios=(rol_norm in ("operario", "operador")),
+            creado_por_operario_id=(current_user.id if rol_norm in ("operario", "operador") else None),
             estado=datos.estado or "Activo",
         )
         db.add(nuevo_serv)
@@ -1082,7 +1089,7 @@ async def actualizar_articulo_endpoint(
 
     rol_norm = (current_user.rol or "").strip().lower()
     if not is_admin_role(current_user):
-        if not (tipo_actual == "Servicio" and rol_norm == "operario" and obj.creado_por_operario_id == current_user.id):
+        if not (tipo_actual == "Servicio" and rol_norm in ("operario", "operador") and obj.creado_por_operario_id == current_user.id):
             raise HTTPException(
                 status_code=403,
                 detail="Operación restringida: solo un administrador puede editar artículos del catálogo.",
@@ -1184,11 +1191,18 @@ async def cambiar_estado_articulo_endpoint(
     estado: str = Query(...),
     tipo_producto: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: Usuario = Depends(require_admin),
+    current_user: Usuario = Depends(get_current_user),
 ):
     tipo_actual, obj = await _resolver_articulo_existente(db, id_o_codigo, tipo_producto)
     if not obj:
         raise HTTPException(status_code=404, detail=f"Artículo '{id_o_codigo}' no encontrado.")
+    rol_norm = (current_user.rol or "").strip().lower()
+    if not is_admin_role(current_user):
+        if not (tipo_actual == "Servicio" and rol_norm in ("operario", "operador") and obj.creado_por_operario_id == current_user.id):
+            raise HTTPException(
+                status_code=403,
+                detail="Operación restringida: solo un administrador o el operario creador puede cambiar el estado.",
+            )
     est_ant = obj.estado
     obj.estado = estado
     usuario_nom = (f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario)

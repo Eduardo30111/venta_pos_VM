@@ -166,6 +166,15 @@ async def update_usuario(
     for key, value in update_data.items():
         setattr(user, key, value)
 
+    # Si se asignó un % de comisión explícito sin especificar tipo_remuneracion='Fija', habilitar esquema de comisión
+    if (
+        "porcentaje_comision" in update_data
+        and "tipo_remuneracion" not in update_data
+        and float(user.porcentaje_comision or 0.0) > 0.0
+        and str(user.tipo_remuneracion or "").strip().lower() == "fija"
+    ):
+        user.tipo_remuneracion = "Mixta" if float(user.salario_diario or 0.0) > 0.0 else "Porcentual"
+
     # Limpieza absoluta de residuos cruzados al cambiar esquema de remuneración
     if user.tipo_remuneracion == "Fija":
         user.porcentaje_comision = 0.0

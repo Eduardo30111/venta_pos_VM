@@ -22,53 +22,232 @@ router = APIRouter(prefix="/nomina", tags=["nomina"])
 
 _LIQ_NOMINA_LOCK = LazyAsyncLock()
 
-@router.get("/mi-recaudo")
-async def get_mi_recaudo(db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
-    """Obtiene el recaudo pendiente (comisiones), ventas del día y acumulado del mes del usuario logueado"""
-    # 1. Comisiones pendientes acumuladas (Historial total para Nómina)
-    com_result = await db.execute(
-        select(func.coalesce(func.sum(Comision.monto_comision), 0.0))
-        .where(Comision.usuario_id == current_user.id, Comision.estado == 'Pendiente')
-    )
-    total_recaudo = com_result.scalar() or 0.0
-    
-    # 2. Recaudo diario (Solo comisiones de HOY de ventas completadas, se reinicia cada medianoche)
-    today_start = datetime.combine(date.today(), datetime.min.time())
-    com_diario_result = await db.execute(
-        select(func.coalesce(func.sum(Comision.monto_comision), 0.0))
+async def _construir_cuenta_comisiones_usuario(
+    db: AsyncSession,
+    target_user: Usuario,
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+):
+    """Construye el resumen financiero completo de ventas y comisiones de un trabajador."""
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    f_fecha_v = func.coalesce(Venta.fecha, func.date(Venta.created_at))
+
+    # 1. Consultar todas las comisiones del trabajador unidas con Venta y DetalleVenta
+    stmt = (
+        select(Comision, Venta, DetalleVenta)
         .join(Venta, Comision.venta_id == Venta.id)
-        .where(
-            Comision.usuario_id == current_user.id,
-            Comision.estado == 'Pendiente',
-            Venta.estado == 'Completada',
-            Venta.created_at >= today_start
+        .outerjoin(DetalleVenta, Comision.detalle_venta_id == DetalleVenta.id)
+        .where(Comision.usuario_id == target_user.id)
+        .order_by(Comision.id.desc())
+    )
+    if fecha_inicio:
+        stmt = stmt.where(f_fecha_v >= fecha_inicio)
+    if fecha_fin:
+        stmt = stmt.where(f_fecha_v <= fecha_fin)
+
+    res = await db.execute(stmt)
+    rows = res.all()
+
+    comision_generada = 0.0
+    comision_pendiente = 0.0
+    comision_pagada = 0.0
+    comision_en_espera_caja = 0.0
+    comision_hoy = 0.0
+    total_vendido_comisiones = 0.0
+    total_vendido_hoy = 0.0
+    ventas_unicas_activas = set()
+    ventas_unicas_hoy = set()
+    historial = []
+
+    for c, v, det in rows:
+        est_c = str(c.estado or "")
+        est_v = str(v.estado or "")
+        monto_c = float(c.monto_comision or 0.0)
+        val_srv = float(c.valor_servicio or (det.subtotal if det else 0.0) or 0.0)
+        f_op = v.fecha or (v.created_at.strftime("%Y-%m-%d") if v.created_at else (c.created_at.strftime("%Y-%m-%d") if c.created_at else hoy_str))
+        h_op = v.hora or (v.created_at.strftime("%H:%M:%S") if v.created_at else "")
+
+        if est_v != "Anulada" and est_c != "Anulada":
+            if est_c == "Pendiente_Caja" or est_v == "Pendiente_Caja":
+                comision_en_espera_caja = round(comision_en_espera_caja + monto_c, 2)
+            else:
+                comision_generada = round(comision_generada + monto_c, 2)
+                total_vendido_comisiones = round(total_vendido_comisiones + val_srv, 2)
+                ventas_unicas_activas.add(v.id)
+                if est_c == "Pendiente":
+                    comision_pendiente = round(comision_pendiente + monto_c, 2)
+                elif est_c == "Liquidada":
+                    comision_pagada = round(comision_pagada + monto_c, 2)
+                if f_op == hoy_str:
+                    comision_hoy = round(comision_hoy + monto_c, 2)
+                    total_vendido_hoy = round(total_vendido_hoy + val_srv, 2)
+                    ventas_unicas_hoy.add(v.id)
+
+        historial.append(
+            {
+                "id": c.id,
+                "venta_id": v.id,
+                "venta_numero": v.numero or f"V-{v.id}",
+                "fecha": f_op,
+                "hora": h_op,
+                "tipo_item": (det.tipo_item if det else None) or ("Servicio" if c.servicio_id else "Producto"),
+                "item_nombre": (det.item_nombre if det else None) or ("Servicio" if c.servicio_id else "Producto"),
+                "valor_venta": round(val_srv, 2),
+                "utilidad": float(c.utilidad or 0.0),
+                "porcentaje": float(c.porcentaje or 0.0),
+                "monto_comision": round(monto_c, 2),
+                "estado": est_c,
+                "venta_estado": est_v,
+                "cobrado_por": getattr(v, "cobrado_por_nombre", None) or "",
+                "liquidacion_id": c.liquidacion_id,
+            }
+        )
+
+    # 2. Complementar total trabajado/vendido por el usuario aunque alguna línea no haya tenido % o comisión aún
+    v_sum_res = await db.execute(
+        select(func.count(Venta.id), func.coalesce(func.sum(Venta.total), 0.0)).where(
+            Venta.usuario_id == target_user.id,
+            Venta.estado == "Completada",
         )
     )
-    recaudo_diario = float(com_diario_result.scalar() or 0.0)
+    row_vs = v_sum_res.first()
+    total_ventas_completadas_usr = float(row_vs[1] or 0.0) if row_vs else 0.0
 
-    # 3. Ventas hoy
-    ventas_result = await db.execute(
-        select(func.count(Venta.id))
-        .where(Venta.usuario_id == current_user.id, Venta.created_at >= today_start, Venta.estado == 'Completada')
+    # Para ventas de operarios cobradas en caja, el trabajo efectivamente realizado por el operario corresponde a sus líneas
+    det_op_res = await db.execute(
+        select(func.coalesce(func.sum(DetalleVenta.subtotal), 0.0), func.count(func.distinct(Venta.id)))
+        .join(Venta, DetalleVenta.venta_id == Venta.id)
+        .where(
+            Venta.usuario_id == target_user.id,
+            Venta.estado == "Completada",
+            func.coalesce(DetalleVenta.origen_linea, "OPERARIO") != "CAJA",
+        )
     )
-    ventas_hoy = ventas_result.scalar() or 0
-    
-    # 4. Total liquidado este mes
+    row_det_op = det_op_res.first()
+    total_trabajado_propio = float(row_det_op[0] or 0.0) if row_det_op else total_ventas_completadas_usr
+    cant_ventas_usr = int(row_det_op[1] or 0) if row_det_op else int(row_vs[0] or 0 if row_vs else 0)
+
+    det_hoy_res = await db.execute(
+        select(func.coalesce(func.sum(DetalleVenta.subtotal), 0.0), func.count(func.distinct(Venta.id)))
+        .join(Venta, DetalleVenta.venta_id == Venta.id)
+        .where(
+            Venta.usuario_id == target_user.id,
+            Venta.estado == "Completada",
+            f_fecha_v == hoy_str,
+            func.coalesce(DetalleVenta.origen_linea, "OPERARIO") != "CAJA",
+        )
+    )
+    row_det_hoy = det_hoy_res.first()
+    ventas_hoy_cnt = int(row_det_hoy[1] or 0) if row_det_hoy else len(ventas_unicas_hoy)
+    vendido_hoy_val = float(row_det_hoy[0] or 0.0) if row_det_hoy else total_vendido_hoy
+
     first_day_month = datetime(date.today().year, date.today().month, 1)
-    liq_result = await db.execute(
-        select(func.coalesce(func.sum(Liquidacion.total_liquidado), 0.0))
-        .where(Liquidacion.usuario_id == current_user.id, Liquidacion.created_at >= first_day_month, Liquidacion.estado == 'Liquidado')
+    liq_mes_res = await db.execute(
+        select(func.coalesce(func.sum(Liquidacion.total_liquidado), 0.0)).where(
+            Liquidacion.usuario_id == target_user.id,
+            Liquidacion.created_at >= first_day_month,
+            Liquidacion.estado == "Liquidado",
+        )
     )
-    total_mes = liq_result.scalar() or 0.0
-    
+    total_liquidado_mes = float(liq_mes_res.scalar() or 0.0)
+
+    liq_all_res = await db.execute(
+        select(Liquidacion)
+        .where(Liquidacion.usuario_id == target_user.id, Liquidacion.estado != "Anulado")
+        .order_by(Liquidacion.id.desc())
+    )
+    liquidaciones = [
+        {
+            "id": l.id,
+            "codigo_pago": l.codigo_pago or f"LIQ-{l.id}",
+            "fecha": l.fecha_movimiento or (l.created_at.strftime("%Y-%m-%d") if l.created_at else ""),
+            "hora": l.hora_movimiento or (l.created_at.strftime("%H:%M:%S") if l.created_at else ""),
+            "tipo_operacion": l.tipo_operacion or "LIQUIDACION_TOTAL",
+            "metodo_pago": l.metodo_pago or "Efectivo",
+            "total_comisiones": float(l.total_comisiones or 0.0),
+            "total_salario_fijo": float(l.total_salario_fijo or 0.0),
+            "total_liquidado": float(l.total_liquidado or 0.0),
+            "estado": l.estado,
+            "observaciones": l.observaciones or "",
+        }
+        for l in liq_all_res.scalars().all()
+    ]
+
+    nombre_comp = f"{target_user.nombre or ''} {target_user.apellidos or ''}".strip() or target_user.usuario
     return {
-        "recaudo_diario": recaudo_diario,
-        "recaudo_pendiente": float(total_recaudo),
-        "ventas_hoy": int(ventas_hoy),
-        "total_mes": float(total_mes),
-        "porcentaje_comision": float(current_user.porcentaje_comision or 0.0),
-        "tipo_remuneracion": current_user.tipo_remuneracion,
-        "usuario": current_user.usuario
+        "ok": True,
+        "usuario_id": target_user.id,
+        "usuario": target_user.usuario,
+        "nombre_completo": nombre_comp,
+        "rol": target_user.rol,
+        "tipo_remuneracion": target_user.tipo_remuneracion or "Porcentual",
+        "porcentaje_comision": float(target_user.porcentaje_comision or 0.0),
+        "salario_diario": float(target_user.salario_diario or 0.0),
+        "total_vendido": round(total_trabajado_propio or total_vendido_comisiones, 2),
+        "total_vendido_hoy": round(vendido_hoy_val, 2),
+        "ventas_completadas": cant_ventas_usr,
+        "ventas_hoy": ventas_hoy_cnt,
+        "comision_generada": round(comision_generada, 2),
+        "comision_pendiente": round(comision_pendiente, 2),
+        "comision_pagada": round(comision_pagada, 2),
+        "comision_en_espera_caja": round(comision_en_espera_caja, 2),
+        "comision_hoy": round(comision_hoy, 2),
+        "total_liquidado_mes": round(total_liquidado_mes, 2),
+        "historial": historial,
+        "liquidaciones": liquidaciones,
+    }
+
+
+@router.get("/mi-cuenta")
+async def get_mi_cuenta_comisiones(
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    """Devuelve la cuenta completa de ventas y comisiones del empleado autenticado."""
+    return await _construir_cuenta_comisiones_usuario(
+        db, current_user, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin
+    )
+
+
+@router.get("/empleados/{id}/cuenta")
+async def get_cuenta_empleado(
+    id: int,
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    """Permite al Administrador (o al propio trabajador) consultar el estado detallado de su cuenta y comisiones."""
+    if not is_admin_role(current_user) and current_user.id != id:
+        raise HTTPException(status_code=403, detail="Solo un administrador puede consultar la cuenta de otro trabajador.")
+    res = await db.execute(select(Usuario).where(Usuario.id == id))
+    target_user = res.scalars().first()
+    if not target_user:
+        raise HTTPException(status_code=404, detail="Trabajador no encontrado")
+    return await _construir_cuenta_comisiones_usuario(
+        db, target_user, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin
+    )
+
+
+@router.get("/mi-recaudo")
+async def get_mi_recaudo(db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
+    """Obtiene el recaudo pendiente (comisiones), ventas del día y acumulado del usuario logueado."""
+    cuenta = await _construir_cuenta_comisiones_usuario(db, current_user)
+    return {
+        "recaudo_diario": float(cuenta["comision_hoy"]),
+        "recaudo_pendiente": float(cuenta["comision_pendiente"]),
+        "ventas_hoy": int(cuenta["ventas_hoy"]),
+        "total_mes": float(cuenta["total_liquidado_mes"]),
+        "porcentaje_comision": float(cuenta["porcentaje_comision"]),
+        "tipo_remuneracion": cuenta["tipo_remuneracion"],
+        "usuario": cuenta["usuario"],
+        "total_vendido": float(cuenta["total_vendido"]),
+        "comision_generada": float(cuenta["comision_generada"]),
+        "comision_pendiente": float(cuenta["comision_pendiente"]),
+        "comision_pagada": float(cuenta["comision_pagada"]),
+        "comision_en_espera_caja": float(cuenta["comision_en_espera_caja"]),
     }
 
 @router.post("/solicitar-liquidacion")
@@ -611,29 +790,41 @@ async def list_liquidaciones(db: AsyncSession = Depends(get_db), current_user: U
     return liqs
 
 @router.get("/mis-comisiones")
-async def get_mis_comisiones(db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(get_current_user)):
-    """Retorna las comisiones pendientes del usuario logueado con detalles de venta e ítem"""
-    result = await db.execute(
-        select(Comision, Venta.numero, DetalleVenta.item_nombre, DetalleVenta.tipo_item)
+async def get_mis_comisiones(
+    incluir_historial: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    """Retorna las comisiones pendientes (o historial completo) del usuario logueado con detalles de venta e ítem."""
+    stmt = (
+        select(Comision, Venta, DetalleVenta)
         .join(Venta, Comision.venta_id == Venta.id)
         .outerjoin(DetalleVenta, Comision.detalle_venta_id == DetalleVenta.id)
-        .where(Comision.usuario_id == current_user.id, Comision.estado == 'Pendiente')
-        .order_by(Comision.id.desc())
+        .where(Comision.usuario_id == current_user.id)
     )
+    if not incluir_historial:
+        stmt = stmt.where(Comision.estado == "Pendiente")
+    result = await db.execute(stmt.order_by(Comision.id.desc()))
     rows = result.all()
     comisiones = []
-    for c, venta_num, item_nom, tipo_it in rows:
+    for c, v, det in rows:
+        f_txt = (
+            f"{v.fecha} {(v.hora or '')[:5]}".strip()
+            if v and v.fecha
+            else (c.created_at.strftime("%Y-%m-%d %H:%M") if c.created_at else "")
+        )
         comisiones.append({
             "id": c.id,
-            "venta_numero": venta_num or f"V-{c.venta_id}",
-            "fecha": c.created_at.strftime("%Y-%m-%d %H:%M") if c.created_at else "",
-            "tipo_item": tipo_it or ("Servicio" if c.servicio_id else "Producto"),
-            "item_nombre": item_nom or ("Servicio" if c.servicio_id else "Producto"),
+            "venta_id": c.venta_id,
+            "venta_numero": (v.numero if v else None) or f"V-{c.venta_id}",
+            "fecha": f_txt,
+            "tipo_item": (det.tipo_item if det else None) or ("Servicio" if c.servicio_id else "Producto"),
+            "item_nombre": (det.item_nombre if det else None) or ("Servicio" if c.servicio_id else "Producto"),
             "valor_venta": float(c.valor_servicio or 0.0),
             "utilidad": float(c.utilidad or 0.0),
             "porcentaje": float(c.porcentaje or 0.0),
             "monto_comision": float(c.monto_comision or 0.0),
-            "estado": c.estado
+            "estado": c.estado,
         })
     return comisiones
 

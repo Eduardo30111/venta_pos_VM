@@ -10,6 +10,7 @@ from ..schemas.servicio import ServicioCreate, ServicioUpdate, ServicioResponse
 from ..schemas.common import PaginatedResponse
 from ..middleware.auth import get_current_user, is_admin_role
 from ..models.usuario import Usuario
+from ..models.venta import DetalleVenta
 from ..middleware.audit import log_audit
 
 router = APIRouter(prefix="/servicios", tags=["servicios"])
@@ -20,18 +21,36 @@ async def list_servicios(
     page: int = 1,
     size: int = 1000,
     nombre: Optional[str] = None,
+    solo_activos: bool = False,
+    operario_id: Optional[int] = None,
+    incluir_compartidos: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
     query = select(Servicio)
     rol = (current_user.rol or "").strip().lower()
-    if rol == "operario":
-        query = query.where(
-            or_(
-                Servicio.creado_por_operario_id.is_(None),
-                Servicio.creado_por_operario_id == current_user.id,
+    es_admin = is_admin_role(current_user)
+    if es_admin:
+        if operario_id is not None:
+            query = query.where(Servicio.creado_por_operario_id == int(operario_id))
+    elif rol in ("operario", "operador"):
+        if incluir_compartidos:
+            query = query.where(
+                or_(
+                    Servicio.creado_por_operario_id == current_user.id,
+                    and_(Servicio.solo_operarios == False, Servicio.creado_por_operario_id.is_(None)),
+                )
             )
+        else:
+            query = query.where(Servicio.creado_por_operario_id == current_user.id)
+    else:
+        # Vendedores / Cajeros ven únicamente los servicios compartidos del negocio
+        query = query.where(
+            Servicio.solo_operarios == False,
+            Servicio.creado_por_operario_id.is_(None),
         )
+    if solo_activos:
+        query = query.where(Servicio.estado == "Activo")
     if nombre:
         query = query.where(Servicio.nombre.ilike(f"%{nombre}%"))
 
@@ -54,6 +73,13 @@ async def get_servicio(
     servicio = result.scalars().first()
     if not servicio:
         raise HTTPException(status_code=404, detail="Servicio no encontrado")
+    if not is_admin_role(current_user):
+        if bool(servicio.solo_operarios) or servicio.creado_por_operario_id is not None:
+            if servicio.creado_por_operario_id != current_user.id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="No tienes permiso para acceder al servicio privado de otro operario.",
+                )
     return servicio
 
 
@@ -96,7 +122,7 @@ async def create_servicio(
         datos["tipo_servicio"] = "TERCERO"
         datos["genera_comision"] = True
 
-    if rol == "operario" and not es_admin:
+    if rol in ("operario", "operador") and not es_admin:
         datos["solo_operarios"] = True
         datos["creado_por_operario_id"] = current_user.id
     elif not es_admin:
@@ -144,7 +170,7 @@ async def update_servicio(
     rol = (current_user.rol or "").strip().lower()
     es_admin = is_admin_role(current_user)
     if not es_admin:
-        if rol != "operario" or servicio.creado_por_operario_id != current_user.id:
+        if rol not in ("operario", "operador") or servicio.creado_por_operario_id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="Permisos insuficientes: solo puede editar sus propios servicios privados o requiere rol Administrador.",
@@ -152,8 +178,8 @@ async def update_servicio(
 
     estado_anterior = {
         "nombre": servicio.nombre,
-        "precio": servicio.precio,
-        "costo_unitario": getattr(servicio, "costo_unitario", 0.0),
+        "precio_venta": servicio.precio_venta,
+        "costo_proveedor": getattr(servicio, "costo_proveedor", 0.0),
         "porcentaje_comision": servicio.porcentaje_comision,
         "proveedor_id": servicio.proveedor_id,
         "estado": servicio.estado,
@@ -175,8 +201,8 @@ async def update_servicio(
 
     estado_nuevo = {
         "nombre": servicio.nombre,
-        "precio": servicio.precio,
-        "costo_unitario": getattr(servicio, "costo_unitario", 0.0),
+        "precio_venta": servicio.precio_venta,
+        "costo_proveedor": getattr(servicio, "costo_proveedor", 0.0),
         "porcentaje_comision": servicio.porcentaje_comision,
         "proveedor_id": servicio.proveedor_id,
         "estado": servicio.estado,
@@ -213,7 +239,7 @@ async def delete_servicio(
     rol = (current_user.rol or "").strip().lower()
     es_admin = is_admin_role(current_user)
     if not es_admin:
-        if rol != "operario" or servicio.creado_por_operario_id != current_user.id:
+        if rol not in ("operario", "operador") or servicio.creado_por_operario_id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="Permisos insuficientes: solo un administrador o el operario creador puede eliminar este servicio.",
@@ -221,8 +247,33 @@ async def delete_servicio(
     snap = {
         "codigo": servicio.codigo,
         "nombre": servicio.nombre,
-        "precio": getattr(servicio, "precio_venta", getattr(servicio, "precio", 0.0)),
+        "precio": getattr(servicio, "precio_venta", 0.0),
     }
+    res_hist = await db.execute(
+        select(DetalleVenta.id)
+        .where(DetalleVenta.tipo_item == "Servicio", DetalleVenta.item_id == servicio.id)
+        .limit(1)
+    )
+    tiene_historial = res_hist.scalars().first() is not None
+    if tiene_historial:
+        servicio.estado = "Inactivo"
+        await log_audit(
+            db=db,
+            usuario_id=current_user.id,
+            usuario_nombre=current_user.nombre or current_user.usuario,
+            terminal_id=None,
+            terminal_nombre="Terminal",
+            accion="DESACTIVAR",
+            modulo="SERVICIOS",
+            tabla_afectada="servicios",
+            registro_id=str(id),
+            valor_anterior=snap,
+            valor_nuevo={"estado": "Inactivo"},
+            auto_commit=False,
+        )
+        await db.commit()
+        return {"message": "Servicio desactivado para conservar el historial de ventas.", "desactivado": True}
+
     await db.delete(servicio)
     await log_audit(
         db=db,
@@ -238,7 +289,7 @@ async def delete_servicio(
         auto_commit=False,
     )
     await db.commit()
-    return {"message": "Servicio eliminado exitosamente"}
+    return {"message": "Servicio eliminado exitosamente", "desactivado": False}
 
 
 @router.patch("/{id}/estado", response_model=ServicioResponse)
@@ -255,7 +306,7 @@ async def change_estado(
     rol = (current_user.rol or "").strip().lower()
     es_admin = is_admin_role(current_user)
     if not es_admin:
-        if rol != "operario" or servicio.creado_por_operario_id != current_user.id:
+        if rol not in ("operario", "operador") or servicio.creado_por_operario_id != current_user.id:
             raise HTTPException(
                 status_code=403,
                 detail="Permisos insuficientes para cambiar el estado de este servicio.",

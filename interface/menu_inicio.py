@@ -1526,9 +1526,19 @@ class VmPOSDashboard(tk.Toplevel):
                 )
 
                 emp_info = det.get("empleado", {})
+                porc_emp = float(det.get("porcentaje_comision", emp_info.get("comision_porcentaje", 0.0)) or 0.0)
+                tot_vend = float(det.get("total_vendido", 0.0) or 0.0)
+                com_pend = float(det.get("comision_pendiente", 0.0) or 0.0)
+                com_pag = float(det.get("comision_pagada", 0.0) or 0.0)
+                com_esp = float(det.get("comision_en_espera_caja", 0.0) or 0.0)
                 if emp_info:
                     lbl_sub.config(
-                        text=f"Empleado: {emp_info.get('nombre_completo')} ({emp_info.get('rol')}) • Esquema: {emp_info.get('tipo_nomina')} • Solo Lectura"
+                        text=(
+                            f"Empleado: {emp_info.get('nombre_completo')} ({emp_info.get('rol')}) • "
+                            f"Esquema: {emp_info.get('tipo_nomina')} ({porc_emp:.1f}%) • "
+                            f"Vendido/Trabajado: ${tot_vend:,.0f} COP • "
+                            f"Com. Pend.: ${com_pend:,.0f} | Pagada: ${com_pag:,.0f} | En espera caja: ${com_esp:,.0f}"
+                        )
                     )
 
                 lbl_kpi_salario.config(text=f"${float(det.get('total_salario_diario', 0.0)):,.0f} COP")
@@ -1581,7 +1591,7 @@ class VmPOSDashboard(tk.Toplevel):
                         cid = c.get("id")
                         fecha = c.get("fecha", "")
                         tipo = c.get("tipo", "")
-                        vnum = f"#{c['id_venta']}" if c.get("id_venta") else "—"
+                        vnum = c.get("venta_numero") or (f"#{c['id_venta']}" if c.get("id_venta") else "—")
                         inom = c.get("concepto", "")
                         vval = f"${float(c.get('valor_base', 0.0)):,.0f} COP"
                         porc = f"{float(c.get('porcentaje', 0.0)):.1f}%" if float(c.get("porcentaje", 0.0)) > 0 else "—"
@@ -1629,6 +1639,11 @@ class VmPOSDashboard(tk.Toplevel):
             nomina_pend = float(resumen.get("nomina_por_cobrar", 0.0))
             nomina_pagada = float(resumen.get("nomina_total_pagado", 0.0))
             nomina_hoy = float(resumen.get("nomina_devengado_hoy", 0.0))
+            porc_com = float(resumen.get("porcentaje_comision", 0.0))
+            com_pend = float(resumen.get("comision_pendiente", 0.0))
+            com_pag = float(resumen.get("comision_pagada", 0.0))
+            com_esp = float(resumen.get("comision_en_espera_caja", 0.0))
+            tot_vend = float(resumen.get("total_vendido", 0.0))
 
             if hasattr(self, 'lbl_emp_por_cobrar') and self.lbl_emp_por_cobrar.winfo_exists():
                 self.lbl_emp_por_cobrar.config(text=f"${por_cobrar:,.0f} COP")
@@ -1637,17 +1652,27 @@ class VmPOSDashboard(tk.Toplevel):
             if hasattr(self, 'lbl_emp_ventas') and self.lbl_emp_ventas.winfo_exists():
                 self.lbl_emp_ventas.config(text=str(ventas_hoy))
             if hasattr(self, 'lbl_emp_comision') and self.lbl_emp_comision.winfo_exists():
-                self.lbl_emp_comision.config(text=f"${recaudado_hoy:,.0f} COP")
+                if self.es_operario:
+                    self.lbl_emp_comision.config(text=f"${tot_vend:,.0f} COP")
+                else:
+                    self.lbl_emp_comision.config(text=f"${recaudado_hoy:,.0f} COP")
             if hasattr(self, 'lbl_emp_comision_sub') and self.lbl_emp_comision_sub.winfo_exists():
-                self.lbl_emp_comision_sub.config(text=f"Efectivo + Transf. + Abonos hoy")
+                if self.es_operario:
+                    self.lbl_emp_comision_sub.config(text=f"Comisión {porc_com:.0f}% | En caja: ${com_esp:,.0f}")
+                else:
+                    self.lbl_emp_comision_sub.config(text="Efectivo + Transf. + Abonos hoy")
             if hasattr(self, 'lbl_emp_nomina_pend') and self.lbl_emp_nomina_pend.winfo_exists():
                 self.lbl_emp_nomina_pend.config(text=f"${nomina_pend:,.0f} COP")
             if hasattr(self, 'lbl_emp_nomina_pagada_sub') and self.lbl_emp_nomina_pagada_sub.winfo_exists():
                 self.lbl_emp_nomina_pagada_sub.config(
-                    text=f"Devengado hoy: ${nomina_hoy:,.0f} COP | Pagado: ${nomina_pagada:,.0f} COP"
+                    text=(
+                        f"Com. Pend: ${com_pend:,.0f} | Dev. hoy: ${nomina_hoy:,.0f} | Pagado: ${max(nomina_pagada, com_pag):,.0f} COP"
+                        if (self.es_operario or porc_com > 0)
+                        else f"Devengado hoy: ${nomina_hoy:,.0f} COP | Pagado: ${nomina_pagada:,.0f} COP"
+                    )
                 )
             if hasattr(self, 'lbl_emp_mes') and self.lbl_emp_mes.winfo_exists():
-                self.lbl_emp_mes.config(text=f"${nomina_pagada:,.0f} COP")
+                self.lbl_emp_mes.config(text=f"${max(nomina_pagada, com_pag):,.0f} COP")
 
             # Actualizar indicador de asistencia
             self._verificar_asistencia()

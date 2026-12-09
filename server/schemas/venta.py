@@ -94,6 +94,19 @@ class CobroOrdenCreate(BaseModel):
     observaciones: Optional[str] = None
     autorizado_exceso_credito: Optional[bool] = False
     sesion_caja_id: Optional[int] = None
+    terminal_id: Optional[int] = None
+    detalles_adicionales: Optional[List[DetalleVentaCreate]] = None
+    snapshot_negocio: Optional[Dict[str, Any]] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def preparar_adicionales(cls, data: Any):
+        if isinstance(data, dict):
+            d = dict(data)
+            if not d.get("detalles_adicionales") and d.get("items_adicionales"):
+                d["detalles_adicionales"] = d["items_adicionales"]
+            return d
+        return data
 
 
 class AnularVentaRequest(BaseModel):
@@ -165,6 +178,9 @@ class DetalleVentaResponse(BaseModel):
     descuento: float
     subtotal: float
     costo_unitario: Optional[float] = 0.0
+    origen_linea: Optional[str] = "VENTA"
+    responsable_usuario_id: Optional[int] = None
+    responsable_nombre: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -209,6 +225,9 @@ class VentaResponse(BaseModel):
     anulada_at: Optional[str] = None
     created_at: Optional[datetime] = None
     operario_nombre: Optional[str] = None
+    cobrado_por_id: Optional[int] = None
+    cobrado_por_nombre: Optional[str] = None
+    total_original_orden: Optional[float] = None
     total_items: Optional[float] = None
     cuenta_por_cobrar_id: Optional[int] = None
     ya_existia_idempotencia: Optional[bool] = False

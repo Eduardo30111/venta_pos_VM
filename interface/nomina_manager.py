@@ -1853,6 +1853,70 @@ def registrar_pago_nomina(
 # FASE 6: RESUMEN DE VENTAS Y RECAUDO DEL EMPLEADO («Por cobrar», «Total pagado», «Recaudado hoy»)
 # ==============================================================================
 
+def obtener_cuenta_comisiones_servidor(usuario_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """
+    Consulta el resumen e historial autoritativo de comisiones en el servidor central (`/nomina/mi-cuenta`
+    o `/nomina/empleados/{id}/cuenta`). Retorna `None` en pruebas aisladas (`VMPOS_DB_USUARIOS`)
+    o si no hay sesión autenticada contra el servidor.
+    """
+    if os.environ.get("VMPOS_DB_USUARIOS"):
+        return None
+    try:
+        try:
+            from client.api_client import api
+        except ImportError:
+            return None
+        if not getattr(api, "token", None):
+            return None
+        endpoint = f"/nomina/empleados/{int(usuario_id)}/cuenta" if usuario_id is not None else "/nomina/mi-cuenta"
+        resp = api.get(endpoint)
+        if resp is not None and resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _construir_devengos_comisiones_desde_servidor(cuenta_srv: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Adapta `historial` del servidor al formato tabular de `detalle_devengos`."""
+    rows = []
+    lista_hist = cuenta_srv.get("historial") or cuenta_srv.get("historial_comisiones") or []
+    for c in lista_hist:
+        estado_raw = str(c.get("estado") or "Pendiente")
+        est_norm = estado_raw.upper()
+        if est_norm == "LIQUIDADA":
+            est_ui = "PAGADA"
+        elif est_norm == "ANULADA":
+            est_ui = "ANULADA"
+        elif est_norm == "PENDIENTE_CAJA":
+            est_ui = "EN ESPERA CAJA"
+        else:
+            est_ui = "PENDIENTE"
+        vnum = str(c.get("venta_numero") or "").strip()
+        srv_nom = str(c.get("item_nombre") or c.get("servicio_nombre") or "Servicio / Trabajo").strip()
+        concepto_txt = f"{srv_nom} ({vnum})" if vnum else srv_nom
+        valor_base = float(c.get("valor_venta") if c.get("valor_venta") is not None else (c.get("base_neta") or 0.0))
+        rows.append({
+            "id": c.get("id"),
+            "fecha": c.get("fecha") or "",
+            "tipo_concepto": "COMISION_VENTA",
+            "tipo": "COMISION_TRABAJO",
+            "id_venta": c.get("venta_id"),
+            "venta_numero": vnum,
+            "concepto": concepto_txt,
+            "valor_base": valor_base,
+            "base_calculo": valor_base,
+            "porcentaje": float(c.get("porcentaje") or 0.0),
+            "porcentaje_aplicado": float(c.get("porcentaje") or 0.0),
+            "monto": float(c.get("monto_comision") or 0.0),
+            "estado": est_ui,
+            "estado_servidor": estado_raw,
+        })
+    return rows
+
+
 def obtener_resumen_ventas_y_recaudo_empleado(
     usuario_id: Optional[int] = None,
     usuario_nombre: Optional[str] = None,
@@ -2103,6 +2167,66 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         finally:
             conn_u.close()
 
+    porc_comision = float(emp.get("comision_porcentaje") or 0.0)
+    comision_generada = float(saldos_nom.get("comisiones_generadas") or 0.0)
+    comision_pendiente = comision_generada
+    comision_pagada = 0.0
+    comision_en_espera_caja = 0.0
+    comision_hoy = float(devengado_hoy)
+    total_vendido_srv = float(ventas_hoy_facturado)
+    nom_total_dev = float(saldos_nom["total_devengado"])
+    nom_total_pag = float(saldos_nom["total_pagado"])
+    nom_por_cobrar = float(saldos_nom["saldo_pendiente"])
+
+    # En modo conectado (sin VMPOS_DB_USUARIOS), conciliar contra la cuenta central del trabajador
+    cuenta_srv = None
+    if not os.environ.get("VMPOS_DB_USUARIOS"):
+        if str(emp.get("usuario") or "").strip().lower() == str(usuario_nombre or "").strip().lower():
+            cuenta_srv = obtener_cuenta_comisiones_servidor(None)
+        if not cuenta_srv:
+            cuenta_srv = obtener_cuenta_comisiones_servidor(uid)
+
+    if isinstance(cuenta_srv, dict):
+        porc_comision = float(cuenta_srv.get("porcentaje_comision", porc_comision) or 0.0)
+        total_vendido_srv = float(cuenta_srv.get("total_vendido", total_vendido_srv) or 0.0)
+        com_gen_srv = float(cuenta_srv.get("comision_generada") or 0.0)
+        com_pend_srv = float(cuenta_srv.get("comision_pendiente") or 0.0)
+        com_pag_srv = float(cuenta_srv.get("comision_pagada") or 0.0)
+        com_esp_srv = float(cuenta_srv.get("comision_en_espera_caja") or 0.0)
+        com_hoy_srv = float(cuenta_srv.get("comision_hoy") or 0.0)
+
+        comision_generada = com_gen_srv
+        comision_pendiente = com_pend_srv
+        comision_pagada = com_pag_srv
+        comision_en_espera_caja = com_esp_srv
+        if com_hoy_srv > 0:
+            comision_hoy = com_hoy_srv
+            devengado_hoy = max(devengado_hoy, com_hoy_srv)
+        if float(cuenta_srv.get("ventas_hoy_cantidad") or 0) > ventas_hoy_cant:
+            ventas_hoy_cant = int(cuenta_srv.get("ventas_hoy_cantidad") or 0)
+        if float(cuenta_srv.get("ventas_hoy_facturado") or 0.0) > ventas_hoy_facturado:
+            ventas_hoy_facturado = float(cuenta_srv.get("ventas_hoy_facturado") or 0.0)
+        if com_gen_srv > float(saldos_nom["comisiones_generadas"]):
+            nom_total_dev = round(
+                saldos_nom["salarios_generados"] + com_gen_srv + saldos_nom["ajustes_netos"],
+                2,
+            )
+            nom_total_pag = round(max(saldos_nom["total_pagado"], com_pag_srv), 2)
+            otros_netos_pend = max(
+                0.0,
+                round(
+                    saldos_nom["salarios_generados"]
+                    + saldos_nom["ajustes_netos"]
+                    - max(0.0, saldos_nom["total_pagado"] - com_pag_srv),
+                    2,
+                ),
+            )
+            nom_por_cobrar = round(otros_netos_pend + com_pend_srv, 2)
+        elif com_pend_srv == 0.0 and com_pag_srv > 0.0 and saldos_nom["saldo_pendiente"] > 0:
+            # Si fue liquidada únicamente en servidor, evitar cobrar dos veces
+            nom_total_pag = round(max(saldos_nom["total_pagado"], com_pag_srv), 2)
+            nom_por_cobrar = round(max(0.0, nom_total_dev - nom_total_pag), 2)
+
     return {
         "ok": True,
         "usuario_id": uid,
@@ -2122,15 +2246,22 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         "abonos_hoy": round(abonos_hoy, 2),
         "ventas_hoy_cantidad": ventas_hoy_cant,
         "ventas_hoy_facturado": round(ventas_hoy_facturado, 2),
+        "total_vendido": round(total_vendido_srv, 2),
+        "porcentaje_comision": round(porc_comision, 2),
+        "comision_generada": round(comision_generada, 2),
+        "comision_pendiente": round(comision_pendiente, 2),
+        "comision_pagada": round(comision_pagada, 2),
+        "comision_en_espera_caja": round(comision_en_espera_caja, 2),
+        "comision_hoy": round(comision_hoy, 2),
         # Indicadores de Nómina y Comisiones del Empleado (Fase 7)
         "nomina_salario_periodo": round(salario_periodo, 2),
-        "nomina_comisiones_periodo": round(comisiones_periodo, 2),
+        "nomina_comisiones_periodo": round(max(comisiones_periodo, comision_generada), 2),
         "nomina_ajustes_periodo": round(ajustes_periodo, 2),
         "nomina_devengado_hoy": round(devengado_hoy, 2),
-        "nomina_total_devengado": saldos_nom["total_devengado"],
-        "nomina_total_pagado": saldos_nom["total_pagado"],
+        "nomina_total_devengado": round(nom_total_dev, 2),
+        "nomina_total_pagado": round(nom_total_pag, 2),
         "nomina_pagado_periodo": round(pagado_periodo, 2),
-        "nomina_por_cobrar": saldos_nom["saldo_pendiente"],
+        "nomina_por_cobrar": round(nom_por_cobrar, 2),
         "asistencia_estado": asistencia_estado,
         "salario_diario_generado_hoy": salario_diario_generado_hoy
     }
@@ -2248,6 +2379,44 @@ def obtener_detalle_nomina_empleado(
         comisiones_detalle = [d for d in devengos if d["tipo_concepto"] == "COMISION_VENTA"]
         ajustes_detalle = [d for d in devengos if d["tipo_concepto"] in ("AJUSTE_POSITIVO", "AJUSTE_NEGATIVO", "REVERSO_ANULACION")]
 
+        porc_emp = float(emp.get("comision_porcentaje") or 0.0)
+        tot_comisiones = float(saldos["comisiones_generadas"])
+        tot_devengado = float(saldos["total_devengado"])
+        tot_pagado = float(saldos["total_pagado"])
+        por_cobrar_val = float(saldos["saldo_pendiente"])
+        com_pendiente_val = float(resumen.get("comision_pendiente", tot_comisiones) or 0.0)
+        com_pagada_val = float(resumen.get("comision_pagada", 0.0) or 0.0)
+        com_espera_val = float(resumen.get("comision_en_espera_caja", 0.0) or 0.0)
+        tot_vendido_val = float(resumen.get("total_vendido", 0.0) or 0.0)
+
+        # Conciliar detalle e historial autoritativo desde el servidor cuando exista sesión activa
+        cuenta_srv = None
+        if not os.environ.get("VMPOS_DB_USUARIOS"):
+            cuenta_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid)
+            if not cuenta_srv and id_sol_efectivo == uid:
+                cuenta_srv = obtener_cuenta_comisiones_servidor(None)
+        if isinstance(cuenta_srv, dict):
+            porc_emp = float(cuenta_srv.get("porcentaje_comision", porc_emp) or 0.0)
+            tot_vendido_val = float(cuenta_srv.get("total_vendido", tot_vendido_val) or 0.0)
+            com_gen_s = float(cuenta_srv.get("comision_generada") or 0.0)
+            com_pendiente_val = float(cuenta_srv.get("comision_pendiente") or 0.0)
+            com_pagada_val = float(cuenta_srv.get("comision_pagada") or 0.0)
+            com_espera_val = float(cuenta_srv.get("comision_en_espera_caja") or 0.0)
+            com_srv_rows = _construir_devengos_comisiones_desde_servidor(cuenta_srv)
+            if com_srv_rows:
+                otros_dev = [d for d in devengos if d.get("tipo_concepto") != "COMISION_VENTA"]
+                devengos = com_srv_rows + otros_dev
+                comisiones_detalle = com_srv_rows
+            if com_gen_s > tot_comisiones:
+                tot_comisiones = round(com_gen_s, 2)
+                tot_devengado = round(saldos["salarios_generados"] + tot_comisiones + saldos["ajustes_netos"], 2)
+                tot_pagado = round(max(saldos["total_pagado"], com_pagada_val), 2)
+                otros_netos = max(
+                    0.0,
+                    round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pagada_val), 2),
+                )
+                por_cobrar_val = round(otros_netos + com_pendiente_val, 2)
+
         return {
             "ok": True,
             "empleado": {
@@ -2257,16 +2426,21 @@ def obtener_detalle_nomina_empleado(
                 "rol": emp.get("rol", ""),
                 "tipo_nomina": emp.get("tipo_nomina", "Porcentual"),
                 "salario_diario": float(emp.get("salario_diario") or 0.0),
-                "comision_porcentaje": float(emp.get("comision_porcentaje") or 0.0),
+                "comision_porcentaje": round(porc_emp, 2),
                 "regla_devengo": emp.get("regla_devengo") or ("PRIMERA_VENTA" if es_rol_vendedor(emp.get("rol", "")) else "ASISTENCIA_DIRECTA")
             },
             "saldos": saldos,
             "total_salario_diario": saldos["salarios_generados"],
-            "total_comisiones": saldos["comisiones_generadas"],
+            "total_comisiones": round(tot_comisiones, 2),
+            "comision_pendiente": round(com_pendiente_val, 2),
+            "comision_pagada": round(com_pagada_val, 2),
+            "comision_en_espera_caja": round(com_espera_val, 2),
+            "total_vendido": round(tot_vendido_val, 2),
+            "porcentaje_comision": round(porc_emp, 2),
             "total_ajustes": saldos["ajustes_netos"],
-            "total_devengado": saldos["total_devengado"],
-            "total_pagado": saldos["total_pagado"],
-            "por_cobrar": saldos["saldo_pendiente"],
+            "total_devengado": round(tot_devengado, 2),
+            "total_pagado": round(tot_pagado, 2),
+            "por_cobrar": round(por_cobrar_val, 2),
             "resumen": resumen,
             "historial_pagos": pagos,
             "detalle_jornadas": jornadas,
@@ -2491,6 +2665,28 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
             sol_val = r.get("solicitud_liquidacion")
             sol_activa = bool(sol_val and str(sol_val) not in ("0", "None", ""))
 
+            porc_c_loc = float(r.get("comision_porcentaje") or 0.0)
+            tot_com_loc = float(saldos["comisiones_generadas"])
+            tot_dev_loc = float(saldos["total_devengado"])
+            tot_pag_loc = float(saldos["total_pagado"])
+            saldo_p_loc = float(saldos["saldo_pendiente"])
+            if not os.environ.get("VMPOS_DB_USUARIOS"):
+                c_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid)
+                if isinstance(c_srv, dict):
+                    porc_c_loc = max(porc_c_loc, float(c_srv.get("porcentaje_comision") or 0.0))
+                    com_g_s = float(c_srv.get("comision_generada") or 0.0)
+                    com_pend_s = float(c_srv.get("comision_pendiente") or 0.0)
+                    com_pag_s = float(c_srv.get("comision_pagada") or 0.0)
+                    if com_g_s > tot_com_loc:
+                        tot_com_loc = round(com_g_s, 2)
+                        tot_dev_loc = round(saldos["salarios_generados"] + tot_com_loc + saldos["ajustes_netos"], 2)
+                        tot_pag_loc = round(max(saldos["total_pagado"], com_pag_s), 2)
+                        otros_netos = max(
+                            0.0,
+                            round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pag_s), 2),
+                        )
+                        saldo_p_loc = round(otros_netos + com_pend_s, 2)
+
             resultado.append({
                 "id": uid,
                 "usuario": r.get("usuario", ""),
@@ -2501,17 +2697,17 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
                 "estado": r.get("estado") or "Activo",
                 "tipo_nomina": r.get("tipo_nomina") or "Porcentual",
                 "salario_diario": float(r.get("salario_diario") or 0.0),
-                "comision_porcentaje": float(r.get("comision_porcentaje") or 0.0),
+                "comision_porcentaje": round(porc_c_loc, 2),
                 "regla_devengo": regla_norm,
                 "comision_productos": int(r.get("comision_productos", 1) if r.get("comision_productos") is not None else 1),
                 "comision_servicios": int(r.get("comision_servicios", 1) if r.get("comision_servicios") is not None else 1),
                 "comision_fiados": int(r.get("comision_fiados", 0) if r.get("comision_fiados") is not None else 0),
                 "total_salario_diario": saldos["salarios_generados"],
-                "total_comisiones": saldos["comisiones_generadas"],
+                "total_comisiones": round(tot_com_loc, 2),
                 "total_ajustes": saldos["ajustes_netos"],
-                "total_devengado": saldos["total_devengado"],
-                "total_pagado": saldos["total_pagado"],
-                "saldo_pendiente": saldos["saldo_pendiente"],
+                "total_devengado": round(tot_dev_loc, 2),
+                "total_pagado": round(tot_pag_loc, 2),
+                "saldo_pendiente": round(saldo_p_loc, 2),
                 "solicitud_activa": sol_activa,
                 "solicitud_liquidacion": sol_val
             })
