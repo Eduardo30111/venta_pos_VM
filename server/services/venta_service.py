@@ -21,7 +21,7 @@ from ..models.cliente import Cliente
 from ..models.usuario import Usuario
 from ..models.terminal import Terminal
 from ..models.caja import MovimientoFinanciero, MovimientoCaja
-from ..schemas.venta import VentaCreate, CobroOrdenCreate, EditarVentaRequest
+from ..schemas.venta import VentaCreate, CobroOrdenCreate, EditarVentaRequest, ReenviarCajaRequest
 from ..middleware.audit import log_audit
 from ..middleware.auth import is_admin_role
 from .caja_service import CajaService
@@ -309,10 +309,10 @@ class VentaService:
                     status_code=404,
                     detail=f"Producto '{item.item_nombre}' ({item.item_codigo}) no existe en el inventario central.",
                 )
-            if str(producto.estado or "Activo").strip().lower() == "inactivo":
+            if str(producto.estado or "Activo").strip().lower() in ("inactivo", "eliminado"):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"El producto '{producto.nombre}' está inactivo.",
+                    detail=f"El producto '{producto.nombre}' no está disponible (inactivo o eliminado).",
                 )
 
             sv_ant = float(producto.stock_vitrina or 0.0)
@@ -1047,6 +1047,11 @@ class VentaService:
                         status_code=400,
                         detail=f"La orden no está pendiente de caja (Estado actual: {venta.estado})",
                     )
+                if getattr(cobro_data, "detalles_modificados", None) or getattr(cobro_data, "detalles_reemplazo", None):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="No está permitido modificar precio o cantidad de los servicios enviados por el operario desde caja. Use «Devolver al operario».",
+                    )
 
                 ahora = datetime.now()
                 f_str = ahora.strftime("%Y-%m-%d")
@@ -1294,23 +1299,43 @@ class VentaService:
                         hora_str=h_str,
                     )
 
+                usuarios_cache: Dict[int, Usuario] = {}
                 com_res = await db.execute(select(Comision).with_for_update().where(Comision.venta_id == venta.id))
                 for c in com_res.scalars().all():
-                    if factor_desc_orden < 0.999999 and c.estado in ("Pendiente_Caja", "Pendiente"):
+                    if c.estado in ("Pendiente_Caja", "Pendiente"):
+                        u_ben_id = int(c.usuario_id)
+                        if u_ben_id not in usuarios_cache:
+                            u_ben_r = await db.execute(select(Usuario).where(Usuario.id == u_ben_id))
+                            usuarios_cache[u_ben_id] = u_ben_r.scalars().first()
+                        u_ben = usuarios_cache.get(u_ben_id)
+                        pct_c_act = float(c.porcentaje or 0.0)
+                        tipo_rem_ben = str(getattr(u_ben, "tipo_remuneracion", "") or "").strip().lower() if u_ben else ""
+                        if u_ben is not None:
+                            if tipo_rem_ben == "fija":
+                                pct_c_act = 0.0
+                            else:
+                                pct_c_act = float(u_ben.porcentaje_comision or 0.0)
+
+                        if pct_c_act <= 0.0:
+                            c.porcentaje = 0.0
+                            c.monto_comision = 0.0
+                            c.estado = "Anulada"
+                            continue
+
                         val_orig = float(c.valor_servicio or 0.0)
                         costo_c = float(c.costo_servicio or 0.0)
-                        val_neto = round(val_orig * factor_desc_orden, 2)
+                        val_neto = round(val_orig * factor_desc_orden, 2) if factor_desc_orden < 0.999999 else val_orig
                         util_neta = round(max(0.0, val_neto - costo_c), 2)
                         base_c = util_neta if costo_c > 0 else val_neto
                         c.valor_servicio = val_neto
                         c.utilidad = util_neta
-                        c.monto_comision = round(base_c * (float(c.porcentaje or 0.0) / 100.0), 2)
+                        c.porcentaje = round(pct_c_act, 4)
+                        c.monto_comision = round(base_c * (pct_c_act / 100.0), 2)
                     if c.estado == "Pendiente_Caja":
                         c.estado = "Pendiente"
 
                 # Asegurar comisión individual únicamente sobre líneas de SERVICIO con origen_linea='OPERARIO'
                 # (nunca sobre productos físicos ni sobre artículos agregados por Caja)
-                usuarios_cache: Dict[int, Usuario] = {}
                 for d_op in todos_detalles:
                     if (d_op.origen_linea or "OPERARIO") != "OPERARIO":
                         continue
@@ -1661,10 +1686,10 @@ class VentaService:
                     raise HTTPException(status_code=404, detail=f"No existe la venta #{venta_id}")
                 if venta.estado == "Anulada":
                     raise HTTPException(status_code=400, detail="No se puede editar una venta anulada.")
-                if venta.estado == "Pendiente_Caja":
+                if venta.estado in ("Pendiente_Caja", "Devuelta_Operario"):
                     raise HTTPException(
-                        status_code=400,
-                        detail="No se puede editar una orden en estado Pendiente_Caja. Cobre o anule la orden primero.",
+                        status_code=403,
+                        detail="No se pueden modificar desde aquí órdenes en cola de caja o devueltas. Use «Devolver al operario» / «Reenviar a caja».",
                     )
 
                 ahora = datetime.now()
@@ -2204,3 +2229,303 @@ class VentaService:
             except Exception as e:
                 await db.rollback()
                 raise HTTPException(status_code=400, detail=str(e))
+
+    @staticmethod
+    async def devolver_orden_a_operario(
+        db: AsyncSession,
+        venta_id: int,
+        usuario: Usuario,
+        motivo: Optional[str] = None,
+        terminal_id: int = 1,
+    ) -> Venta:
+        rol_norm = (getattr(usuario, "rol", "") or "").strip().lower()
+        if rol_norm not in ("administrador", "admin", "gerente", "vendedor", "vendedora", "cajero", "cajera"):
+            raise HTTPException(
+                status_code=403,
+                detail="No autorizado: solo personal de caja o administración puede devolver órdenes al operario.",
+            )
+
+        async with _VENTA_LOCK:
+            try:
+                res = await db.execute(select(Venta).with_for_update().where(Venta.id == venta_id))
+                venta = res.scalars().first()
+                if not venta:
+                    raise HTTPException(status_code=404, detail="Orden no encontrada")
+                if venta.estado == "Devuelta_Operario":
+                    return await VentaService.hidratar_venta(db, venta, ya_existia=True)
+                if venta.estado != "Pendiente_Caja":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Solo se pueden devolver al operario órdenes pendientes en caja "
+                            f"(estado actual: {venta.estado}). Las ventas ya cobradas usan devolución financiera."
+                        ),
+                    )
+
+                com_res = await db.execute(select(Comision).with_for_update().where(Comision.venta_id == venta.id))
+                for com in com_res.scalars().all():
+                    if com.estado == "Liquidada":
+                        raise HTTPException(status_code=400, detail="La orden tiene comisiones liquidadas y no puede devolverse.")
+                    if com.estado in ("Pendiente_Caja", "Pendiente"):
+                        await db.delete(com)
+
+                cxp_res = await db.execute(
+                    select(CuentaPorPagar).with_for_update().where(CuentaPorPagar.venta_id == venta.id)
+                )
+                provs_af = set()
+                for cxp in cxp_res.scalars().all():
+                    if cxp.estado == "Pagada" or float(cxp.monto_pagado or 0.0) > 0.01:
+                        raise HTTPException(status_code=400, detail="La orden tiene pagos a proveedor y no puede devolverse.")
+                    provs_af.add(cxp.proveedor_id)
+                    await db.delete(cxp)
+
+                det_res = await db.execute(select(DetalleVenta).where(DetalleVenta.venta_id == venta.id))
+                dets = det_res.scalars().all()
+                snap_detalles = [
+                    {
+                        "codigo": d.item_codigo,
+                        "nombre": d.item_nombre,
+                        "precio": float(d.precio_vendido or 0.0),
+                        "cantidad": float(d.cantidad or 1.0),
+                        "subtotal": float(d.subtotal or 0.0),
+                    }
+                    for d in dets
+                ]
+
+                ahora = datetime.now()
+                f_str = ahora.strftime("%Y-%m-%d")
+                h_str = ahora.strftime("%H:%M:%S")
+                ts_str = f"{f_str} {h_str}"
+                cajero_nom = f"{usuario.nombre or ''} {usuario.apellidos or ''}".strip() or usuario.usuario
+                motivo_clean = (motivo or "").strip() or "Devuelta desde caja para corrección de datos"
+
+                venta.estado = "Devuelta_Operario"
+                venta.devuelta_por_id = usuario.id
+                venta.devuelta_por_nombre = cajero_nom
+                venta.motivo_devolucion_operario = motivo_clean
+                venta.fecha_devolucion_operario = ts_str
+                venta.veces_devuelta = int(venta.veces_devuelta or 0) + 1
+
+                await db.flush()
+                for pid_af in provs_af:
+                    await VentaService._recalcular_acumulados_proveedor(db, pid_af)
+
+                await log_audit(
+                    db=db,
+                    usuario_id=usuario.id,
+                    usuario_nombre=cajero_nom,
+                    terminal_id=terminal_id,
+                    terminal_nombre="Terminal",
+                    accion="DEVOLVER_A_OPERARIO",
+                    modulo="VENTAS",
+                    tabla_afectada="ventas",
+                    registro_id=str(venta.id),
+                    valor_anterior={"estado": "Pendiente_Caja", "total": float(venta.total or 0.0), "detalles": snap_detalles},
+                    valor_nuevo={
+                        "estado": "Devuelta_Operario",
+                        "devuelta_por": cajero_nom,
+                        "operario_destino": venta.operario_nombre,
+                        "motivo": motivo_clean,
+                        "fecha_devolucion": ts_str,
+                        "veces_devuelta": venta.veces_devuelta,
+                    },
+                    auto_commit=False,
+                )
+                await db.commit()
+                await db.refresh(venta)
+                return await VentaService.hidratar_venta(db, venta, ya_existia=False)
+            except HTTPException:
+                await db.rollback()
+                raise
+            except Exception as e:
+                await db.rollback()
+                traceback.print_exc()
+                raise HTTPException(
+                    status_code=500,
+                    detail="Ocurrió un problema interno al devolver la orden al operario.",
+                )
+
+    @staticmethod
+    async def reenviar_orden_a_caja(
+        db: AsyncSession,
+        venta_id: int,
+        req: ReenviarCajaRequest,
+        usuario: Usuario,
+    ) -> Venta:
+        if not req.detalles:
+            raise HTTPException(status_code=400, detail="La orden debe contener al menos un servicio o artículo.")
+
+        async with _VENTA_LOCK:
+            try:
+                res = await db.execute(select(Venta).with_for_update().where(Venta.id == venta_id))
+                venta = res.scalars().first()
+                if not venta:
+                    raise HTTPException(status_code=404, detail="Orden no encontrada")
+
+                es_adm = is_admin_role(usuario)
+                if not es_adm and venta.usuario_id != usuario.id:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="No autorizado: solo el operario creador de la orden puede corregirla y reenviarla a caja.",
+                    )
+                if venta.estado != "Devuelta_Operario":
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"La orden debe estar en estado Devuelta_Operario para reenviarla a caja (actual: {venta.estado}).",
+                    )
+
+                op_res = await db.execute(select(Usuario).where(Usuario.id == venta.usuario_id))
+                op_user = op_res.scalars().first() or usuario
+                op_nombre = f"{op_user.nombre or ''} {op_user.apellidos or ''}".strip() or op_user.usuario
+                actor_nombre = f"{usuario.nombre or ''} {usuario.apellidos or ''}".strip() or usuario.usuario
+
+                ahora = datetime.now()
+                f_str = ahora.strftime("%Y-%m-%d")
+                h_str = ahora.strftime("%H:%M:%S")
+                ts_str = f"{f_str} {h_str}"
+                term_id = req.terminal_id or venta.terminal_id or 1
+
+                det_ant_res = await db.execute(select(DetalleVenta).where(DetalleVenta.venta_id == venta.id))
+                dets_ant = det_ant_res.scalars().all()
+                snap_ant = [
+                    {
+                        "codigo": d.item_codigo,
+                        "nombre": d.item_nombre,
+                        "precio": float(d.precio_vendido or 0.0),
+                        "cantidad": float(d.cantidad or 1.0),
+                        "subtotal": float(d.subtotal or 0.0),
+                    }
+                    for d in dets_ant
+                ]
+                total_ant = float(venta.total or 0.0)
+
+                # Limpiar provisionales antes de recrear detalles
+                await db.execute(delete(Comision).where(Comision.venta_id == venta.id, Comision.estado.in_(["Pendiente_Caja", "Pendiente"])))
+                cxp_old_res = await db.execute(select(CuentaPorPagar).where(CuentaPorPagar.venta_id == venta.id, CuentaPorPagar.estado == "Pendiente_Caja"))
+                provs_af = {c.proveedor_id for c in cxp_old_res.scalars().all() if c.proveedor_id}
+                await db.execute(delete(CuentaPorPagar).where(CuentaPorPagar.venta_id == venta.id, CuentaPorPagar.estado == "Pendiente_Caja"))
+
+                # Revertir stock si las líneas previas incluían productos físicos
+                for d_old in dets_ant:
+                    if str(d_old.tipo_item or "").strip().lower() in ("producto", "productos"):
+                        p_r = await db.execute(select(Producto).with_for_update().where(Producto.id == d_old.item_id))
+                        prod_old = p_r.scalars().first()
+                        if prod_old:
+                            sv_a = float(prod_old.stock_vitrina or 0.0)
+                            sb_a = float(prod_old.stock_bodega or 0.0)
+                            sv_d = round(sv_a + float(d_old.cantidad or 0.0), 4)
+                            prod_old.stock_vitrina = sv_d
+                            prod_old.stock = round(sb_a + sv_d, 4)
+
+                await db.execute(delete(DetalleVenta).where(DetalleVenta.venta_id == venta.id))
+                await db.flush()
+
+                # Resolver cliente si se actualizó
+                if req.cliente_id and int(req.cliente_id) > 0:
+                    cli_r = await db.execute(select(Cliente).where(Cliente.id == int(req.cliente_id)))
+                    cli_obj = cli_r.scalars().first()
+                    if cli_obj:
+                        venta.cliente_id = cli_obj.id
+                        venta.cliente_documento = cli_obj.documento
+                elif req.cliente_documento is not None:
+                    raw_d = str(req.cliente_documento).strip()
+                    es_cf = raw_d.lower() in ("", "consumidor final", "cf", "none", "null")
+                    if es_cf:
+                        venta.cliente_id = None
+                        venta.cliente_documento = "Consumidor Final"
+                    else:
+                        cli_d = await db.execute(select(Cliente).where(Cliente.documento == raw_d))
+                        cli_obj = cli_d.scalars().first()
+                        venta.cliente_id = cli_obj.id if cli_obj else None
+                        venta.cliente_documento = cli_obj.documento if cli_obj else raw_d
+
+                if req.observaciones is not None:
+                    venta.observaciones = req.observaciones
+
+                subtotal_nuevo = round(
+                    sum(VentaService._calcular_subtotal_neto_linea(it, float(it.cantidad)) for it in req.detalles),
+                    2,
+                )
+                desc_nuevo = round(float(req.descuento or 0.0), 2)
+                total_nuevo = round(max(0.0, subtotal_nuevo - desc_nuevo), 2)
+                factor_desc = (
+                    round(total_nuevo / subtotal_nuevo, 8)
+                    if (subtotal_nuevo > 0 and desc_nuevo > 0)
+                    else 1.0
+                )
+
+                venta.subtotal = subtotal_nuevo
+                venta.descuento = desc_nuevo
+                venta.total = total_nuevo
+                venta.total_original_orden = total_nuevo
+                venta.estado = "Pendiente_Caja"
+                venta.fecha_reenvio_caja = ts_str
+                venta.modificado_por = actor_nombre
+                venta.fecha_modificacion = ts_str
+
+                for item in req.detalles:
+                    await VentaService._registrar_linea_venta(
+                        db=db,
+                        venta=venta,
+                        item=item,
+                        usuario_comision=op_user,
+                        op_nombre=op_nombre,
+                        terminal_id=term_id,
+                        f_str=f_str,
+                        h_str=h_str,
+                        estado_destino="Pendiente_Caja",
+                        origen_linea="OPERARIO",
+                        responsable_usuario_id=op_user.id,
+                        responsable_nombre=op_nombre,
+                        solo_servicios_compartidos_caja=False,
+                        factor_descuento_orden=factor_desc,
+                    )
+
+                await db.flush()
+                for pid_af in provs_af:
+                    await VentaService._recalcular_acumulados_proveedor(db, pid_af)
+
+                snap_new = [
+                    {
+                        "codigo": it.item_codigo,
+                        "nombre": it.item_nombre,
+                        "precio": float(it.precio_vendido or 0.0),
+                        "cantidad": float(it.cantidad or 1.0),
+                        "subtotal": VentaService._calcular_subtotal_neto_linea(it, float(it.cantidad)),
+                    }
+                    for it in req.detalles
+                ]
+
+                await log_audit(
+                    db=db,
+                    usuario_id=usuario.id,
+                    usuario_nombre=actor_nombre,
+                    terminal_id=term_id,
+                    terminal_nombre="Terminal",
+                    accion="REENVIAR_A_CAJA",
+                    modulo="VENTAS",
+                    tabla_afectada="ventas",
+                    registro_id=str(venta.id),
+                    valor_anterior={"estado": "Devuelta_Operario", "total": total_ant, "detalles": snap_ant},
+                    valor_nuevo={
+                        "estado": "Pendiente_Caja",
+                        "total": total_nuevo,
+                        "detalles": snap_new,
+                        "fecha_reenvio": ts_str,
+                        "motivo": f"Reenvío corregido tras devolución: {venta.motivo_devolucion_operario or ''}",
+                    },
+                    auto_commit=False,
+                )
+                await db.commit()
+                await db.refresh(venta)
+                return await VentaService.hidratar_venta(db, venta, ya_existia=False)
+            except HTTPException:
+                await db.rollback()
+                raise
+            except Exception as e:
+                await db.rollback()
+                traceback.print_exc()
+                raise HTTPException(
+                    status_code=500,
+                    detail="Ocurrió un problema interno al reenviar la orden corregida a caja.",
+                )

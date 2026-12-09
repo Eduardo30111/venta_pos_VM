@@ -96,8 +96,25 @@ def _asegurar_respuesta_ok(resp) -> Any:
 # 2. CATÁLOGO UNIFICADO DE ARTÍCULOS (PRODUCTOS FÍSICOS Y SERVICIOS)
 # ==============================================================================
 
-# Caché en memoria de último catálogo conocido para supervivencia a caídas de red o desconexiones
+# Caché en memoria de último catálogo comercial conocido para supervivencia a caídas de red o desconexiones
 _MEMORIA_CATALOGO_CACHE: List[Dict[str, Any]] = []
+
+
+def limpiar_cache_catalogo():
+    """Limpia explícitamente la caché en memoria del catálogo."""
+    global _MEMORIA_CATALOGO_CACHE
+    _MEMORIA_CATALOGO_CACHE = []
+
+
+def _es_item_privado_operario(it: Dict[str, Any]) -> bool:
+    if not isinstance(it, dict):
+        return False
+    return bool(
+        it.get("solo_operarios")
+        or it.get("es_servicio_operario")
+        or it.get("creado_por_operario_id") is not None
+        or str(it.get("operario_nombre") or "").strip()
+    )
 
 
 def _obtener_catalogo_sqlite_fallback(
@@ -129,6 +146,7 @@ def _obtener_catalogo_sqlite_fallback(
                        p.estado, p.codigo_barras, p.descripcion, prov.nombre as prov_nombre
                 FROM productos p
                 LEFT JOIN proveedores prov ON p.proveedor_id = prov.id
+                WHERE LOWER(COALESCE(p.estado, 'Activo')) != 'eliminado'
             """
             cur.execute(sql_p)
             for r in cur.fetchall():
@@ -169,25 +187,29 @@ def _obtener_catalogo_sqlite_fallback(
             s_cols = {r[1] for r in cur.fetchall()}
             s_precio = "s.precio" if "precio" in s_cols else ("s.precio_venta" if "precio_venta" in s_cols else "0.0")
             s_costo = "s.costo" if "costo" in s_cols else ("s.costo_proveedor" if "costo_proveedor" in s_cols else "0.0")
-            where_priv = ""
-            if (not incluir_servicios_operarios) and ("solo_operarios" in s_cols or "creado_por_operario_id" in s_cols):
-                conds_priv = []
+            s_solo_op_col = "s.solo_operarios" if "solo_operarios" in s_cols else "0"
+            s_creado_op_col = "s.creado_por_operario_id" if "creado_por_operario_id" in s_cols else "NULL"
+            conds_srv = ["LOWER(COALESCE(s.estado, 'Activo')) != 'eliminado'"]
+            if not incluir_servicios_operarios:
                 if "solo_operarios" in s_cols:
-                    conds_priv.append("COALESCE(s.solo_operarios, 0) = 0")
+                    conds_srv.append("COALESCE(s.solo_operarios, 0) = 0")
                 if "creado_por_operario_id" in s_cols:
-                    conds_priv.append("s.creado_por_operario_id IS NULL")
-                if conds_priv:
-                    where_priv = " WHERE " + " AND ".join(conds_priv)
+                    conds_srv.append("s.creado_por_operario_id IS NULL")
+            where_priv = " WHERE " + " AND ".join(conds_srv)
 
             sql_s = f"""
                 SELECT s.id, s.codigo, s.nombre, s.categoria, s.unidad_medida,
                        {s_precio}, {s_costo}, s.proveedor_id,
-                       s.estado, s.codigo_barras, s.descripcion, prov.nombre as prov_nombre
+                       s.estado, s.codigo_barras, s.descripcion, prov.nombre as prov_nombre,
+                       {s_solo_op_col} as solo_op, {s_creado_op_col} as creado_op_id
                 FROM servicios s
                 LEFT JOIN proveedores prov ON s.proveedor_id = prov.id{where_priv}
             """
             cur.execute(sql_s)
             for r in cur.fetchall():
+                solo_op_val = bool(r[12]) if r[12] is not None else False
+                creado_op_val = r[13]
+                es_priv_srv = solo_op_val or (creado_op_val is not None)
                 items.append({
                     "id": r[0],
                     "codigo": r[1] or "",
@@ -210,6 +232,9 @@ def _obtener_catalogo_sqlite_fallback(
                     "estado": r[8] or "Activo",
                     "codigo_barras": r[9] or "",
                     "descripcion": r[10] or "",
+                    "solo_operarios": solo_op_val,
+                    "creado_por_operario_id": creado_op_val,
+                    "es_servicio_operario": es_priv_srv,
                 })
     except Exception as ex:
         print(f"Advertencia en catálogo SQLite local: {ex}")
@@ -229,6 +254,7 @@ def obtener_catalogo(
     proveedor=None,
     disponibilidad=None,
     incluir_servicios_operarios: bool = False,
+    excluir_privados_operarios: Optional[bool] = None,
     conn=None
 ) -> List[Dict[str, Any]]:
     from interface.table_filter_sorter import normalizar_texto, coincide_busqueda
@@ -259,7 +285,11 @@ def obtener_catalogo(
             if isinstance(res_json, list):
                 data = res_json
                 if res_json and not incluir_servicios_operarios:
-                    _MEMORIA_CATALOGO_CACHE = list(res_json)
+                    _MEMORIA_CATALOGO_CACHE = [
+                        it for it in res_json
+                        if not _es_item_privado_operario(it)
+                        and str(it.get("estado", "Activo") or "Activo").strip().lower() != "eliminado"
+                    ]
     except Exception:
         pass
 
@@ -270,7 +300,11 @@ def obtener_catalogo(
             incluir_servicios_operarios=bool(incluir_servicios_operarios),
         )
         if data and not incluir_servicios_operarios:
-            _MEMORIA_CATALOGO_CACHE = list(data)
+            _MEMORIA_CATALOGO_CACHE = [
+                it for it in data
+                if not _es_item_privado_operario(it)
+                and str(it.get("estado", "Activo") or "Activo").strip().lower() != "eliminado"
+            ]
         elif _MEMORIA_CATALOGO_CACHE and not incluir_servicios_operarios:
             # Resiliencia: si la API y SQLite fallaron o retornaron vacío, recurrir a la memoria previa
             data = list(_MEMORIA_CATALOGO_CACHE)
@@ -280,8 +314,13 @@ def obtener_catalogo(
     cat_q = normalizar_texto(categoria) if (categoria and categoria != "Todas") else None
     prov_q = normalizar_texto(proveedor) if (proveedor and proveedor != "Todos") else None
     est_q = normalizar_texto(estado) if (estado and estado != "Todos") else None
+    debe_ocultar_privados = (excluir_privados_operarios is True) and (not incluir_servicios_operarios)
 
     for it in data:
+        # 0. Excluir servicios privados si la casilla está desmarcada y el solicitante no es operario
+        if debe_ocultar_privados and _es_item_privado_operario(it):
+            continue
+
         # 1. Filtro Tipo
         t_it = it.get("tipo_producto", "Fisico")
         if tipo and tipo != "Todos" and t_it != tipo:
@@ -297,8 +336,10 @@ def obtener_catalogo(
         if prov_q and normalizar_texto(it.get("proveedor_nombre")) != prov_q:
             continue
 
-        # 4. Filtro Estado
+        # 4. Filtro Estado (nunca mostrar Eliminado salvo consulta explícita)
         it_est = str(it.get("estado", "Activo") or "Activo")
+        if it_est.strip().lower() == "eliminado" and est_q != "eliminado":
+            continue
         if solo_activos and it_est != "Activo":
             continue
         if est_q and normalizar_texto(it_est) != est_q:
@@ -341,13 +382,21 @@ def obtener_catalogo(
     return resultado
 
 
-def obtener_articulo_por_codigo(codigo, conn=None) -> Optional[Dict[str, Any]]:
+def obtener_articulo_por_codigo(
+    codigo,
+    conn=None,
+    incluir_servicios_operarios: bool = False,
+) -> Optional[Dict[str, Any]]:
     cod_clean = str(codigo or "").strip()
     if not cod_clean:
         return None
     if api is not None:
         try:
-            resp = api.get(f"/inventario/articulo/{cod_clean}", timeout=2.0)
+            resp = api.get(
+                f"/inventario/articulo/{cod_clean}",
+                params={"incluir_servicios_operarios": bool(incluir_servicios_operarios)},
+                timeout=2.0,
+            )
             if resp.status_code == 200:
                 return resp.json()
         except Exception:
@@ -363,7 +412,10 @@ def obtener_articulo_por_codigo(codigo, conn=None) -> Optional[Dict[str, Any]]:
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        cur.execute("SELECT * FROM productos WHERE codigo = ? OR codigo = ? OR codigo_barras = ?", (cod_clean, cod_clean.zfill(5), cod_clean))
+        cur.execute(
+            "SELECT * FROM productos WHERE (codigo = ? OR codigo = ? OR codigo_barras = ?) AND LOWER(COALESCE(estado, 'Activo')) != 'eliminado'",
+            (cod_clean, cod_clean.zfill(5), cod_clean),
+        )
         r = cur.fetchone()
         if r:
             return dict(r)
@@ -611,7 +663,96 @@ def cambiar_estado_articulo(id_o_codigo, nuevo_estado, conn=None, tipo_producto:
         params["tipo_producto"] = str(tipo_producto)
     resp = api.patch(f"/inventario/articulo/{id_o_codigo}/estado", params=params)
     _asegurar_respuesta_ok(resp)
+    limpiar_cache_catalogo()
     return True
+
+
+def _sincronizar_eliminacion_sqlite(
+    id_o_codigo: Any,
+    codigo_real: Optional[str],
+    tipo_producto: str,
+    eliminacion_logica: bool,
+    conn=None,
+) -> None:
+    """Refleja la eliminación lógica o física en SQLite local sin afectar tablas históricas."""
+    from interface.database_manager import conectar_db
+    c_local = conn or conectar_db()
+    try:
+        cur = c_local.cursor()
+        tabla = "servicios" if str(tipo_producto or "").strip().lower() == "servicio" else "productos"
+        cods = {str(id_o_codigo or "").strip()}
+        if codigo_real:
+            cods.add(str(codigo_real).strip())
+        cods = {c for c in cods if c}
+        if not cods:
+            return
+
+        placeholders = ",".join(["?"] * len(cods))
+        params_cod = list(cods)
+
+        if not eliminacion_logica and tabla == "productos":
+            # Verificación adicional local antes de borrar físicamente de SQLite
+            tiene_local = False
+            for q_chk in (
+                f"SELECT 1 FROM movimientos_inventario WHERE codigo_producto IN ({placeholders}) LIMIT 1",
+                f"SELECT 1 FROM detalles_venta WHERE codigo_producto IN ({placeholders}) LIMIT 1",
+            ):
+                try:
+                    cur.execute(q_chk, params_cod)
+                    if cur.fetchone():
+                        tiene_local = True
+                        break
+                except Exception:
+                    pass
+            if not tiene_local:
+                cur.execute(f"DELETE FROM productos WHERE codigo IN ({placeholders})", params_cod)
+                c_local.commit()
+                return
+        elif not eliminacion_logica and tabla == "servicios":
+            cur.execute(f"DELETE FROM servicios WHERE codigo IN ({placeholders})", params_cod)
+            c_local.commit()
+            return
+
+        cur.execute(f"UPDATE {tabla} SET estado = 'Eliminado' WHERE codigo IN ({placeholders})", params_cod)
+        c_local.commit()
+    except Exception:
+        pass
+    finally:
+        if conn is None:
+            try:
+                c_local.close()
+            except Exception:
+                pass
+
+
+def eliminar_articulo(
+    id_o_codigo: Any,
+    tipo_producto: Optional[str] = None,
+    motivo: str = "",
+    conn=None,
+) -> Dict[str, Any]:
+    """
+    Retira un producto o servicio del catálogo activo con preservación histórica en servidor y caché local.
+    """
+    params: Dict[str, Any] = {}
+    if tipo_producto:
+        params["tipo_producto"] = str(tipo_producto).strip()
+    if motivo and str(motivo).strip():
+        params["motivo"] = str(motivo).strip()
+
+    resp = api.delete(f"/inventario/articulo/{id_o_codigo}", params=params, timeout=6.0)
+    data = _asegurar_respuesta_ok(resp)
+    limpiar_cache_catalogo()
+
+    res_dict = data if isinstance(data, dict) else {"ok": True, "eliminacion_logica": True}
+    _sincronizar_eliminacion_sqlite(
+        id_o_codigo=id_o_codigo,
+        codigo_real=res_dict.get("codigo"),
+        tipo_producto=res_dict.get("tipo_producto") or tipo_producto or "Fisico",
+        eliminacion_logica=bool(res_dict.get("eliminacion_logica", True)),
+        conn=conn,
+    )
+    return res_dict
 
 
 # ==============================================================================

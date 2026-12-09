@@ -36,6 +36,12 @@ class Venta(Base):
     cobrado_por_nombre = Column(String, nullable=True)
     total_original_orden = Column(Float, nullable=True)
     cobro_idempotency_key = Column(String, unique=True, index=True, nullable=True)
+    devuelta_por_id = Column(Integer, ForeignKey("usuarios.id"), nullable=True)
+    devuelta_por_nombre = Column(String, nullable=True)
+    motivo_devolucion_operario = Column(Text, nullable=True)
+    fecha_devolucion_operario = Column(String, nullable=True)
+    fecha_reenvio_caja = Column(String, nullable=True)
+    veces_devuelta = Column(Integer, default=0, nullable=True)
     snapshot_negocio = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

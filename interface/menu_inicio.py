@@ -196,6 +196,7 @@ class VmPOSDashboard(tk.Toplevel):
                 rol_raw = 'vendedor'
         self.rol_usuario = rol_raw.lower() if isinstance(rol_raw, str) else 'vendedor'
         self.rol_usuario_display = self.rol_usuario.capitalize()
+        self.es_operario = self.rol_usuario in ("operario", "operador")
         
         # Obtener permisos después de definir el rol
         self.permisos = self._get_user_permissions()
@@ -1159,88 +1160,112 @@ class VmPOSDashboard(tk.Toplevel):
         self._actualizar_estadisticas_empleado()
 
     def _create_empleado_dashboard(self, parent):
-        """Diseño específico para el dashboard del empleado con indicadores separados de clientes y nómina (Fase 6)."""
+        """Dashboard exclusivo para el Operario con sus 8 indicadores individuales (actividad, trabajos y comisiones)."""
         bg_app = self.t["bg_app"]
         bg_card = self.t["bg_surface"]
         fg_main = self.t["text_main"]
         fg_muted = self.t["text_muted"]
 
-        tk.Label(parent, text=f"✨ Bienvenido/a a tu panel, {self.usuario} ✨", 
-                 font=("Segoe UI", 17, "bold"), bg=bg_app, fg=self.t["bg_header"]).pack(pady=(8, 4))
+        tk.Label(
+            parent,
+            text=f"✨ Bienvenido/a a tu panel de Operario, {self.usuario} ✨",
+            font=("Segoe UI", 17, "bold"),
+            bg=bg_app,
+            fg=self.t["bg_header"],
+        ).pack(pady=(8, 4))
 
         # Banner de estado de asistencia
         self.asistencia_banner = tk.Frame(parent, bg=bg_card, bd=1, relief="solid")
-        self.asistencia_banner.pack(fill="x", pady=(0, 8))
+        self.asistencia_banner.pack(fill="x", pady=(0, 6))
         self.lbl_asistencia_status = tk.Label(
-            self.asistencia_banner, 
+            self.asistencia_banner,
             text="⏳ Consultando estado de asistencia...",
             font=("Segoe UI", 10, "bold"),
-            bg=bg_card, fg=self.t.get("warning", "#D97706"),
-            padx=12, pady=5
+            bg=bg_card,
+            fg=self.t.get("warning", "#D97706"),
+            padx=12,
+            pady=5,
         )
         self.lbl_asistencia_status.pack(fill="x")
-        
-        # Fila 1: Indicadores de Ventas y Cobros de Clientes (Fase 6)
-        cards_clientes = tk.Frame(parent, bg=bg_app)
-        cards_clientes.pack(fill="x", pady=(2, 8))
-        
-        # Tarjeta 1: Por cobrar (Clientes / Fiados pendientes)
-        c_pc = tk.Frame(cards_clientes, bg=bg_card, bd=1, relief="solid")
-        c_pc.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        tk.Frame(c_pc, bg="#D97706", height=4).pack(fill="x")
-        tk.Label(c_pc, text="📝 Por cobrar", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_por_cobrar = tk.Label(c_pc, text="$0 COP", font=("Segoe UI", 16, "bold"), bg=bg_card, fg="#D97706")
-        self.lbl_emp_por_cobrar.pack(pady=(2, 2))
-        tk.Label(c_pc, text="Saldo pendiente de clientes (Fiados)", font=("Segoe UI", 8), bg=bg_card, fg=fg_muted).pack(pady=(0, 8))
 
-        # Tarjeta 2: Total pagado (Clientes)
-        c_tp = tk.Frame(cards_clientes, bg=bg_card, bd=1, relief="solid")
-        c_tp.pack(side="left", fill="both", expand=True, padx=4)
-        tk.Frame(c_tp, bg="#059669", height=4).pack(fill="x")
-        tk.Label(c_tp, text="✅ Total pagado", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_total_pagado = tk.Label(c_tp, text="$0 COP", font=("Segoe UI", 16, "bold"), bg=bg_card, fg="#059669")
-        self.lbl_emp_total_pagado.pack(pady=(2, 2))
-        tk.Label(c_tp, text="Total efectivamente pagado por clientes", font=("Segoe UI", 8), bg=bg_card, fg=fg_muted).pack(pady=(0, 8))
+        # Banner de órdenes devueltas desde Caja (oculto cuando no hay devoluciones pendientes)
+        self.banner_op_devueltas = tk.Frame(parent, bg="#FEF3C7", bd=1, relief="solid")
+        self.lbl_op_devueltas_banner = tk.Label(
+            self.banner_op_devueltas,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            bg="#FEF3C7",
+            fg="#92400E",
+            padx=12,
+            pady=5,
+        )
+        self.lbl_op_devueltas_banner.pack(side="left", fill="x", expand=True)
+        crear_boton(
+            self.banner_op_devueltas,
+            "Revisar en Ventas",
+            lambda: self._accion("Ventas"),
+            tipo="warning",
+            icono="↩️",
+            tam_fuente=9,
+            pady=2,
+            padx=8,
+        ).pack(side="right", padx=8, pady=3)
 
-        # Tarjeta 3: Recaudado hoy
-        c_rh = tk.Frame(cards_clientes, bg=bg_card, bd=1, relief="solid")
-        c_rh.pack(side="left", fill="both", expand=True, padx=(8, 0))
-        tk.Frame(c_rh, bg="#2563EB", height=4).pack(fill="x")
-        tk.Label(c_rh, text="💰 Recaudado hoy", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_comision = tk.Label(c_rh, text="$0 COP", font=("Segoe UI", 16, "bold"), bg=bg_card, fg="#2563EB")
-        self.lbl_emp_comision.pack(pady=(2, 2))
-        self.lbl_emp_comision_sub = tk.Label(c_rh, text="Efectivo + Transferencias + Abonos hoy", font=("Segoe UI", 8), bg=bg_card, fg=fg_muted)
-        self.lbl_emp_comision_sub.pack(pady=(0, 8))
+        def _crear_card_op(fila_parent, color_bar, titulo, valor_ini, fg_val, sub_ini, attr_val, attr_sub=None, pad_kw=None):
+            card = tk.Frame(fila_parent, bg=bg_card, bd=1, relief="solid")
+            card.pack(side="left", fill="both", expand=True, **(pad_kw or {"padx": 4}))
+            tk.Frame(card, bg=color_bar, height=4).pack(fill="x")
+            tk.Label(card, text=titulo, font=("Segoe UI", 9, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0), padx=6)
+            lbl_v = tk.Label(card, text=valor_ini, font=("Segoe UI", 15, "bold"), bg=bg_card, fg=fg_val)
+            lbl_v.pack(pady=(2, 2), padx=6)
+            setattr(self, attr_val, lbl_v)
+            lbl_s = tk.Label(card, text=sub_ini, font=("Segoe UI", 8), bg=bg_card, fg=fg_muted)
+            lbl_s.pack(pady=(0, 8), padx=6)
+            if attr_sub:
+                setattr(self, attr_sub, lbl_s)
+            return card
 
-        # Fila 2: Indicadores de Nómina del Empleado y Actividad (Claramente etiquetados)
-        cards_nomina = tk.Frame(parent, bg=bg_app)
-        cards_nomina.pack(fill="x", pady=(2, 10))
+        # Fila 1: Actividad y trabajos del operario
+        fila_trabajos = tk.Frame(parent, bg=bg_app)
+        fila_trabajos.pack(fill="x", pady=(2, 6))
 
-        # Tarjeta 4: Ventas Hoy (Cantidad)
-        c1 = tk.Frame(cards_nomina, bg=bg_card, bd=1, relief="solid")
-        c1.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        tk.Frame(c1, bg="#38BDF8", height=4).pack(fill="x")
-        tk.Label(c1, text="🛍️ Ventas Hoy", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_ventas = tk.Label(c1, text="0", font=("Segoe UI", 15, "bold"), bg=bg_card, fg=fg_main)
-        self.lbl_emp_ventas.pack(pady=(2, 8))
+        _crear_card_op(
+            fila_trabajos, "#8B5CF6", "👥 Clientes atendidos hoy", "0", "#8B5CF6",
+            "Clientes únicos atendidos hoy", "lbl_op_clientes_hoy", pad_kw={"padx": (0, 6)}
+        )
+        _crear_card_op(
+            fila_trabajos, "#0EA5E9", "🛠️ Servicios realizados hoy", "0", "#0284C7",
+            "Trabajos registrados hoy", "lbl_op_servicios_hoy", pad_kw={"padx": 4}
+        )
+        _crear_card_op(
+            fila_trabajos, "#2563EB", "📋 Valor de mis trabajos hoy", "$0 COP", "#2563EB",
+            "Cobrados y pendientes en caja", "lbl_op_valor_trabajos_hoy", pad_kw={"padx": 4}
+        )
+        _crear_card_op(
+            fila_trabajos, "#059669", "💵 Dinero recaudado de mis trabajos", "$0 COP", "#059669",
+            "Efectivamente recibido", "lbl_op_recaudado_trabajos", "lbl_op_recaudado_sub", pad_kw={"padx": (6, 0)}
+        )
 
-        # Tarjeta 5: Mi nómina por cobrar
-        c2 = tk.Frame(cards_nomina, bg=bg_card, bd=1, relief="solid")
-        c2.pack(side="left", fill="both", expand=True, padx=4)
-        tk.Frame(c2, bg="#7C3AED", height=4).pack(fill="x")
-        tk.Label(c2, text="🧾 Mi nómina por cobrar", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_nomina_pend = tk.Label(c2, text="$0 COP", font=("Segoe UI", 15, "bold"), bg=bg_card, fg="#7C3AED")
-        self.lbl_emp_nomina_pend.pack(pady=(2, 2))
-        self.lbl_emp_nomina_pagada_sub = tk.Label(c2, text="Devengado hoy: $0 COP", font=("Segoe UI", 8), bg=bg_card, fg=fg_muted)
-        self.lbl_emp_nomina_pagada_sub.pack(pady=(0, 8))
-        
-        # Tarjeta 6: Mi nómina pagada
-        c3 = tk.Frame(cards_nomina, bg=bg_card, bd=1, relief="solid")
-        c3.pack(side="left", fill="both", expand=True, padx=(8, 0))
-        tk.Frame(c3, bg="#FBBF24", height=4).pack(fill="x")
-        tk.Label(c3, text="💎 Mi nómina pagada", font=("Segoe UI", 10, "bold"), bg=bg_card, fg=fg_muted).pack(pady=(8, 0))
-        self.lbl_emp_mes = tk.Label(c3, text="$0 COP", font=("Segoe UI", 15, "bold"), bg=bg_card, fg=fg_main)
-        self.lbl_emp_mes.pack(pady=(2, 8))
+        # Fila 2: Pendiente por cobrar y mis comisiones
+        fila_comisiones = tk.Frame(parent, bg=bg_app)
+        fila_comisiones.pack(fill="x", pady=(2, 10))
+
+        _crear_card_op(
+            fila_comisiones, "#D97706", "⏳ Pendiente por cobrar", "$0 COP", "#D97706",
+            "Trabajos aún sin cobrar", "lbl_op_pendiente_cobrar", pad_kw={"padx": (0, 6)}
+        )
+        _crear_card_op(
+            fila_comisiones, "#4F46E5", "💼 Mi comisión generada", "$0 COP", "#4F46E5",
+            "Comisión acumulada (0%)", "lbl_op_comision_generada", "lbl_op_comision_gen_sub", pad_kw={"padx": 4}
+        )
+        _crear_card_op(
+            fila_comisiones, "#7C3AED", "🧾 Mi comisión pendiente", "$0 COP", "#7C3AED",
+            "Pendiente de liquidación", "lbl_op_comision_pendiente", "lbl_op_comision_pend_sub", pad_kw={"padx": 4}
+        )
+        _crear_card_op(
+            fila_comisiones, "#F59E0B", "💎 Mi comisión pagada", "$0 COP", fg_main,
+            "Total pagado en comisiones", "lbl_op_comision_pagada", pad_kw={"padx": (6, 0)}
+        )
 
         # Estado del turno visible desde el menú principal y actualizado en tiempo real.
         turno_card = tk.Frame(parent, bg=bg_card, bd=1, relief="solid")
@@ -1631,6 +1656,68 @@ class VmPOSDashboard(tk.Toplevel):
                 usuario_nombre=self.usuario,
                 rol=self.rol_usuario
             )
+
+            if getattr(self, "es_operario", False) or str(self.rol_usuario).lower() in ("operario", "operador"):
+                dash_srv = {}
+                try:
+                    if getattr(api, "token", None):
+                        r_op = api.get("/nomina/mi-dashboard-operario", timeout=3.0)
+                        if r_op is not None and r_op.status_code == 200 and isinstance(r_op.json(), dict):
+                            dash_srv = r_op.json()
+                except Exception:
+                    dash_srv = {}
+
+                src = dash_srv if dash_srv else resumen
+                clientes_hoy = int(src.get("clientes_atendidos_hoy", 0) or 0)
+                servicios_hoy = src.get("servicios_realizados_hoy", 0)
+                valor_trab_hoy = float(src.get("valor_trabajos_hoy", 0.0) or 0.0)
+                recaudado_trab = float(src.get("dinero_recaudado_trabajos", 0.0) or 0.0)
+                recaudado_trab_hoy = float(src.get("dinero_recaudado_trabajos_hoy", 0.0) or 0.0)
+                pendiente_cobrar = float(src.get("pendiente_por_cobrar_trabajos", 0.0) or 0.0)
+                com_gen = float(src.get("comision_generada", 0.0) or 0.0)
+                com_pend = float(src.get("comision_pendiente", 0.0) or 0.0)
+                com_pag = float(src.get("comision_pagada", 0.0) or 0.0)
+                com_esp = float(src.get("comision_en_espera_caja", 0.0) or 0.0)
+                porc_com = float(src.get("porcentaje_comision", resumen.get("porcentaje_comision", 0.0)) or 0.0)
+                devueltas_cnt = int(src.get("ordenes_devueltas_count", 0) or 0)
+
+                if hasattr(self, "lbl_op_clientes_hoy") and self.lbl_op_clientes_hoy.winfo_exists():
+                    self.lbl_op_clientes_hoy.config(text=str(clientes_hoy))
+                if hasattr(self, "lbl_op_servicios_hoy") and self.lbl_op_servicios_hoy.winfo_exists():
+                    self.lbl_op_servicios_hoy.config(text=str(servicios_hoy))
+                if hasattr(self, "lbl_op_valor_trabajos_hoy") and self.lbl_op_valor_trabajos_hoy.winfo_exists():
+                    self.lbl_op_valor_trabajos_hoy.config(text=f"${valor_trab_hoy:,.0f} COP")
+                if hasattr(self, "lbl_op_recaudado_trabajos") and self.lbl_op_recaudado_trabajos.winfo_exists():
+                    self.lbl_op_recaudado_trabajos.config(text=f"${recaudado_trab:,.0f} COP")
+                if hasattr(self, "lbl_op_recaudado_sub") and self.lbl_op_recaudado_sub.winfo_exists():
+                    self.lbl_op_recaudado_sub.config(text=f"Recaudado hoy: ${recaudado_trab_hoy:,.0f} COP")
+                if hasattr(self, "lbl_op_pendiente_cobrar") and self.lbl_op_pendiente_cobrar.winfo_exists():
+                    self.lbl_op_pendiente_cobrar.config(text=f"${pendiente_cobrar:,.0f} COP")
+                if hasattr(self, "lbl_op_comision_generada") and self.lbl_op_comision_generada.winfo_exists():
+                    self.lbl_op_comision_generada.config(text=f"${com_gen:,.0f} COP")
+                if hasattr(self, "lbl_op_comision_gen_sub") and self.lbl_op_comision_gen_sub.winfo_exists():
+                    self.lbl_op_comision_gen_sub.config(text=f"Comisión configurada: {porc_com:.0f}%")
+                if hasattr(self, "lbl_op_comision_pendiente") and self.lbl_op_comision_pendiente.winfo_exists():
+                    self.lbl_op_comision_pendiente.config(text=f"${com_pend:,.0f} COP")
+                if hasattr(self, "lbl_op_comision_pend_sub") and self.lbl_op_comision_pend_sub.winfo_exists():
+                    self.lbl_op_comision_pend_sub.config(text=f"En espera caja: ${com_esp:,.0f} COP")
+                if hasattr(self, "lbl_op_comision_pagada") and self.lbl_op_comision_pagada.winfo_exists():
+                    self.lbl_op_comision_pagada.config(text=f"${com_pag:,.0f} COP")
+
+                if hasattr(self, "banner_op_devueltas") and hasattr(self, "lbl_op_devueltas_banner"):
+                    try:
+                        if devueltas_cnt > 0:
+                            self.lbl_op_devueltas_banner.config(
+                                text=f"↩️ Tienes {devueltas_cnt} orden(es) devuelta(s) desde Caja para corregir y reenviar."
+                            )
+                            self.banner_op_devueltas.pack(fill="x", pady=(0, 6), before=self.asistencia_banner)
+                        else:
+                            self.banner_op_devueltas.pack_forget()
+                    except Exception:
+                        pass
+
+                self._verificar_asistencia()
+                return
 
             ventas_hoy = int(resumen.get("ventas_hoy_cantidad", 0))
             por_cobrar = float(resumen.get("por_cobrar_clientes", 0.0))

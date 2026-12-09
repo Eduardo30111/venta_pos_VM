@@ -96,6 +96,8 @@ class CobroOrdenCreate(BaseModel):
     sesion_caja_id: Optional[int] = None
     terminal_id: Optional[int] = None
     detalles_adicionales: Optional[List[DetalleVentaCreate]] = None
+    detalles_modificados: Optional[List[Any]] = None
+    detalles_reemplazo: Optional[List[Any]] = None
     snapshot_negocio: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="before")
@@ -105,6 +107,33 @@ class CobroOrdenCreate(BaseModel):
             d = dict(data)
             if not d.get("detalles_adicionales") and d.get("items_adicionales"):
                 d["detalles_adicionales"] = d["items_adicionales"]
+            return d
+        return data
+
+
+class DevolverOperarioRequest(BaseModel):
+    motivo: Optional[str] = None
+    terminal_id: Optional[int] = 1
+
+
+class ReenviarCajaRequest(BaseModel):
+    detalles: Optional[List[DetalleVentaCreate]] = None
+    items: Optional[List[DetalleVentaCreate]] = None
+    subtotal: float
+    descuento: Optional[float] = 0.0
+    total: float
+    cliente_id: Optional[int] = None
+    cliente_documento: Optional[str] = None
+    observaciones: Optional[str] = None
+    terminal_id: Optional[int] = 1
+
+    @model_validator(mode="before")
+    @classmethod
+    def preparar_detalles_reenvio(cls, data: Any):
+        if isinstance(data, dict):
+            d = dict(data)
+            if not d.get("detalles") and d.get("items"):
+                d["detalles"] = d["items"]
             return d
         return data
 
@@ -228,6 +257,12 @@ class VentaResponse(BaseModel):
     cobrado_por_id: Optional[int] = None
     cobrado_por_nombre: Optional[str] = None
     total_original_orden: Optional[float] = None
+    devuelta_por_id: Optional[int] = None
+    devuelta_por_nombre: Optional[str] = None
+    motivo_devolucion_operario: Optional[str] = None
+    fecha_devolucion_operario: Optional[str] = None
+    fecha_reenvio_caja: Optional[str] = None
+    veces_devuelta: Optional[int] = 0
     total_items: Optional[float] = None
     cuenta_por_cobrar_id: Optional[int] = None
     ya_existia_idempotencia: Optional[bool] = False

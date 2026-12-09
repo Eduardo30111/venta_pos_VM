@@ -53,7 +53,7 @@ except ImportError:
 try:
     from interface.inventario_manager import (
         obtener_catalogo, obtener_articulo_por_codigo, sugerir_proximo_codigo,
-        crear_articulo, actualizar_articulo, cambiar_estado_articulo,
+        crear_articulo, actualizar_articulo, cambiar_estado_articulo, eliminar_articulo,
         obtener_existencias_bodega, obtener_existencias_vitrina,
         ejecutar_traslado, registrar_compra_entrada, registrar_ajuste_inventario,
         obtener_kardex, obtener_historial_traslados, obtener_historial_compras,
@@ -66,7 +66,7 @@ try:
 except ImportError:
     from inventario_manager import (
         obtener_catalogo, obtener_articulo_por_codigo, sugerir_proximo_codigo,
-        crear_articulo, actualizar_articulo, cambiar_estado_articulo,
+        crear_articulo, actualizar_articulo, cambiar_estado_articulo, eliminar_articulo,
         obtener_existencias_bodega, obtener_existencias_vitrina,
         ejecutar_traslado, registrar_compra_entrada, registrar_ajuste_inventario,
         obtener_kardex, obtener_historial_traslados, obtener_historial_compras,
@@ -1582,6 +1582,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             proveedor=var_prov_filtro.get(),
             disponibilidad=var_disp_filtro.get(),
             incluir_servicios_operarios=bool(var_incluir_serv_op.get()),
+            excluir_privados_operarios=(not bool(var_incluir_serv_op.get())),
         )
         if not items:
             insertar_estado_vacio(tree_cat, "🔍 No se encontraron artículos que coincidan con la búsqueda o filtros.", col_mensaje_idx=2)
@@ -2003,6 +2004,137 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             cargar_tabla_catalogo()
             cargar_tabla_bodega()
             cargar_tabla_vitrina()
+            refrescar_kpis()
+
+    _modal_eliminar_art_ref = {"win": None}
+
+    def eliminar_articulo_seleccionado():
+        sel = tree_cat.selection()
+        if not sel:
+            messagebox.showwarning("Aviso", "Seleccione un producto o servicio del catálogo para eliminar.", parent=ventana)
+            return
+        iid = sel[0]
+        tags_fila = tree_cat.item(iid, "tags") or ()
+        if TreeviewSortManager.TAG_ESTADO_VACIO in tags_fila:
+            messagebox.showwarning("Aviso", "Seleccione un artículo válido del catálogo.", parent=ventana)
+            return
+
+        art_map = cat_items_map.get(iid)
+        if art_map:
+            cod_sku = str(art_map.get("codigo") or "")
+            nom = str(art_map.get("nombre") or "")
+            tipo_sel = str(art_map.get("tipo_producto") or "Fisico")
+        else:
+            vals = tree_cat.item(iid)["values"]
+            if not vals or len(vals) < 4:
+                return
+            cod_sku = str(vals[1])
+            nom = str(vals[2])
+            tipo_sel = str(vals[3])
+
+        # Control de permisos en cliente y backend (el backend valida rol Admin o permiso productos.eliminar)
+        rol_actual = str(getattr(session_mgr, "rol_actual", "") or "").strip().lower()
+        es_admin_ui = (not rol_actual and "administrador" in str(usuario_actual).lower()) or (
+            rol_actual in ("administrador", "admin", "gerente")
+        )
+        if rol_actual in ("operario", "operador") and tipo_sel != "Servicio":
+            messagebox.showwarning(
+                "Acceso restringido",
+                "Solo un administrador o usuario autorizado puede eliminar productos físicos del catálogo.",
+                parent=ventana,
+            )
+            return
+
+        w_ant = _modal_eliminar_art_ref.get("win")
+        if w_ant is not None:
+            try:
+                if w_ant.winfo_exists():
+                    w_ant.lift()
+                    w_ant.focus_force()
+                    return
+            except Exception:
+                pass
+
+        modal_del = tk.Toplevel(ventana)
+        _modal_eliminar_art_ref["win"] = modal_del
+        modal_del.title("Confirmar eliminación de producto")
+        t_del = aplicar_tema(modal_del)
+        calcular_geometria_segura(modal_del, 500, 340, 440, 300)
+        modal_del.configure(bg=t_del["bg_surface"])
+        modal_del.transient(ventana)
+        modal_del.grab_set()
+
+        body_del = tk.Frame(modal_del, bg=t_del["bg_surface"], padx=22, pady=18)
+        body_del.pack(fill="both", expand=True)
+
+        tk.Label(
+            body_del,
+            text="🗑️ Retirar artículo del catálogo",
+            font=("Segoe UI", 13, "bold"),
+            bg=t_del["bg_surface"],
+            fg=t_del.get("accent_danger", "#DC2626"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        tk.Label(
+            body_del,
+            text=f"Producto / Servicio: {nom}\nCódigo SKU: {cod_sku}   |   Tipo: {tipo_sel}",
+            font=("Segoe UI", 10, "bold"),
+            bg=t_del["bg_surface"],
+            fg=t_del["text_main"],
+            justify="left",
+            wraplength=440,
+        ).pack(anchor="w", pady=(0, 10))
+
+        tk.Label(
+            body_del,
+            text=(
+                "Este artículo dejará de estar disponible en el catálogo de ventas, inventarios y búsquedas "
+                "para nuevas operaciones.\n\n"
+                "Si tiene ventas, compras o movimientos históricos, sus facturas pasadas y registros contables "
+                "se conservarán intactos."
+            ),
+            font=("Segoe UI", 9),
+            bg=t_del["bg_surface"],
+            fg=t_del["text_muted"],
+            justify="left",
+            wraplength=440,
+        ).pack(anchor="w", pady=(0, 10))
+
+        tk.Label(
+            body_del,
+            text="Motivo de eliminación (opcional):",
+            font=("Segoe UI", 9, "bold"),
+            bg=t_del["bg_surface"],
+            fg=t_del["text_main"],
+        ).pack(anchor="w")
+        entry_motivo = tk.Entry(body_del, font=("Segoe UI", 10), bg=t_del.get("bg_input", "#FFFFFF"), fg=t_del["text_main"])
+        entry_motivo.pack(fill="x", pady=(4, 14), ipady=4)
+
+        btn_row = tk.Frame(body_del, bg=t_del["bg_surface"])
+        btn_row.pack(fill="x", side="bottom")
+
+        def _confirmar_eliminacion():
+            btn_conf.config(state="disabled")
+            try:
+                motivo_val = entry_motivo.get().strip()
+                res_del = eliminar_articulo(cod_sku, tipo_producto=tipo_sel, motivo=motivo_val)
+                modal_del.destroy()
+                cargar_tabla_catalogo()
+                cargar_tabla_bodega()
+                cargar_tabla_vitrina()
+                refrescar_kpis()
+                messagebox.showinfo(
+                    "Artículo retirado",
+                    str(res_del.get("message") or f"'{nom}' ({cod_sku}) retirado correctamente del catálogo activo."),
+                    parent=ventana,
+                )
+            except Exception as exc:
+                btn_conf.config(state="normal")
+                mostrar_error("No se pudo eliminar el artículo", str(exc), parent=modal_del)
+
+        crear_boton(btn_row, "Cancelar", modal_del.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=(6, 0))
+        btn_conf = crear_boton(btn_row, "Confirmar eliminación", _confirmar_eliminacion, tipo="danger", icono="🗑️", tam_fuente=9)
+        btn_conf.pack(side="right")
 
     def abrir_historial_ventas_seleccionado():
         sel = tree_cat.selection()
@@ -2058,6 +2190,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
         )
 
     crear_boton(bar_cat_row1, "Actualizar", cargar_tabla_catalogo, tipo="secondary", icono="🔄", tam_fuente=9).pack(side="right", padx=3)
+    crear_boton(bar_cat_row1, "Eliminar", eliminar_articulo_seleccionado, tipo="danger", icono="🗑️", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Activar/Inactivar", alternar_estado_seleccionado, tipo="secondary", icono="⚡", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Historial de venta", abrir_historial_ventas_seleccionado, tipo="info", icono="🧾", tam_fuente=9).pack(side="right", padx=3)
     crear_boton(bar_cat_row1, "Editar", editar_articulo_seleccionado, tipo="primary", icono="✏️", tam_fuente=9).pack(side="right", padx=3)

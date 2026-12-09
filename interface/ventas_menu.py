@@ -801,6 +801,11 @@ class VentanaCatalogo:
         self.busqueda_var = tk.StringVar()
         self.tipo_var = tk.StringVar(value="Servicio" if self.es_operario else "Todos")
         self.incluir_servicios_operarios_var = tk.BooleanVar(value=False)
+        if not self.es_operario and hasattr(app, "obtener_productos"):
+            try:
+                app.productos_inventario = app.obtener_productos(incluir_servicios_operarios=False)
+            except Exception:
+                pass
         self._items_catalogo_actuales = list(getattr(app, "productos_inventario", []) or [])
         self._debounce_id = None
 
@@ -981,6 +986,7 @@ class VentanaCatalogo:
         if incluir:
             self._items_catalogo_actuales = self.app.obtener_productos(incluir_servicios_operarios=True)
         else:
+            self._items_catalogo_actuales = []
             self.app.productos_inventario = self.app.obtener_productos(incluir_servicios_operarios=False)
             self._items_catalogo_actuales = list(self.app.productos_inventario)
         self.filtrar_catalogo()
@@ -990,6 +996,7 @@ class VentanaCatalogo:
         if incluir:
             self._items_catalogo_actuales = self.app.obtener_productos(incluir_servicios_operarios=True)
         else:
+            self._items_catalogo_actuales = []
             self.app.refrescar_catalogo_central()
             self._items_catalogo_actuales = list(self.app.productos_inventario)
         self.filtrar_catalogo()
@@ -999,6 +1006,7 @@ class VentanaCatalogo:
         self.tipo_var.set("Servicio" if self.es_operario else "Todos")
         if self.incluir_servicios_operarios_var.get():
             self.incluir_servicios_operarios_var.set(False)
+            self._items_catalogo_actuales = []
             self.app.productos_inventario = self.app.obtener_productos(incluir_servicios_operarios=False)
             self._items_catalogo_actuales = list(self.app.productos_inventario)
         self.entry_busqueda.focus_set()
@@ -1022,7 +1030,10 @@ class VentanaCatalogo:
         if incluir_op:
             prods = list(getattr(self, "_items_catalogo_actuales", []) or [])
         else:
-            prods = list(getattr(self.app, "productos_inventario", []) or [])
+            prods = [
+                p for p in (getattr(self.app, "productos_inventario", []) or [])
+                if self.es_operario or not self.app._es_servicio_privado_operario(p)
+            ]
             self._items_catalogo_actuales = prods
         total_coincidencias = 0
 
@@ -1040,8 +1051,8 @@ class VentanaCatalogo:
             desc = str(p[14] or "").strip() if len(p) > 14 else ""
             op_nom = str(p[16] or "").strip() if len(p) > 16 else ""
 
-            # Garantizar ocultación si la casilla está desmarcada
-            if (not self.es_operario) and (not incluir_op) and op_nom:
+            # Garantizar ocultación absoluta si la casilla está desmarcada
+            if (not self.es_operario) and (not incluir_op) and self.app._es_servicio_privado_operario(p):
                 continue
 
             # Filtro por tipo
@@ -1230,6 +1241,9 @@ class VentanaOperarios:
         btn_rechazar = crear_boton(footer, "Rechazar Pedido", command=self.rechazar_orden, tipo="danger", icono="❌", tam_fuente=9)
         btn_rechazar.pack(side="right", padx=6, pady=4)
 
+        btn_devolver = crear_boton(footer, "Devolver al Operario", command=self.devolver_orden, tipo="warning", icono="↩️", tam_fuente=9)
+        btn_devolver.pack(side="right", padx=6, pady=4)
+
         btn_atender = crear_boton(footer, "Atender Pedido (Enter)", command=self.atender_orden, tipo="success", icono="📥", tam_fuente=9)
         btn_atender.pack(side="right", padx=6, pady=4)
 
@@ -1281,9 +1295,137 @@ class VentanaOperarios:
             return
         self.app.descartar_orden_operario_por_id(v_id)
 
+    def devolver_orden(self):
+        sel = self.tabla.selection()
+        if not sel:
+            messagebox.showinfo("Aviso", "Seleccione una orden para devolver al operario.", parent=self.top)
+            return
+        v_id_str = self.tabla.item(sel[0], "text")
+        try:
+            v_id = int(v_id_str)
+        except Exception:
+            return
+        if self.app.devolver_orden_operario_por_id(v_id, parent_win=self.top):
+            self.actualizar_tabla(list(self.app.ventas_pendientes_cache.values()))
+
     def cerrar(self):
         if hasattr(self.app, "ventana_operarios_instancia"):
             self.app.ventana_operarios_instancia = None
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+
+class VentanaOrdenesDevueltas:
+    """Ventana para que el operario consulte, corrija y reenvíe órdenes devueltas desde Caja."""
+
+    def __init__(self, app):
+        self.app = app
+        self.top = tk.Toplevel(self.app.ventana)
+        self.top.title(f"{business_mgr.nombre} - Órdenes Devueltas para Corrección")
+        self.top.protocol("WM_DELETE_WINDOW", self.cerrar)
+        self.t = aplicar_tema(self.top)
+        self.top.configure(bg=self.t["bg_app"])
+        calcular_geometria_segura(self.top, 820, 480, 640, 380)
+
+        self._crear_ui()
+        self.actualizar_tabla(list(getattr(self.app, "ordenes_devueltas_cache", {}).values()))
+
+    def _crear_ui(self):
+        bg_h = self.t["bg_header"]
+        fg_h = self.t["text_header"]
+        bg_panel = self.t["bg_surface"]
+        bg_panel_head = self.t["bg_surface_alt"]
+        fg_muted = self.t["text_muted"]
+
+        header = tk.Frame(self.top, bg=bg_h)
+        header.pack(side="top", fill="x")
+        tk.Label(
+            header,
+            text="↩️ ÓRDENES DEVUELTAS POR CAJA",
+            font=("Segoe UI", 12, "bold"),
+            bg=bg_h,
+            fg=fg_h,
+        ).pack(side="left", padx=15, pady=8)
+
+        crear_boton(
+            header,
+            "Refrescar",
+            command=self.app.actualizar_ordenes_devueltas_operario,
+            tipo="info",
+            icono="🔄",
+            tam_fuente=9,
+            pady=2,
+            padx=8,
+        ).pack(side="right", padx=12, pady=6)
+
+        table_frame = tk.Frame(self.top, bg=bg_panel, bd=1, relief="solid")
+        table_frame.pack(side="top", fill="both", expand=True, padx=12, pady=(8, 4))
+
+        cols = ("Orden", "Devuelta por", "Motivo", "Total", "Fecha Dev.")
+        self.tabla = ttk.Treeview(table_frame, columns=cols, show="headings", selectmode="browse")
+        anchos = {"Orden": 100, "Devuelta por": 140, "Motivo": 270, "Total": 110, "Fecha Dev.": 140}
+        for c in cols:
+            self.tabla.heading(c, text=c)
+            self.tabla.column(c, width=anchos.get(c, 110), anchor="w" if c == "Motivo" else "center")
+
+        sc_y = ttk.Scrollbar(table_frame, orient="vertical", command=self.tabla.yview)
+        self.tabla.configure(yscrollcommand=sc_y.set)
+        self.tabla.grid(row=0, column=0, sticky="nsew")
+        sc_y.grid(row=0, column=1, sticky="ns")
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
+
+        self.tabla.bind("<Double-1>", self.corregir_seleccionada)
+        self.tabla.bind("<Return>", self.corregir_seleccionada)
+        self.top.bind("<Escape>", lambda e: self.cerrar())
+
+        footer = tk.Frame(self.top, bg=bg_panel_head, bd=1, relief="solid")
+        footer.pack(side="bottom", fill="x", padx=12, pady=(2, 8))
+        tk.Label(
+            footer,
+            text="💡 Abre una orden devuelta para ajustar precio, cantidad o servicios y reenviarla a Caja",
+            font=("Segoe UI", 9, "italic"),
+            bg=bg_panel_head,
+            fg=fg_muted,
+        ).pack(side="left", padx=10, pady=6)
+
+        crear_boton(footer, "Cerrar (Esc)", command=self.cerrar, tipo="secondary", icono="✖", tam_fuente=9).pack(side="right", padx=6, pady=4)
+        crear_boton(footer, "Corregir y Reenviar (Enter)", command=self.corregir_seleccionada, tipo="warning", icono="✏️", tam_fuente=9).pack(side="right", padx=6, pady=4)
+
+    def actualizar_tabla(self, ordenes):
+        self.tabla.delete(*self.tabla.get_children())
+        for v in ordenes:
+            v_id = v.get("id")
+            self.tabla.insert(
+                "",
+                tk.END,
+                text=str(v_id),
+                values=(
+                    v.get("numero", f"ID {v_id}"),
+                    v.get("devuelta_por_nombre") or "Caja",
+                    v.get("motivo_devolucion_operario") or "Para corrección",
+                    self.app.formato_peso(v.get("total", 0.0)),
+                    v.get("fecha_devolucion_operario") or "",
+                ),
+            )
+
+    def corregir_seleccionada(self, event=None):
+        sel = self.tabla.selection()
+        if not sel:
+            messagebox.showinfo("Aviso", "Seleccione una orden devuelta para corregir.", parent=self.top)
+            return
+        try:
+            v_id = int(self.tabla.item(sel[0], "text"))
+        except Exception:
+            return
+        if self.app.cargar_orden_devuelta_para_editar(v_id):
+            self.cerrar()
+
+    def cerrar(self):
+        if hasattr(self.app, "ventana_devueltas_instancia"):
+            self.app.ventana_devueltas_instancia = None
         try:
             self.top.destroy()
         except Exception:
@@ -1366,7 +1508,11 @@ class App:
         self.orden_numero_activa = None
         self._orden_activa_data = None
         self._orden_detalles_originales = []
+        self._items_bloqueados_operario = set()
+        self.orden_devuelta_id_activa = None
+        self.orden_devuelta_data = None
         self.ventas_pendientes_cache = {}
+        self.ordenes_devueltas_cache = {}
 
         # Registrar apertura de jornada (Fase 3: Para vendedor registra 'Asistencia Marcada (Sin Venta)' sin salario diario)
         if not self.es_admin:
@@ -1441,11 +1587,13 @@ class App:
         # Ventanas emergentes y control de fecha atrasada
         self.ventana_catalogo_instancia = None
         self.ventana_operarios_instancia = None
+        self.ventana_devueltas_instancia = None
         self.fecha_operacion_atrasada = None
         self.hora_operacion_atrasada = None
         self.motivo_venta_atrasada = None
         self.banner_venta_atrasada = None
         self.btn_operarios_popup = None
+        self.btn_devueltas_popup = None
 
         # Variables de control para Lector de Código de Barras (Hardware USB Keyboard Wedge)
         self._scanner_burst_chars = []
@@ -1602,6 +1750,20 @@ class App:
             )
             self.btn_mis_servicios.pack(side="left", padx=6, pady=2)
 
+            self.btn_devueltas_popup = tk.Button(
+                info_frame,
+                text="↩️ Devueltas [0]",
+                command=self.abrir_devueltas_popup,
+                font=("Segoe UI", 9, "bold"),
+                bg="#475569",
+                fg="white",
+                relief="flat",
+                cursor="hand2",
+                padx=8,
+                pady=2,
+            )
+            self.btn_devueltas_popup.pack(side="left", padx=4, pady=2)
+
         if self.es_admin:
             self.btn_venta_atrasada = crear_boton(
                 info_frame, "Venta Atrasada", command=self.abrir_modal_venta_atrasada, tipo="secondary", icono="🕒", tam_fuente=9, pady=1, padx=8
@@ -1612,23 +1774,42 @@ class App:
         self.indicadores_frame = tk.Frame(central_frame, bg=bg_panel, bd=1, relief="solid")
         self.indicadores_frame.pack(fill="x", pady=(0, 3))
 
-        self.lbl_ind_por_cobrar = tk.Label(
-            self.indicadores_frame, text="📝 Por cobrar: $0 COP",
-            font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#D97706"
-        )
-        self.lbl_ind_por_cobrar.pack(side="left", padx=(10, 12), pady=3)
+        if self.es_operario:
+            self.lbl_ind_por_cobrar = tk.Label(
+                self.indicadores_frame, text="📋 Mis trabajos hoy: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#2563EB"
+            )
+            self.lbl_ind_por_cobrar.pack(side="left", padx=(10, 12), pady=3)
 
-        self.lbl_ind_total_pagado = tk.Label(
-            self.indicadores_frame, text="✅ Total pagado: $0 COP",
-            font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#059669"
-        )
-        self.lbl_ind_total_pagado.pack(side="left", padx=12, pady=3)
+            self.lbl_ind_total_pagado = tk.Label(
+                self.indicadores_frame, text="💵 Recaudado trabajos: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#059669"
+            )
+            self.lbl_ind_total_pagado.pack(side="left", padx=12, pady=3)
 
-        self.lbl_ind_recaudado_hoy = tk.Label(
-            self.indicadores_frame, text="💰 Recaudado hoy: $0 COP",
-            font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#2563EB"
-        )
-        self.lbl_ind_recaudado_hoy.pack(side="left", padx=12, pady=3)
+            self.lbl_ind_recaudado_hoy = tk.Label(
+                self.indicadores_frame, text="⏳ Pendiente cobrar: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#D97706"
+            )
+            self.lbl_ind_recaudado_hoy.pack(side="left", padx=12, pady=3)
+        else:
+            self.lbl_ind_por_cobrar = tk.Label(
+                self.indicadores_frame, text="📝 Por cobrar: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#D97706"
+            )
+            self.lbl_ind_por_cobrar.pack(side="left", padx=(10, 12), pady=3)
+
+            self.lbl_ind_total_pagado = tk.Label(
+                self.indicadores_frame, text="✅ Total pagado: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#059669"
+            )
+            self.lbl_ind_total_pagado.pack(side="left", padx=12, pady=3)
+
+            self.lbl_ind_recaudado_hoy = tk.Label(
+                self.indicadores_frame, text="💰 Recaudado hoy: $0 COP",
+                font=("Segoe UI", 9, "bold"), bg=bg_panel, fg="#2563EB"
+            )
+            self.lbl_ind_recaudado_hoy.pack(side="left", padx=12, pady=3)
 
         if not self.es_admin:
             self.lbl_ind_nomina_pend = tk.Label(
@@ -1651,13 +1832,25 @@ class App:
         )
         btn_ref_ind.pack(side="right", padx=6, pady=2)
 
-        # Banner informativo cuando se atiende orden de operario (oculto por defecto)
+        # Banner informativo cuando se atiende orden de operario o se edita orden devuelta (oculto por defecto)
         self.banner_frame = tk.Frame(central_frame, bg="#FEF08A", bd=1, relief="solid")
         self.lbl_banner_orden = tk.Label(self.banner_frame, text="", font=("Segoe UI", 9, "bold"), bg="#FEF08A", fg="#854D0E")
         self.lbl_banner_orden.pack(side="left", padx=10, pady=3)
         btn_cancel_orden = tk.Button(self.banner_frame, text="✖ Salir del Pedido", command=self.cancelar_orden_activa, 
                                     bg="#EF4444", fg="white", font=("Segoe UI", 8, "bold"), relief="flat", cursor="hand2")
         btn_cancel_orden.pack(side="right", padx=8, pady=2)
+        self.btn_devolver_banner = tk.Button(
+            self.banner_frame,
+            text="↩️ Devolver al Operario",
+            command=self.devolver_orden_activa,
+            bg="#D97706",
+            fg="white",
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            cursor="hand2",
+        )
+        if self.puede_procesar_venta:
+            self.btn_devolver_banner.pack(side="right", padx=4, pady=2)
 
         # Banner de advertencia cuando la caja está cerrada
         self.banner_caja_cerrada = tk.Frame(central_frame, bg="#FEE2E2", bd=1, relief="solid")
@@ -1768,9 +1961,12 @@ class App:
         # Cargar catálogo inicial y arrancar sondeo de operarios para todo rol que cobra en caja
         self._servicios_operarios_extra_cache = {}
         self._timer_hora_id = None
+        self._timer_devueltas = None
         self.actualizar_catalogo_live()
         if getattr(self, "puede_procesar_venta", False):
             self.actualizar_ventas_operarios()
+        if getattr(self, "es_operario", False):
+            self.actualizar_ordenes_devueltas_operario()
         self.actualizar_estado_caja()
         self.actualizar_indicadores_empleado_pos()
 
@@ -1842,6 +2038,236 @@ class App:
             self.ventana_operarios_instancia.top.focus_force()
             return
         self.ventana_operarios_instancia = VentanaOperarios(self)
+
+    def abrir_devueltas_popup(self, event=None):
+        """Abre o enfoca la ventana de órdenes devueltas desde Caja para el operario."""
+        self.actualizar_ordenes_devueltas_operario(reprogramar=False)
+        if (
+            self.ventana_devueltas_instancia is not None
+            and getattr(self.ventana_devueltas_instancia, "top", None)
+            and self.ventana_devueltas_instancia.top.winfo_exists()
+        ):
+            self.ventana_devueltas_instancia.top.deiconify()
+            self.ventana_devueltas_instancia.top.lift()
+            self.ventana_devueltas_instancia.top.focus_force()
+            self.ventana_devueltas_instancia.actualizar_tabla(list(self.ordenes_devueltas_cache.values()))
+            return
+        self.ventana_devueltas_instancia = VentanaOrdenesDevueltas(self)
+
+    def actualizar_ordenes_devueltas_operario(self, reprogramar: bool = True):
+        """Consulta las órdenes devueltas desde Caja para el operario actual."""
+        if not getattr(self, "es_operario", False):
+            return
+        try:
+            resp = api.get("/ventas/devueltas-operario")
+            if resp.status_code == 200:
+                ordenes = resp.json()
+                self.ordenes_devueltas_cache = {v["id"]: v for v in ordenes}
+                cant = len(ordenes)
+                if getattr(self, "btn_devueltas_popup", None) and self.btn_devueltas_popup.winfo_exists():
+                    if cant > 0:
+                        self.btn_devueltas_popup.config(text=f"↩️ Devueltas [{cant}]", bg="#D97706", fg="white")
+                    else:
+                        self.btn_devueltas_popup.config(text="↩️ Devueltas [0]", bg="#475569", fg="white")
+                if (
+                    self.ventana_devueltas_instancia
+                    and getattr(self.ventana_devueltas_instancia, "top", None)
+                    and self.ventana_devueltas_instancia.top.winfo_exists()
+                ):
+                    self.ventana_devueltas_instancia.actualizar_tabla(ordenes)
+        except Exception as e_dev:
+            print("DEBUG: Error actualizando órdenes devueltas:", e_dev)
+        finally:
+            if reprogramar:
+                if getattr(self, "_timer_devueltas", None):
+                    try:
+                        self.ventana.after_cancel(self._timer_devueltas)
+                    except Exception:
+                        pass
+                try:
+                    self._timer_devueltas = self.ventana.after(4000, self.actualizar_ordenes_devueltas_operario)
+                except Exception:
+                    pass
+
+    def cargar_orden_devuelta_para_editar(self, v_id: int) -> bool:
+        """Carga en el POS del operario una orden devuelta para que ajuste sus servicios y la reenvíe sin duplicar."""
+        orden = self.ordenes_devueltas_cache.get(v_id)
+        if not orden:
+            try:
+                r_o = api.get(f"/ventas/{v_id}")
+                if r_o.status_code == 200:
+                    orden = r_o.json()
+            except Exception:
+                pass
+        if not orden:
+            messagebox.showerror("Error", f"No se encontró la orden devuelta #{v_id}.", parent=self.ventana)
+            return False
+
+        self.tabla.delete(*self.tabla.get_children())
+        self._items_bloqueados_operario = set()
+        self.orden_id_activa = None
+        self.orden_numero_activa = None
+        self._orden_activa_data = None
+        self._orden_detalles_originales = []
+        self.orden_devuelta_id_activa = orden["id"]
+        self.orden_devuelta_data = dict(orden)
+
+        for d in orden.get("detalles", []):
+            nombre = d.get("item_nombre", "")
+            cod = d.get("item_codigo", "")
+            p_unit = float(d.get("precio_vendido", 0.0))
+            c_raw = float(d.get("cantidad", 1))
+            cant = int(c_raw) if c_raw.is_integer() else round(c_raw, 3)
+            sub = float(d.get("subtotal", p_unit * cant))
+            self.tabla.insert("", tk.END, text=str(cod), values=(
+                nombre,
+                self.formato_peso(p_unit),
+                cant,
+                self.formato_peso(sub),
+            ))
+
+        self.cliente_id_seleccionado = orden.get("cliente_id")
+        self.documento.set(orden.get("cliente_documento") or "")
+        self.factura_num = orden.get("numero") or f"ID-{orden['id']}"
+        self.lbl_factura.config(text=f"↩️ Corrigiendo Orden: {self.factura_num}")
+        self.actualizar_total()
+        self._restaurar_boton_principal_pos()
+
+        motivo_dev = orden.get("motivo_devolucion_operario") or "Corrección solicitada"
+        dev_por = orden.get("devuelta_por_nombre") or "Caja"
+        self.lbl_banner_orden.config(
+            text=f"↩️ CORRIGIENDO ORDEN {self.factura_num} (Devuelta por {dev_por}: {motivo_dev})"
+        )
+        try:
+            if hasattr(self, "btn_devolver_banner") and self.btn_devolver_banner:
+                self.btn_devolver_banner.pack_forget()
+        except Exception:
+            pass
+        self.banner_frame.pack(side="top", fill="x", pady=(0, 4), before=self.split_frame)
+        self.ventana.lift()
+        self.ventana.focus_force()
+        return True
+
+    def es_linea_operario_bloqueada(self, item_id) -> bool:
+        """Determina si una fila del carrito pertenece al trabajo protegido del operario recibido en Caja."""
+        if not item_id or not getattr(self, "orden_id_activa", None):
+            return False
+        return item_id in getattr(self, "_items_bloqueados_operario", set())
+
+    def _solicitar_motivo_devolucion_operario(self, numero_orden: str, operario_nom: str, parent_win=None):
+        """Solicita confirmación y motivo opcional para devolver una orden al operario."""
+        p_win = parent_win or self.ventana
+        dlg = tk.Toplevel(p_win)
+        dlg.title("↩️ Devolver Orden al Operario")
+        t_d = aplicar_tema(dlg)
+        dlg.configure(bg=t_d["bg_surface"])
+        dlg.transient(p_win)
+        dlg.grab_set()
+        calcular_geometria_segura(dlg, 480, 290, 420, 250)
+        dlg.resizable(False, False)
+
+        tk.Label(
+            dlg,
+            text=f"↩️ DEVOLVER ORDEN {numero_orden} A {operario_nom.upper()}",
+            font=("Segoe UI", 11, "bold"),
+            bg=t_d["bg_surface"],
+            fg=t_d["bg_header"],
+        ).pack(pady=(14, 6), padx=16, anchor="w")
+        tk.Label(
+            dlg,
+            text=(
+                "La orden saldrá temporalmente de Caja para que el operario pueda corregir precios, cantidades o descripción y volver a enviarla."
+            ),
+            font=("Segoe UI", 9),
+            bg=t_d["bg_surface"],
+            fg=t_d["text_muted"],
+            wraplength=440,
+            justify="left",
+        ).pack(padx=16, pady=(0, 10), anchor="w")
+
+        tk.Label(
+            dlg,
+            text="Motivo de devolución (opcional):",
+            font=("Segoe UI", 9, "bold"),
+            bg=t_d["bg_surface"],
+            fg=t_d["text_main"],
+        ).pack(padx=16, anchor="w")
+        var_mot = tk.StringVar()
+        ent_mot = tk.Entry(
+            dlg,
+            textvariable=var_mot,
+            font=("Segoe UI", 10),
+            bg=t_d["input_bg"],
+            fg=t_d["input_fg"],
+            insertbackground=t_d["input_insert"],
+            relief="solid",
+            bd=1,
+        )
+        ent_mot.pack(fill="x", padx=16, pady=(4, 14), ipady=3)
+        ent_mot.focus_set()
+
+        res = {"confirmado": False, "motivo": ""}
+
+        def _ok(_e=None):
+            res["confirmado"] = True
+            res["motivo"] = var_mot.get().strip() or "Devuelta desde caja para corrección"
+            dlg.destroy()
+
+        f_btn = tk.Frame(dlg, bg=t_d["bg_surface_alt"], padx=14, pady=10)
+        f_btn.pack(side="bottom", fill="x")
+        crear_boton(f_btn, "Cancelar", command=dlg.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=4)
+        crear_boton(f_btn, "Confirmar Devolución", command=_ok, tipo="warning", icono="↩️", tam_fuente=9).pack(side="right", padx=4)
+        dlg.bind("<Return>", _ok)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        p_win.wait_window(dlg)
+        return res["confirmado"], res["motivo"]
+
+    def devolver_orden_activa(self):
+        """Devuelve al operario la orden actualmente cargada en el carrito de Caja."""
+        v_id = getattr(self, "orden_id_activa", None)
+        if not v_id:
+            messagebox.showinfo("Aviso", "No hay ninguna orden de operario cargada actualmente en Caja.", parent=self.ventana)
+            return False
+        return self.devolver_orden_operario_por_id(int(v_id), parent_win=self.ventana)
+
+    def devolver_orden_operario_por_id(self, v_id: int, parent_win=None) -> bool:
+        """Devuelve una orden pendiente en Caja al operario original solicitando confirmación y motivo."""
+        orden = self.ventas_pendientes_cache.get(v_id) or getattr(self, "_orden_activa_data", None)
+        op_nom = (orden or {}).get("operario_nombre", "Operario")
+        num = (orden or {}).get("numero", f"ID {v_id}")
+        p_win = parent_win or self.ventana
+
+        ok_conf, motivo = self._solicitar_motivo_devolucion_operario(num, op_nom, parent_win=p_win)
+        if not ok_conf:
+            return False
+
+        try:
+            term_id = api.sincronizar_terminal_id() or api.terminal_id or 1
+            resp = api.post(
+                f"/ventas/{int(v_id)}/devolver-operario",
+                json={"motivo": motivo, "terminal_id": term_id},
+                timeout=10.0,
+            )
+            if resp is not None and resp.status_code in (200, 201):
+                if getattr(self, "orden_id_activa", None) == int(v_id):
+                    self.cancelar_orden_activa()
+                self.actualizar_ventas_operarios()
+                messagebox.showinfo(
+                    "Orden Devuelta al Operario",
+                    f"La orden {num} fue devuelta a {op_nom} para su corrección.\n\nMotivo: {motivo}",
+                    parent=p_win,
+                )
+                return True
+            _st, raw_e = _extraer_error_respuesta_venta(resp)
+            messagebox.showerror(
+                "No se pudo devolver la orden",
+                formatear_error_venta_usuario(raw_e, status_code=_st),
+                parent=p_win,
+            )
+            return False
+        except Exception as e_dev:
+            messagebox.showerror("Error", f"No se pudo devolver la orden al operario: {e_dev}", parent=p_win)
+            return False
 
     def abrir_modal_venta_atrasada(self):
         """Permite al administrador fijar una fecha de operación manual/atrasada para la venta actual."""
@@ -1980,20 +2406,25 @@ class App:
             return False
 
         self.tabla.delete(*self.tabla.get_children())
+        self._items_bloqueados_operario = set()
+        self.orden_devuelta_id_activa = None
+        self.orden_devuelta_data = None
         total_calc = 0.0
         for d in orden.get("detalles", []):
             nombre = d.get("item_nombre", "")
             cod = d.get("item_codigo", "")
             p_unit = float(d.get("precio_vendido", 0.0))
-            cant = int(float(d.get("cantidad", 1)))
+            c_raw = float(d.get("cantidad", 1))
+            cant = int(c_raw) if c_raw.is_integer() else round(c_raw, 3)
             sub = float(d.get("subtotal", p_unit * cant))
             total_calc += sub
-            self.tabla.insert("", tk.END, text=str(cod), values=(
+            iid_row = self.tabla.insert("", tk.END, text=str(cod), values=(
                 nombre,
                 self.formato_peso(p_unit),
                 cant,
                 self.formato_peso(sub)
-            ))
+            ), tags=("linea_operario",))
+            self._items_bloqueados_operario.add(iid_row)
 
         self._orden_activa_data = dict(orden)
         self._orden_detalles_originales = [dict(d) for d in orden.get("detalles", [])]
@@ -2008,6 +2439,11 @@ class App:
 
         op_nombre = orden.get("operario_nombre", "Operario")
         self.lbl_banner_orden.config(text=f"👤 ATENDIENDO ORDEN DE: {op_nombre}  |  🧾 {self.orden_numero_activa}  |  💸 {self.formato_peso(self.total_general.get())}")
+        try:
+            if self.puede_procesar_venta and hasattr(self, "btn_devolver_banner") and self.btn_devolver_banner:
+                self.btn_devolver_banner.pack(side="right", padx=4, pady=2)
+        except Exception:
+            pass
         self.banner_frame.pack(side="top", fill="x", pady=(0, 4), before=self.split_frame)
 
         self.ventana.lift()
@@ -2139,12 +2575,23 @@ class App:
             total_pagado = float(resumen.get("total_pagado_clientes", 0.0))
             recaudado_hoy = float(resumen.get("recaudado_hoy", 0.0))
 
-            if hasattr(self, "lbl_ind_por_cobrar"):
-                self.lbl_ind_por_cobrar.config(text=f"📝 Por cobrar: {self.formato_peso(por_cobrar)}")
-            if hasattr(self, "lbl_ind_total_pagado"):
-                self.lbl_ind_total_pagado.config(text=f"✅ Total pagado: {self.formato_peso(total_pagado)}")
-            if hasattr(self, "lbl_ind_recaudado_hoy"):
-                self.lbl_ind_recaudado_hoy.config(text=f"💰 Recaudado hoy: {self.formato_peso(recaudado_hoy)}")
+            if self.es_operario:
+                val_trab = float(resumen.get("valor_trabajos_hoy", 0.0) or 0.0)
+                rec_trab = float(resumen.get("dinero_recaudado_trabajos", 0.0) or 0.0)
+                pend_trab = float(resumen.get("pendiente_por_cobrar_trabajos", 0.0) or 0.0)
+                if hasattr(self, "lbl_ind_por_cobrar"):
+                    self.lbl_ind_por_cobrar.config(text=f"📋 Mis trabajos hoy: {self.formato_peso(val_trab)}")
+                if hasattr(self, "lbl_ind_total_pagado"):
+                    self.lbl_ind_total_pagado.config(text=f"💵 Recaudado trabajos: {self.formato_peso(rec_trab)}")
+                if hasattr(self, "lbl_ind_recaudado_hoy"):
+                    self.lbl_ind_recaudado_hoy.config(text=f"⏳ Pendiente cobrar: {self.formato_peso(pend_trab)}")
+            else:
+                if hasattr(self, "lbl_ind_por_cobrar"):
+                    self.lbl_ind_por_cobrar.config(text=f"📝 Por cobrar: {self.formato_peso(por_cobrar)}")
+                if hasattr(self, "lbl_ind_total_pagado"):
+                    self.lbl_ind_total_pagado.config(text=f"✅ Total pagado: {self.formato_peso(total_pagado)}")
+                if hasattr(self, "lbl_ind_recaudado_hoy"):
+                    self.lbl_ind_recaudado_hoy.config(text=f"💰 Recaudado hoy: {self.formato_peso(recaudado_hoy)}")
 
             if hasattr(self, "lbl_ind_nomina_pend"):
                 nom_pend = float(resumen.get("nomina_por_cobrar", 0.0))
@@ -2660,7 +3107,7 @@ class App:
                 if nuevo_est == "Inactivo":
                     resp = api.delete(f"/servicios/{sid}")
                 else:
-                    resp = api.patch(f"/inventario/articulo/{srv.get('codigo')}/estado", json={"estado": "Activo"})
+                    resp = api.patch(f"/inventario/articulo/{srv.get('codigo')}/estado", params={"estado": "Activo"})
                 if resp.status_code not in (200, 204):
                     _st, raw = _extraer_error_respuesta_venta(resp)
                     messagebox.showerror("Error", str(raw), parent=dlg)
@@ -2832,13 +3279,18 @@ class App:
             return
         try:
             if self.btn_accion_principal.winfo_exists():
-                txt = "💳 PROCESAR PAGO (F12)" if self.puede_procesar_venta else "📤 MANDAR A CAJA (F12)"
+                if self.puede_procesar_venta:
+                    txt = "💳 PROCESAR PAGO (F12)"
+                elif getattr(self, "orden_devuelta_id_activa", None):
+                    txt = "📤 REENVIAR A CAJA (F12)"
+                else:
+                    txt = "📤 MANDAR A CAJA (F12)"
                 self.btn_accion_principal.config(state="normal", text=txt)
         except Exception:
             pass
 
     def mandar_a_caja(self):
-        """Envía la venta actual a Caja en estado Pendiente_Caja para autorización y cobro del Administrador."""
+        """Envía (o reenvía si fue devuelta) la orden actual a Caja en estado Pendiente_Caja."""
         if getattr(self, "_registrando_venta", False):
             return
         if not self.verificar_caja_abierta("enviar pedidos a caja"):
@@ -2852,9 +3304,16 @@ class App:
             messagebox.showwarning("Total Inválido", "El total de la venta debe ser mayor a cero.", parent=self.ventana)
             return
 
+        orden_dev_id = getattr(self, "orden_devuelta_id_activa", None)
+        es_reenvio = bool(orden_dev_id)
+        num_dev = (getattr(self, "orden_devuelta_data", None) or {}).get("numero", f"#{orden_dev_id}")
         confirma = messagebox.askyesno(
-            "Confirmar Envío a Caja",
-            f"¿Desea enviar esta orden por {self.formato_peso(total)} a Caja?\n\nEl Administrador la cobrará.",
+            "Confirmar Reenvío a Caja" if es_reenvio else "Confirmar Envío a Caja",
+            (
+                f"¿Desea reenviar la orden corregida {num_dev} por {self.formato_peso(total)} a Caja?"
+                if es_reenvio
+                else f"¿Desea enviar esta orden por {self.formato_peso(total)} a Caja?\n\nEl Administrador la cobrará."
+            ),
             parent=self.ventana,
         )
         if not confirma:
@@ -2867,8 +3326,9 @@ class App:
                 valores = self.tabla.item(i, "values")
                 nombre = valores[0]
                 precio_limpio = self.limpiar_precio(valores[1])
-                cantidad = int(float(valores[2]))
-                subtotal = precio_limpio * cantidad
+                c_raw = float(valores[2])
+                cantidad = int(c_raw) if c_raw.is_integer() else round(c_raw, 3)
+                subtotal = round(precio_limpio * cantidad, 2)
 
                 tipo_item = "Producto"
                 item_id = None
@@ -2885,6 +3345,14 @@ class App:
                         if tipo_item == "Servicio" and prov_id and (costo is None or float(costo or 0) <= 0):
                             costo = precio_limpio
                         break
+
+                if not item_id and orden_dev_id:
+                    for d_ex in (getattr(self, "orden_devuelta_data", None) or {}).get("detalles", []):
+                        if str(d_ex.get("item_codigo") or "").strip().lower() == str(codigo).strip().lower():
+                            item_id = d_ex.get("item_id")
+                            tipo_item = d_ex.get("tipo_item", "Servicio")
+                            costo = float(d_ex.get("costo_unitario") or 0.0)
+                            break
 
                 if not item_id:
                     messagebox.showerror("Error", f"No se pudo identificar el producto o servicio con código '{codigo}'.", parent=self.ventana)
@@ -2926,35 +3394,47 @@ class App:
             def _worker_orden():
                 try:
                     term_id = api.sincronizar_terminal_id() or api.terminal_id or 1
-                    payload = {
-                        "idempotency_key": idem_key,
-                        "cliente_id": cliente_id_val,
-                        "cliente_documento": doc_val if doc_val else None,
-                        "terminal_id": term_id,
-                        "subtotal": total,
-                        "descuento": 0.0,
-                        "total": total,
-                        "estado": "Pendiente_Caja",
-                        "pagos": [],
-                        "detalles": detalles_payload,
-                        "es_turno_especial": bool(es_esp),
-                        "motivo_especial": motivo_esp if es_esp else None,
-                    }
-                    resp = api.post("/ventas", json=payload, timeout=12.0)
-                    if getattr(resp, "is_network_error", False):
-                        time.sleep(0.8)
-                        if api.esta_disponible(forzar=True):
-                            resp_rec = api.get(f"/ventas/por-idempotencia/{idem_key}", timeout=6.0)
-                            if resp_rec.status_code == 200:
-                                resp = resp_rec
+                    if orden_dev_id:
+                        payload_reenvio = {
+                            "cliente_id": cliente_id_val,
+                            "cliente_documento": doc_val if doc_val else None,
+                            "terminal_id": term_id,
+                            "subtotal": total,
+                            "descuento": 0.0,
+                            "total": total,
+                            "detalles": detalles_payload,
+                        }
+                        resp = api.put(f"/ventas/{int(orden_dev_id)}/reenviar-caja", json=payload_reenvio, timeout=12.0)
+                    else:
+                        payload = {
+                            "idempotency_key": idem_key,
+                            "cliente_id": cliente_id_val,
+                            "cliente_documento": doc_val if doc_val else None,
+                            "terminal_id": term_id,
+                            "subtotal": total,
+                            "descuento": 0.0,
+                            "total": total,
+                            "estado": "Pendiente_Caja",
+                            "pagos": [],
+                            "detalles": detalles_payload,
+                            "es_turno_especial": bool(es_esp),
+                            "motivo_especial": motivo_esp if es_esp else None,
+                        }
+                        resp = api.post("/ventas", json=payload, timeout=12.0)
+                        if getattr(resp, "is_network_error", False):
+                            time.sleep(0.8)
+                            if api.esta_disponible(forzar=True):
+                                resp_rec = api.get(f"/ventas/por-idempotencia/{idem_key}", timeout=6.0)
+                                if resp_rec.status_code == 200:
+                                    resp = resp_rec
                     self.ventana.after(0, lambda: _finalizar_orden(resp, None))
                 except Exception as exc_w:
                     self.ventana.after(0, lambda: _finalizar_orden(None, exc_w))
 
             def _finalizar_orden(resp, exc_w):
                 self._registrando_venta = False
-                self._restaurar_boton_principal_pos()
                 if exc_w is not None:
+                    self._restaurar_boton_principal_pos()
                     msg_claro = formatear_error_venta_usuario(exc_w)
                     messagebox.showerror(
                         "No se pudo enviar la venta a caja",
@@ -2968,12 +3448,22 @@ class App:
                     id_central = venta_resp.get("id", "")
                     self._venta_idempotency_key = None
                     self._venta_fingerprint = None
+                    self.orden_devuelta_id_activa = None
+                    self.orden_devuelta_data = None
+                    self._restaurar_boton_principal_pos()
                     self.limpiar_formulario()
                     self.productos_inventario = self.obtener_productos()
                     self.actualizar_catalogo_live()
+                    self.actualizar_ordenes_devueltas_operario(reprogramar=False)
+                    titulo_ok = "✅ Orden Reenviada a Caja" if es_reenvio else "✅ Venta Enviada a Caja"
+                    cuerpo_ok = (
+                        f"Orden corregida reenviada exitosamente a Caja.\n\n"
+                        if es_reenvio
+                        else "Venta registrada correctamente en cola de Caja.\n\n"
+                    )
                     messagebox.showinfo(
-                        "✅ Venta Enviada a Caja",
-                        f"Venta registrada correctamente en cola de Caja.\n\n"
+                        titulo_ok,
+                        f"{cuerpo_ok}"
                         f"🧾 N° de Venta: {numero_venta} (ID #{id_central})\n"
                         f"💸 Monto: {self.formato_peso(total)}\n"
                         f"👤 Operario: {self.user_nombre or 'Operario'}\n\n"
@@ -2981,6 +3471,7 @@ class App:
                         parent=self.ventana,
                     )
                 else:
+                    self._restaurar_boton_principal_pos()
                     status_code, raw_err = _extraer_error_respuesta_venta(resp)
                     msg_claro = formatear_error_venta_usuario(raw_err, status_code=status_code)
                     messagebox.showerror(
@@ -3084,21 +3575,26 @@ class App:
 
         # Limpiar carrito actual y cargar los ítems del operario
         self.tabla.delete(*self.tabla.get_children())
+        self._items_bloqueados_operario = set()
+        self.orden_devuelta_id_activa = None
+        self.orden_devuelta_data = None
         total_calc = 0.0
 
         for d in orden.get('detalles', []):
             nombre = d.get('item_nombre', '')
             cod = d.get('item_codigo', '')
             p_unit = float(d.get('precio_vendido', 0.0))
-            cant = int(float(d.get('cantidad', 1)))
+            c_raw = float(d.get('cantidad', 1))
+            cant = int(c_raw) if c_raw.is_integer() else round(c_raw, 3)
             sub = float(d.get('subtotal', p_unit * cant))
             total_calc += sub
-            self.tabla.insert("", tk.END, text=str(cod), values=(
+            iid_row = self.tabla.insert("", tk.END, text=str(cod), values=(
                 nombre,
                 self.formato_peso(p_unit),
                 cant,
                 self.formato_peso(sub)
-            ))
+            ), tags=("linea_operario",))
+            self._items_bloqueados_operario.add(iid_row)
 
         self._orden_activa_data = dict(orden)
         self._orden_detalles_originales = [dict(d) for d in orden.get('detalles', [])]
@@ -3116,6 +3612,11 @@ class App:
         # Mostrar banner
         op_nombre = orden.get('operario_nombre', 'Operario')
         self.lbl_banner_orden.config(text=f"👤 ATENDIENDO ORDEN DE: {op_nombre}  |  🧾 {self.orden_numero_activa}  |  💸 {self.formato_peso(self.total_general.get())}")
+        try:
+            if self.puede_procesar_venta and hasattr(self, "btn_devolver_banner") and self.btn_devolver_banner:
+                self.btn_devolver_banner.pack(side="right", padx=4, pady=2)
+        except Exception:
+            pass
         self.banner_frame.pack(side="top", fill="x", pady=(0, 4), before=self.split_frame)
 
     def cancelar_orden_activa(self):
@@ -3124,6 +3625,9 @@ class App:
         self.orden_numero_activa = None
         self._orden_activa_data = None
         self._orden_detalles_originales = []
+        self._items_bloqueados_operario = set()
+        self.orden_devuelta_id_activa = None
+        self.orden_devuelta_data = None
         if hasattr(self, 'banner_frame'):
             self.banner_frame.pack_forget()
         self.limpiar_formulario()
@@ -3431,6 +3935,23 @@ class App:
     #   FUNCIONES DE DATOS Y UTILIDADES
     # ====================================================================================
 
+    @staticmethod
+    def _es_servicio_privado_operario(p) -> bool:
+        """Indica si una tupla de catálogo corresponde a un servicio privado de un operario."""
+        if not p:
+            return False
+        if isinstance(p, dict):
+            return bool(
+                p.get("solo_operarios")
+                or p.get("es_servicio_operario")
+                or p.get("creado_por_operario_id") is not None
+                or str(p.get("operario_nombre") or "").strip()
+            )
+        es_priv = bool(p[17]) if len(p) > 17 else False
+        op_id = p[15] if len(p) > 15 else None
+        op_nom = str(p[16] or "").strip() if len(p) > 16 else ""
+        return bool(es_priv or (op_id is not None) or op_nom)
+
     def obtener_productos(self, incluir_servicios_operarios: bool = False):
         """
         Obtiene el catálogo activo directamente desde el Servidor Central (`/inventario/catalogo`).
@@ -3438,6 +3959,7 @@ class App:
         Los servicios privados de otros operarios quedan ocultos por defecto (`incluir_servicios_operarios=False`).
         """
         todos_los_productos = []
+        es_op_rol = str(getattr(self, "rol", "") or "").strip().lower() in ("operario", "operador")
         try:
             try:
                 from interface.inventario_manager import obtener_catalogo
@@ -3445,7 +3967,8 @@ class App:
                 from inventario_manager import obtener_catalogo
             items = obtener_catalogo(
                 solo_activos=True,
-                incluir_servicios_operarios=bool(incluir_servicios_operarios),
+                incluir_servicios_operarios=bool(incluir_servicios_operarios) and (not es_op_rol),
+                excluir_privados_operarios=(not es_op_rol) and (not incluir_servicios_operarios),
             )
             if items is not None:
                 for it in items:
@@ -3464,11 +3987,14 @@ class App:
                     desc = str(it.get("descripcion") or "").strip()
                     op_id_srv = it.get("creado_por_operario_id")
                     op_nom_srv = str(it.get("operario_nombre") or "").strip()
+                    es_priv_srv = bool(it.get("solo_operarios") or it.get("es_servicio_operario") or (op_id_srv is not None) or op_nom_srv)
 
                     if tipo_p == "Servicio":
+                        if (not es_op_rol) and (not incluir_servicios_operarios) and es_priv_srv:
+                            continue
                         es_var = bool(it.get("precio_variable", 0))
                         todos_los_productos.append(
-                            (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cod_barras, cat, prov_nom, marca, desc, op_id_srv, op_nom_srv)
+                            (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cod_barras, cat, prov_nom, marca, desc, op_id_srv, op_nom_srv, es_priv_srv)
                         )
                     else:
                         sv = float(it.get("stock_vitrina", 0.0))
@@ -3479,11 +4005,11 @@ class App:
                             sv_fmt = sv
                         es_var_prod = bool(it.get("precio_variable", 0))
                         todos_los_productos.append(
-                            (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var_prod, sb, cod_barras, cat, prov_nom, marca, desc, None, "")
+                            (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var_prod, sb, cod_barras, cat, prov_nom, marca, desc, None, "", False)
                         )
 
-                if todos_los_productos:
-                    if str(self.rol).strip().lower() == "operario":
+                if todos_los_productos or items == []:
+                    if es_op_rol:
                         return [item for item in todos_los_productos if item[4] == "Servicio"]
                     return todos_los_productos
         except Exception as e:
@@ -3491,7 +4017,6 @@ class App:
 
         # Respaldo directo contra `/productos` y `/servicios` centrales
         try:
-            es_op_rol = str(getattr(self, "rol", "") or "").strip().lower() == "operario"
             resp_prod = None if es_op_rol else api.get("/productos?size=1000")
             resp_serv = api.get(
                 "/servicios?size=1000",
@@ -3506,6 +4031,8 @@ class App:
                     else (prod_data if isinstance(prod_data, list) else [])
                 )
                 for p in productos:
+                    if str(p.get("estado") or "Activo").strip().lower() in ("inactivo", "eliminado"):
+                        continue
                     stock_val = p.get("stock_vitrina", p.get("stock", 0))
                     sb_val = float(p.get("stock_bodega", 0.0) or 0.0)
                     try:
@@ -3528,6 +4055,13 @@ class App:
                             bool(p.get("precio_variable", False)),
                             sb_val,
                             cod_barras,
+                            str(p.get("categoria") or "").strip(),
+                            "",
+                            str(p.get("marca") or "").strip(),
+                            str(p.get("descripcion") or "").strip(),
+                            None,
+                            "",
+                            False,
                         )
                     )
 
@@ -3539,6 +4073,13 @@ class App:
                     else (serv_data if isinstance(serv_data, list) else [])
                 )
                 for s in servicios:
+                    if str(s.get("estado") or "Activo").strip().lower() in ("inactivo", "eliminado"):
+                        continue
+                    op_id_fb = s.get("creado_por_operario_id")
+                    op_nom_fb = str(s.get("operario_nombre") or "").strip()
+                    es_priv_fb = bool(s.get("solo_operarios") or (op_id_fb is not None) or op_nom_fb)
+                    if (not es_op_rol) and (not incluir_servicios_operarios) and es_priv_fb:
+                        continue
                     precio_s = s.get("precio_venta", s.get("precio", 0.0))
                     costo_s = s.get("costo_proveedor", s.get("costo", 0.0))
                     precio_var = bool(s.get("precio_variable", False))
@@ -3554,21 +4095,36 @@ class App:
                             costo_s,
                             precio_var,
                             0.0,
+                            str(s.get("codigo_barras") or "").strip(),
+                            str(s.get("categoria") or "").strip(),
                             "",
+                            str(s.get("marca") or "").strip(),
+                            str(s.get("descripcion") or "").strip(),
+                            op_id_fb,
+                            op_nom_fb,
+                            es_priv_fb,
                         )
                     )
 
             if not todos_los_productos and getattr(self, "productos_inventario", None):
                 print("Aviso: Catálogo temporalmente inaccesible. Preservando productos en memoria.")
-                return list(self.productos_inventario)
+                res_mem = list(self.productos_inventario)
+                if (not es_op_rol) and (not incluir_servicios_operarios):
+                    res_mem = [x for x in res_mem if not self._es_servicio_privado_operario(x)]
+                return res_mem
 
-            if str(self.rol).strip().lower() == "operario":
+            if es_op_rol:
                 return [item for item in todos_los_productos if item[4] == "Servicio"]
+            if not incluir_servicios_operarios:
+                return [item for item in todos_los_productos if not self._es_servicio_privado_operario(item)]
             return todos_los_productos
         except Exception as e:
             print(f"Aviso respaldo API productos/servicios: {e}")
             if getattr(self, "productos_inventario", None):
-                return list(self.productos_inventario)
+                res_mem = list(self.productos_inventario)
+                if (not es_op_rol) and (not incluir_servicios_operarios):
+                    res_mem = [x for x in res_mem if not self._es_servicio_privado_operario(x)]
+                return res_mem
             return todos_los_productos
 
     def formato_peso(self, valor):
@@ -3707,6 +4263,8 @@ class App:
         top_frame.pack(side="top", fill="x", padx=15, pady=(10, 4))
 
         tipo_busq = tk.StringVar(value="Todos")
+        var_op_busq = tk.BooleanVar(value=False)
+        items_busq_holder = [list(self.productos_inventario)]
         f_tipo_m = tk.Frame(top_frame, bg=t_b["bg_app"])
         f_tipo_m.pack(fill="x", pady=(0, 5))
         tk.Label(f_tipo_m, text="🏷️ Tipo:", bg=t_b["bg_app"], fg=t_b["text_main"], font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 5))
@@ -3714,6 +4272,28 @@ class App:
             tk.Radiobutton(f_tipo_m, text=txt, variable=tipo_busq, value=val, bg=t_b["bg_app"], activebackground=t_b["bg_app"],
                            font=("Segoe UI", 9, "bold"), fg=t_b["text_main"], selectcolor=t_b["bg_surface_alt"],
                            command=lambda: actualizar_lista()).pack(side="left", padx=3)
+
+        def _toggle_op_busq():
+            if var_op_busq.get() and not getattr(self, "es_operario", False):
+                items_busq_holder[0] = self.obtener_productos(incluir_servicios_operarios=True)
+            else:
+                self.productos_inventario = self.obtener_productos(incluir_servicios_operarios=False)
+                items_busq_holder[0] = list(self.productos_inventario)
+            actualizar_lista()
+
+        if not getattr(self, "es_operario", False):
+            tk.Checkbutton(
+                f_tipo_m,
+                text="Servicios de operarios",
+                variable=var_op_busq,
+                bg=t_b["bg_app"],
+                activebackground=t_b["bg_app"],
+                font=("Segoe UI", 9, "bold"),
+                fg=t_b["text_main"],
+                selectcolor=t_b["bg_surface_alt"],
+                cursor="hand2",
+                command=_toggle_op_busq,
+            ).pack(side="left", padx=(10, 4))
 
         f_entry_m = tk.Frame(top_frame, bg=t_b["bg_app"])
         f_entry_m.pack(fill="x", pady=(0, 2))
@@ -3761,15 +4341,21 @@ class App:
             lista.delete(*lista.get_children())
             filtro_texto = filtro.get().lower().strip()
             t_sel = tipo_busq.get().strip()
-            
-            for p in self.productos_inventario:
+            incluir_op_b = bool(var_op_busq.get()) and (not getattr(self, "es_operario", False))
+            fuente_b = items_busq_holder[0] if incluir_op_b else self.productos_inventario
+
+            for p in fuente_b:
+                if (not getattr(self, "es_operario", False)) and (not incluir_op_b) and self._es_servicio_privado_operario(p):
+                    continue
                 if t_sel != "Todos" and p[4] != t_sel:
                     continue
-                if not filtro_texto or filtro_texto in f"{p[0]} {p[1]}".lower():
+                op_nom_b = str(p[16] or "").strip() if len(p) > 16 else ""
+                nom_b = f"{p[1]} [Op: {op_nom_b}]" if op_nom_b and (not getattr(self, "es_operario", False)) else p[1]
+                if not filtro_texto or filtro_texto in f"{p[0]} {p[1]} {op_nom_b}".lower():
                     es_var = p[8] if len(p) > 8 else False
                     precio_str = "Variable" if es_var else self.formato_peso(p[3])
                     stock_str = "—" if p[4] == "Servicio" else str(p[2])
-                    lista.insert("", tk.END, values=(p[0], p[1], stock_str, precio_str))
+                    lista.insert("", tk.END, text=str(p[0]), values=(p[0], nom_b, stock_str, precio_str))
 
         def seleccionar():
             item = lista.focus()
@@ -3779,19 +4365,25 @@ class App:
                     item = sel[0]
             if item:
                 valores = lista.item(item)["values"]
-                codigo = valores[0]
-                nombre = valores[1] 
-                stock = float(valores[2])
-                
+                codigo = lista.item(item, "text") or valores[0]
+                nombre = valores[1]
+
                 prod_encontrado = None
-                for p in self.productos_inventario:
+                for p in items_busq_holder[0] + self.productos_inventario:
                     if str(p[0]) == str(codigo) or str(p[0]).zfill(5) == str(codigo).zfill(5):
                         prod_encontrado = p
                         break
-                        
+
+                if prod_encontrado and len(prod_encontrado) > 16 and prod_encontrado[16]:
+                    if not hasattr(self, "_servicios_operarios_extra_cache"):
+                        self._servicios_operarios_extra_cache = {}
+                    self._servicios_operarios_extra_cache[str(prod_encontrado[0]).strip().upper()] = prod_encontrado
+                    nombre = prod_encontrado[1]
+
                 tipo_prod = prod_encontrado[4] if prod_encontrado else "Fisico"
                 es_var = prod_encontrado[8] if (prod_encontrado and len(prod_encontrado) > 8) else False
                 precio_base = prod_encontrado[3] if prod_encontrado else self.limpiar_precio(valores[3])
+                stock = float(prod_encontrado[2]) if prod_encontrado else (0.0 if valores[2] == "—" else float(valores[2]))
                 
                 if stock > 0 or tipo_prod == "Servicio":
                     if es_var:
@@ -3834,11 +4426,13 @@ class App:
         
         print(f"DEBUG: Código {codigo}, Stock vitrina: {stock_disponible}, Stock bodega: {stock_bodega}, Tipo: {tipo_prod}")
         
-        # BUSCAR SI YA EXISTE EN EL CARRITO CON EL MISMO PRECIO
+        # BUSCAR SI YA EXISTE EN EL CARRITO CON EL MISMO PRECIO (respetando filas bloqueadas del operario)
         cantidad_actual = 0
         item_existente = None
         
         for item in self.tabla.get_children():
+            if self.es_linea_operario_bloqueada(item):
+                continue
             valores = self.tabla.item(item)["values"]
             item_cod = str(self.tabla.item(item, "text") or "").strip()
             if len(valores) >= 4:
@@ -3970,12 +4564,14 @@ class App:
             except ImportError:
                 from inventario_manager import obtener_articulo_por_codigo
 
-            art = obtener_articulo_por_codigo(cod_clean)
+            art = obtener_articulo_por_codigo(cod_clean, incluir_servicios_operarios=False)
             if art:
                 estado = str(art.get("estado", "Activo") or "Activo").strip().lower()
                 nom = str(art.get("nombre", cod_clean)).strip()
                 if estado in ("inactivo", "desactivado", "bloqueado", "eliminado"):
                     return ("INACTIVO", nom)
+                if (not getattr(self, "es_operario", False)) and self._es_servicio_privado_operario(art):
+                    return None
 
                 cod = str(art.get("codigo", "")).strip()
                 tipo_p = str(art.get("tipo_producto", "Fisico")).strip()
@@ -3988,11 +4584,14 @@ class App:
                 sv = float(art.get("stock_vitrina", art.get("stock", 0.0)) or 0.0)
                 sb = float(art.get("stock_bodega", 0.0) or 0.0)
                 sv_fmt = int(sv) if sv.is_integer() else sv
+                op_id_a = art.get("creado_por_operario_id")
+                op_nom_a = str(art.get("operario_nombre") or "").strip()
+                es_priv_a = bool(art.get("solo_operarios") or art.get("es_servicio_operario") or (op_id_a is not None))
 
                 if tipo_p == "Servicio":
-                    nuevo_prod = (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cb)
+                    nuevo_prod = (cod, nom, 9999, precio_v, "Servicio", prov_id, p_id, costo_u, es_var, 0.0, cb, "", "", "", "", op_id_a, op_nom_a, es_priv_a)
                 else:
-                    nuevo_prod = (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var, sb, cb)
+                    nuevo_prod = (cod, nom, sv_fmt, precio_v, "Fisico", prov_id, p_id, costo_u, es_var, sb, cb, "", "", "", "", None, "", False)
 
                 self.productos_inventario.append(nuevo_prod)
                 return nuevo_prod
@@ -4116,9 +4715,17 @@ class App:
             pass
 
     def eliminar_seleccionado(self):
-        """Elimina el producto seleccionado del carrito"""
+        """Elimina el producto seleccionado del carrito (bloquea trabajos protegidos del operario en Caja)."""
         item = self.tabla.focus() or (self.tabla.selection()[0] if self.tabla.selection() else None)
         if item:
+            if self.es_linea_operario_bloqueada(item):
+                messagebox.showwarning(
+                    "Línea Protegida del Operario",
+                    "No puedes eliminar ni modificar los servicios enviados por el operario desde Caja.\n\n"
+                    "Si hay algún error en el trabajo, utiliza el botón «↩️ Devolver al Operario».",
+                    parent=self.ventana,
+                )
+                return
             valores = self.tabla.item(item)["values"]
             self.total_general.set(self.total_general.get() - self.limpiar_precio(valores[3]))
             self.tabla.delete(item)
@@ -4150,6 +4757,14 @@ class App:
             return
 
         item_id = sel[0]
+        if self.es_linea_operario_bloqueada(item_id):
+            messagebox.showwarning(
+                "Línea Protegida del Operario",
+                "Desde Caja no se puede modificar el precio ni la cantidad de los servicios enviados por el operario.\n\n"
+                "Para corregir precio, cantidad o descripción, usa el botón «↩️ Devolver al Operario».",
+                parent=self.ventana,
+            )
+            return
         codigo = self.tabla.item(item_id, "text")
         valores = self.tabla.item(item_id, "values")
         if not valores or len(valores) < 4:
@@ -5737,11 +6352,12 @@ class App:
                         self.actualizar_ventas_operarios()
 
                     msg_asistencia = self.confirmar_asistencia_y_recaudo_vendedor(
-                        operario_nombre,
+                        operario_nombre_venta,
                         total,
-                        detalles_payload,
+                        detalles_sqlite,
                         id_venta=id_central,
                         metodo_pago=metodo_pago,
+                        usuario_id_srv=venta_respuesta.get("usuario_id"),
                     )
 
                     datos_venta = {
@@ -6118,7 +6734,15 @@ class App:
 
         btn_ok.focus_set()
 
-    def confirmar_asistencia_y_recaudo_vendedor(self, operario_nombre, total_venta, detalles_payload, id_venta=None, metodo_pago="Efectivo"):
+    def confirmar_asistencia_y_recaudo_vendedor(
+        self,
+        operario_nombre,
+        total_venta,
+        detalles_payload,
+        id_venta=None,
+        metodo_pago="Efectivo",
+        usuario_id_srv=None,
+    ):
         """
         Confirma la asistencia del vendedor al procesar una venta y verifica los devengos
         procesados por nomina_manager (sin duplicar si ya fueron generados en guardar_venta_sqlite).
@@ -6132,7 +6756,11 @@ class App:
             except ImportError:
                 from nomina_manager import procesar_venta_nomina_y_comisiones
 
-            uid = int(self.user_id) if getattr(self, 'user_id', None) and str(self.user_id).isdigit() else None
+            uid = (
+                int(usuario_id_srv)
+                if usuario_id_srv is not None and str(usuario_id_srv).isdigit()
+                else (int(self.user_id) if getattr(self, 'user_id', None) and str(self.user_id).isdigit() else None)
+            )
             # procesar_venta_nomina_y_comisiones es idempotente gracias a codigo_unico (SAL- y COM-)
             if id_venta:
                 res_nom = procesar_venta_nomina_y_comisiones(
@@ -6147,10 +6775,14 @@ class App:
             else:
                 res_nom = {}
 
-            uid_res = res_nom.get("usuario_id") or uid
-            if uid_res:
+            uid_api_asist = (
+                int(usuario_id_srv)
+                if usuario_id_srv is not None and str(usuario_id_srv).isdigit()
+                else (res_nom.get("usuario_id") or uid)
+            )
+            if uid_api_asist:
                 try:
-                    api.post("/nomina/asistencia", json={"usuario_id": uid_res, "fecha": hoy_str, "estado": "Presente"})
+                    api.post("/nomina/asistencia", json={"usuario_id": uid_api_asist, "fecha": hoy_str, "estado": "Presente"})
                 except Exception as e_api:
                     print("DEBUG: Sincronización API asistencia diferida:", e_api)
 
@@ -6184,6 +6816,10 @@ class App:
         self.orden_numero_activa = None
         self._orden_activa_data = None
         self._orden_detalles_originales = []
+        self._items_bloqueados_operario = set()
+        self.orden_devuelta_id_activa = None
+        self.orden_devuelta_data = None
+        self._restaurar_boton_principal_pos()
         self.cliente_id_seleccionado = None
         self._exceso_credito_autorizado = False
         self._venta_idempotency_key = None
@@ -6238,14 +6874,14 @@ def iniciar_ventas(parent=None, user_id="", rol="", parent_pid="", usuario_nombr
                     return
         except Exception:
             pass
-        for t_attr in ("_timer_operarios", "_timer_hora_id"):
+        for t_attr in ("_timer_operarios", "_timer_hora_id", "_timer_devueltas"):
             t_id = getattr(app, t_attr, None)
             if t_id:
                 try:
                     ventana.after_cancel(t_id)
                 except Exception:
                     pass
-        for pop_attr in ("ventana_catalogo_instancia", "ventana_operarios_instancia"):
+        for pop_attr in ("ventana_catalogo_instancia", "ventana_operarios_instancia", "ventana_devueltas_instancia"):
             pop_obj = getattr(app, pop_attr, None)
             if pop_obj is not None and getattr(pop_obj, "top", None):
                 try:

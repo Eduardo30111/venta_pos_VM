@@ -12,6 +12,7 @@ from ..middleware.auth import get_current_user, is_admin_role
 from ..models.usuario import Usuario
 from ..models.venta import DetalleVenta
 from ..middleware.audit import log_audit
+from .inventario_central import eliminar_articulo_con_historial
 
 router = APIRouter(prefix="/servicios", tags=["servicios"])
 
@@ -28,7 +29,7 @@ async def list_servicios(
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
-    query = select(Servicio)
+    query = select(Servicio).where(func.lower(func.coalesce(Servicio.estado, "Activo")) != "eliminado")
     rol = (current_user.rol or "").strip().lower()
     es_admin = is_admin_role(current_user)
     if rol in ("operario", "operador") and not es_admin:
@@ -36,7 +37,10 @@ async def list_servicios(
             query = query.where(
                 or_(
                     Servicio.creado_por_operario_id == current_user.id,
-                    and_(Servicio.solo_operarios == False, Servicio.creado_por_operario_id.is_(None)),
+                    and_(
+                        or_(Servicio.solo_operarios == False, Servicio.solo_operarios.is_(None)),
+                        Servicio.creado_por_operario_id.is_(None),
+                    ),
                 )
             )
         else:
@@ -46,7 +50,7 @@ async def list_servicios(
     elif not incluir_servicios_operarios:
         # Vendedores / Cajeros y Administradores ven por defecto solo servicios comerciales compartidos
         query = query.where(
-            Servicio.solo_operarios == False,
+            or_(Servicio.solo_operarios == False, Servicio.solo_operarios.is_(None)),
             Servicio.creado_por_operario_id.is_(None),
         )
     if solo_activos:
@@ -229,6 +233,7 @@ async def update_servicio(
 @router.delete("/{id}")
 async def delete_servicio(
     id: int,
+    motivo: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -244,52 +249,16 @@ async def delete_servicio(
                 status_code=403,
                 detail="Permisos insuficientes: solo un administrador o el operario creador puede eliminar este servicio.",
             )
-    snap = {
-        "codigo": servicio.codigo,
-        "nombre": servicio.nombre,
-        "precio": getattr(servicio, "precio_venta", 0.0),
-    }
-    res_hist = await db.execute(
-        select(DetalleVenta.id)
-        .where(DetalleVenta.tipo_item == "Servicio", DetalleVenta.item_id == servicio.id)
-        .limit(1)
-    )
-    tiene_historial = res_hist.scalars().first() is not None
-    if tiene_historial:
-        servicio.estado = "Inactivo"
-        await log_audit(
-            db=db,
-            usuario_id=current_user.id,
-            usuario_nombre=current_user.nombre or current_user.usuario,
-            terminal_id=None,
-            terminal_nombre="Terminal",
-            accion="DESACTIVAR",
-            modulo="SERVICIOS",
-            tabla_afectada="servicios",
-            registro_id=str(id),
-            valor_anterior=snap,
-            valor_nuevo={"estado": "Inactivo"},
-            auto_commit=False,
-        )
-        await db.commit()
-        return {"message": "Servicio desactivado para conservar el historial de ventas.", "desactivado": True}
-
-    await db.delete(servicio)
-    await log_audit(
+    # Conservar compatibilidad histórica: en /servicios/{id} los servicios con historial pasan a Inactivo.
+    return await eliminar_articulo_con_historial(
         db=db,
-        usuario_id=current_user.id,
-        usuario_nombre=current_user.nombre or current_user.usuario,
-        terminal_id=None,
-        terminal_nombre="Terminal",
-        accion="ELIMINAR",
-        modulo="SERVICIOS",
-        tabla_afectada="servicios",
-        registro_id=str(id),
-        valor_anterior=snap,
-        auto_commit=False,
+        tipo_actual="Servicio",
+        obj=servicio,
+        current_user=current_user,
+        motivo=motivo,
+        estado_logico="Inactivo",
+        modulo_audit="SERVICIOS",
     )
-    await db.commit()
-    return {"message": "Servicio eliminado exitosamente", "desactivado": False}
 
 
 @router.patch("/{id}/estado", response_model=ServicioResponse)

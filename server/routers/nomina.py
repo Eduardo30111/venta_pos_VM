@@ -5,10 +5,10 @@ from sqlalchemy.future import select
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
 from datetime import datetime, date
-from sqlalchemy import func
+from sqlalchemy import func, or_, and_, case, cast, String
 from ..database import get_db
 from ..models.nomina import Comision, Asistencia, Liquidacion
-from ..models.finanzas import Gasto, CuentaPorPagar
+from ..models.finanzas import Gasto, CuentaPorPagar, CuentaPorCobrar
 from ..models.proveedor import Proveedor
 from ..models.usuario import Usuario
 from ..models.venta import Venta, DetalleVenta
@@ -67,7 +67,7 @@ async def _construir_cuenta_comisiones_usuario(
         f_op = v.fecha or (v.created_at.strftime("%Y-%m-%d") if v.created_at else (c.created_at.strftime("%Y-%m-%d") if c.created_at else hoy_str))
         h_op = v.hora or (v.created_at.strftime("%H:%M:%S") if v.created_at else "")
 
-        if est_v != "Anulada" and est_c != "Anulada":
+        if est_v not in ("Anulada", "Devuelta_Operario") and est_c != "Anulada":
             if est_c == "Pendiente_Caja" or est_v == "Pendiente_Caja":
                 comision_en_espera_caja = round(comision_en_espera_caja + monto_c, 2)
             else:
@@ -103,43 +103,146 @@ async def _construir_cuenta_comisiones_usuario(
             }
         )
 
-    # 2. Complementar total trabajado/vendido por el usuario aunque alguna línea no haya tenido % o comisión aún
-    v_sum_res = await db.execute(
-        select(func.count(Venta.id), func.coalesce(func.sum(Venta.total), 0.0)).where(
-            Venta.usuario_id == target_user.id,
-            Venta.estado == "Completada",
-        )
+    # 2. Métricas individuales del trabajador (operario o vendedor) sin mezclar productos de caja ni ventas de terceros
+    f_venta_str = func.substr(
+        func.coalesce(func.nullif(func.trim(Venta.fecha), ""), cast(Venta.created_at, String)),
+        1,
+        10,
     )
-    row_vs = v_sum_res.first()
-    total_ventas_completadas_usr = float(row_vs[1] or 0.0) if row_vs else 0.0
-
-    # Para ventas de operarios cobradas en caja, el trabajo efectivamente realizado por el operario corresponde a sus líneas
-    det_op_res = await db.execute(
-        select(func.coalesce(func.sum(DetalleVenta.subtotal), 0.0), func.count(func.distinct(Venta.id)))
+    stmt_det_propios = (
+        select(DetalleVenta, Venta, f_venta_str.label("f_op"))
         .join(Venta, DetalleVenta.venta_id == Venta.id)
         .where(
-            Venta.usuario_id == target_user.id,
-            Venta.estado == "Completada",
+            or_(
+                DetalleVenta.responsable_usuario_id == target_user.id,
+                and_(DetalleVenta.responsable_usuario_id.is_(None), Venta.usuario_id == target_user.id),
+            ),
             func.coalesce(DetalleVenta.origen_linea, "OPERARIO") != "CAJA",
+            Venta.estado.notin_(["Anulada", "Devuelta_Operario"]),
         )
     )
-    row_det_op = det_op_res.first()
-    total_trabajado_propio = float(row_det_op[0] or 0.0) if row_det_op else total_ventas_completadas_usr
-    cant_ventas_usr = int(row_det_op[1] or 0) if row_det_op else int(row_vs[0] or 0 if row_vs else 0)
+    if fecha_inicio:
+        stmt_det_propios = stmt_det_propios.where(f_venta_str >= fecha_inicio)
+    if fecha_fin:
+        stmt_det_propios = stmt_det_propios.where(f_venta_str <= fecha_fin)
 
-    det_hoy_res = await db.execute(
-        select(func.coalesce(func.sum(DetalleVenta.subtotal), 0.0), func.count(func.distinct(Venta.id)))
-        .join(Venta, DetalleVenta.venta_id == Venta.id)
-        .where(
-            Venta.usuario_id == target_user.id,
-            Venta.estado == "Completada",
-            f_fecha_v == hoy_str,
-            func.coalesce(DetalleVenta.origen_linea, "OPERARIO") != "CAJA",
+    det_propios_rows = (await db.execute(stmt_det_propios)).all()
+    venta_ids_propios = list({v.id for _, v, _ in det_propios_rows})
+
+    cxc_por_venta: dict = {}
+    subtotal_orden_map: dict = {}
+    if venta_ids_propios:
+        cxc_res = await db.execute(
+            select(CuentaPorCobrar.venta_id, func.coalesce(func.sum(CuentaPorCobrar.saldo_pendiente), 0.0))
+            .where(CuentaPorCobrar.venta_id.in_(venta_ids_propios), CuentaPorCobrar.estado != "Anulada")
+            .group_by(CuentaPorCobrar.venta_id)
         )
+        for vid_c, s_c in cxc_res.all():
+            cxc_por_venta[int(vid_c)] = float(s_c or 0.0)
+
+        sub_tot_res = await db.execute(
+            select(DetalleVenta.venta_id, func.coalesce(func.sum(DetalleVenta.subtotal), 0.0))
+            .where(DetalleVenta.venta_id.in_(venta_ids_propios))
+            .group_by(DetalleVenta.venta_id)
+        )
+        for vid_s, s_tot in sub_tot_res.all():
+            subtotal_orden_map[int(vid_s)] = float(s_tot or 0.0)
+
+    ventas_propias_agrupadas: dict = {}
+    servicios_realizados_hoy_f = 0.0
+    clientes_unicos_hoy = set()
+
+    for det_p, v_p, f_op_v in det_propios_rows:
+        vid = int(v_p.id)
+        sub_bruto_v = subtotal_orden_map.get(vid, float(v_p.subtotal or v_p.total or 0.0))
+        desc_v = float(v_p.descuento or 0.0)
+        factor_v = (max(0.0, sub_bruto_v - desc_v) / sub_bruto_v) if (sub_bruto_v > 0 and desc_v > 0) else 1.0
+        val_linea_neto = round(float(det_p.subtotal or 0.0) * factor_v, 2)
+
+        grp = ventas_propias_agrupadas.get(vid)
+        if grp is None:
+            grp = {
+                "venta": v_p,
+                "f_op": f_op_v or hoy_str,
+                "valor_op": 0.0,
+            }
+            ventas_propias_agrupadas[vid] = grp
+        grp["valor_op"] = round(grp["valor_op"] + val_linea_neto, 2)
+
+        if (f_op_v or "") == hoy_str:
+            qty = float(det_p.cantidad or 1.0)
+            servicios_realizados_hoy_f += qty if qty > 0 else 1.0
+
+    valor_trabajos_hoy = 0.0
+    valor_trabajos_total = 0.0
+    dinero_recaudado_trabajos = 0.0
+    dinero_recaudado_trabajos_hoy = 0.0
+    pendiente_por_cobrar_trabajos = 0.0
+    total_trabajado_completado = 0.0
+    vendido_hoy_completado = 0.0
+    ventas_completadas_set = set()
+    ventas_hoy_completadas_set = set()
+
+    for vid, grp in ventas_propias_agrupadas.items():
+        v_p = grp["venta"]
+        f_op_v = grp["f_op"]
+        val_op = float(grp["valor_op"])
+        est_v = str(v_p.estado or "Completada")
+
+        valor_trabajos_total = round(valor_trabajos_total + val_op, 2)
+        if f_op_v == hoy_str:
+            valor_trabajos_hoy = round(valor_trabajos_hoy + val_op, 2)
+            cli_doc_norm = str(getattr(v_p, "cliente_documento", "") or "").strip().lower()
+            if getattr(v_p, "cliente_id", None):
+                clientes_unicos_hoy.add(f"cid:{v_p.cliente_id}")
+            elif cli_doc_norm not in ("", "consumidor final", "cf", "none", "null"):
+                clientes_unicos_hoy.add(f"doc:{cli_doc_norm}")
+            else:
+                clientes_unicos_hoy.add(f"venta:{vid}")
+
+        if est_v == "Pendiente_Caja":
+            pendiente_por_cobrar_trabajos = round(pendiente_por_cobrar_trabajos + val_op, 2)
+        else:
+            total_trabajado_completado = round(total_trabajado_completado + val_op, 2)
+            ventas_completadas_set.add(vid)
+            if f_op_v == hoy_str:
+                vendido_hoy_completado = round(vendido_hoy_completado + val_op, 2)
+                ventas_hoy_completadas_set.add(vid)
+
+            tot_v = float(v_p.total or 0.0)
+            saldo_v = float(cxc_por_venta.get(vid, v_p.saldo_pendiente or 0.0))
+            if v_p.saldo_pendiente is not None and vid in cxc_por_venta:
+                saldo_v = min(float(v_p.saldo_pendiente), float(cxc_por_venta[vid]))
+            saldo_v = max(0.0, saldo_v)
+            ratio_cobrado = max(0.0, min(1.0, (tot_v - saldo_v) / tot_v)) if tot_v > 0 else 1.0
+            rec_op = round(val_op * ratio_cobrado, 2)
+            pend_op = round(max(0.0, val_op - rec_op), 2)
+            dinero_recaudado_trabajos = round(dinero_recaudado_trabajos + rec_op, 2)
+            pendiente_por_cobrar_trabajos = round(pendiente_por_cobrar_trabajos + pend_op, 2)
+            if f_op_v == hoy_str:
+                dinero_recaudado_trabajos_hoy = round(dinero_recaudado_trabajos_hoy + rec_op, 2)
+
+    devueltas_cnt = int(
+        (
+            await db.execute(
+                select(func.count(Venta.id)).where(
+                    Venta.usuario_id == target_user.id,
+                    Venta.estado == "Devuelta_Operario",
+                )
+            )
+        ).scalar()
+        or 0
     )
-    row_det_hoy = det_hoy_res.first()
-    ventas_hoy_cnt = int(row_det_hoy[1] or 0) if row_det_hoy else len(ventas_unicas_hoy)
-    vendido_hoy_val = float(row_det_hoy[0] or 0.0) if row_det_hoy else total_vendido_hoy
+
+    total_trabajado_propio = total_trabajado_completado
+    cant_ventas_usr = len(ventas_completadas_set)
+    ventas_hoy_cnt = len(ventas_hoy_completadas_set)
+    vendido_hoy_val = vendido_hoy_completado
+    servicios_realizados_hoy_int = (
+        int(servicios_realizados_hoy_f)
+        if float(servicios_realizados_hoy_f).is_integer()
+        else round(servicios_realizados_hoy_f, 2)
+    )
 
     first_day_month = datetime(date.today().year, date.today().month, 1)
     liq_mes_res = await db.execute(
@@ -187,6 +290,14 @@ async def _construir_cuenta_comisiones_usuario(
         "total_vendido_hoy": round(vendido_hoy_val, 2),
         "ventas_completadas": cant_ventas_usr,
         "ventas_hoy": ventas_hoy_cnt,
+        "clientes_atendidos_hoy": len(clientes_unicos_hoy),
+        "servicios_realizados_hoy": servicios_realizados_hoy_int,
+        "valor_trabajos_hoy": round(valor_trabajos_hoy, 2),
+        "valor_trabajos_total": round(valor_trabajos_total, 2),
+        "dinero_recaudado_trabajos": round(dinero_recaudado_trabajos, 2),
+        "dinero_recaudado_trabajos_hoy": round(dinero_recaudado_trabajos_hoy, 2),
+        "pendiente_por_cobrar_trabajos": round(pendiente_por_cobrar_trabajos, 2),
+        "ordenes_devueltas_count": devueltas_cnt,
         "comision_generada": round(comision_generada, 2),
         "comision_pendiente": round(comision_pendiente, 2),
         "comision_pagada": round(comision_pagada, 2),
@@ -211,21 +322,64 @@ async def get_mi_cuenta_comisiones(
     )
 
 
+@router.get("/mi-dashboard-operario")
+async def get_mi_dashboard_operario(
+    fecha_inicio: Optional[str] = None,
+    fecha_fin: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    """Devuelve exclusivamente los 8 indicadores individuales del operario autenticado."""
+    cuenta = await _construir_cuenta_comisiones_usuario(
+        db, current_user, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin
+    )
+    return {
+        "ok": True,
+        "usuario_id": cuenta["usuario_id"],
+        "usuario": cuenta["usuario"],
+        "nombre_completo": cuenta["nombre_completo"],
+        "rol": cuenta["rol"],
+        "porcentaje_comision": cuenta["porcentaje_comision"],
+        "clientes_atendidos_hoy": cuenta["clientes_atendidos_hoy"],
+        "servicios_realizados_hoy": cuenta["servicios_realizados_hoy"],
+        "valor_trabajos_hoy": cuenta["valor_trabajos_hoy"],
+        "dinero_recaudado_trabajos": cuenta["dinero_recaudado_trabajos"],
+        "dinero_recaudado_trabajos_hoy": cuenta["dinero_recaudado_trabajos_hoy"],
+        "pendiente_por_cobrar_trabajos": cuenta["pendiente_por_cobrar_trabajos"],
+        "comision_generada": cuenta["comision_generada"],
+        "comision_pendiente": cuenta["comision_pendiente"],
+        "comision_pagada": cuenta["comision_pagada"],
+        "comision_en_espera_caja": cuenta["comision_en_espera_caja"],
+        "ordenes_devueltas_count": cuenta["ordenes_devueltas_count"],
+    }
+
+
 @router.get("/empleados/{id}/cuenta")
 async def get_cuenta_empleado(
     id: int,
+    usuario: Optional[str] = None,
     fecha_inicio: Optional[str] = None,
     fecha_fin: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
     """Permite al Administrador (o al propio trabajador) consultar el estado detallado de su cuenta y comisiones."""
-    if not is_admin_role(current_user) and current_user.id != id:
-        raise HTTPException(status_code=403, detail="Solo un administrador puede consultar la cuenta de otro trabajador.")
-    res = await db.execute(select(Usuario).where(Usuario.id == id))
-    target_user = res.scalars().first()
+    target_user = None
+    if usuario and usuario.strip():
+        u_q = usuario.strip().lower()
+        all_u = (await db.execute(select(Usuario))).scalars().all()
+        for cand in all_u:
+            nom_cand = f"{cand.nombre or ''} {cand.apellidos or ''}".strip().lower()
+            if u_q in (str(cand.usuario or "").strip().lower(), nom_cand):
+                target_user = cand
+                break
+    if target_user is None:
+        res = await db.execute(select(Usuario).where(Usuario.id == id))
+        target_user = res.scalars().first()
     if not target_user:
         raise HTTPException(status_code=404, detail="Trabajador no encontrado")
+    if not is_admin_role(current_user) and current_user.id != target_user.id:
+        raise HTTPException(status_code=403, detail="Solo un administrador puede consultar la cuenta de otro trabajador.")
     return await _construir_cuenta_comisiones_usuario(
         db, target_user, fecha_inicio=fecha_inicio, fecha_fin=fecha_fin
     )
@@ -310,17 +464,32 @@ async def get_solicitudes_pendientes(db: AsyncSession = Depends(get_db), current
 
 @router.get("/empleados")
 async def list_empleados(db: AsyncSession = Depends(get_db), current_user: Usuario = Depends(require_admin)):
-    result = await db.execute(select(Usuario).where(Usuario.rol != 'Administrador'))
+    result = await db.execute(select(Usuario).order_by(Usuario.id.asc()))
     usuarios = result.scalars().all()
     ahora = datetime.now()
 
     empleados_list = []
     for u in usuarios:
-        com_res = await db.execute(
-            select(func.coalesce(func.sum(Comision.monto_comision), 0.0))
-            .where(Comision.usuario_id == u.id, Comision.estado == 'Pendiente')
-        )
-        total_com = float(com_res.scalar() or 0.0)
+        com_rows = (
+            await db.execute(
+                select(Comision.estado, func.coalesce(func.sum(Comision.monto_comision), 0.0))
+                .where(Comision.usuario_id == u.id, Comision.estado.notin_(["Anulada", "Pendiente_Caja"]))
+                .group_by(Comision.estado)
+            )
+        ).all()
+        com_map = {str(est or ""): float(val or 0.0) for est, val in com_rows}
+        total_pend = round(com_map.get("Pendiente", 0.0), 2)
+        total_pag = round(com_map.get("Liquidada", 0.0), 2)
+        total_gen = round(total_pend + total_pag, 2)
+
+        if is_admin_role(u):
+            tiene_config_com = (
+                float(u.porcentaje_comision or 0.0) > 0.0
+                or float(u.salario_diario or 0.0) > 0.0
+                or total_gen > 0.0
+            )
+            if not tiene_config_com:
+                continue
 
         sol_activa = False
         segundos = None
@@ -343,11 +512,15 @@ async def list_empleados(db: AsyncSession = Depends(get_db), current_user: Usuar
             "apellidos": u.apellidos,
             "nombre_completo": nombre_comp,
             "rol": u.rol,
+            "estado": u.estado or "Activo",
             "tipo_remuneracion": u.tipo_remuneracion or "Porcentual",
             "tipo_nomina": u.tipo_remuneracion or "Porcentual",
             "porcentaje_comision": u.porcentaje_comision or 0.0,
             "salario_diario": u.salario_diario or 0.0,
-            "comisiones_acumuladas": total_com,
+            "comisiones_acumuladas": total_pend,
+            "comision_generada": total_gen,
+            "comision_pendiente": total_pend,
+            "comision_pagada": total_pag,
             "solicitud_liquidacion": u.solicitud_liquidacion.isoformat() if u.solicitud_liquidacion else None,
             "solicitud_activa": sol_activa,
             "solicitud_segundos": segundos,

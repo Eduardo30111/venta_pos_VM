@@ -13,6 +13,8 @@ from ..schemas.venta import (
     CobroOrdenCreate,
     AnularVentaRequest,
     EditarVentaRequest,
+    DevolverOperarioRequest,
+    ReenviarCajaRequest,
 )
 from ..services.venta_service import VentaService
 from ..middleware.auth import get_current_user, require_admin, require_roles
@@ -71,6 +73,30 @@ async def list_ventas_pendientes_caja(
     for v in ventas:
         res.append(await VentaService.hidratar_venta(db, v, ya_existia=False))
     return res
+
+
+@router.get("/devueltas-operario", response_model=List[VentaResponse])
+async def list_ordenes_devueltas_operario(
+    operario_id: Optional[int] = Query(None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    from ..middleware.auth import is_admin_role
+
+    es_adm = is_admin_role(current_user)
+    rol_norm = (getattr(current_user, "rol", "") or "").strip().lower()
+    if not es_adm and rol_norm not in ("operario", "operador", "vendedor", "vendedora", "cajero", "cajera"):
+        raise HTTPException(status_code=403, detail="No autorizado para consultar órdenes devueltas.")
+
+    stmt = select(Venta).where(Venta.estado == "Devuelta_Operario").order_by(Venta.id.desc())
+    if not es_adm:
+        stmt = stmt.where(Venta.usuario_id == current_user.id)
+    elif operario_id is not None:
+        stmt = stmt.where(Venta.usuario_id == int(operario_id))
+
+    result = await db.execute(stmt)
+    ventas = result.scalars().all()
+    return [await VentaService.hidratar_venta(db, v, ya_existia=False) for v in ventas]
 
 
 @router.get("", response_model=List[VentaResponse])
@@ -255,4 +281,40 @@ async def autorizar_pago(
     terminal_id = getattr(cobro_data, "terminal_id", None) or 1
     return await VentaService.autorizar_pago_orden(
         db, id, cobro_data, current_user.id, terminal_id, current_user
+    )
+
+
+@router.post("/{id}/devolver-operario", response_model=VentaResponse)
+async def devolver_a_operario(
+    id: int,
+    req: Optional[DevolverOperarioRequest] = Body(default=None),
+    motivo: Optional[str] = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(
+        require_roles("administrador", "admin", "gerente", "cajero", "cajera", "vendedor", "vendedora")
+    ),
+):
+    motivo_final = (req.motivo if req and req.motivo else None) or motivo or "Devuelta desde caja para corrección"
+    term_id = (req.terminal_id if req and req.terminal_id else None) or 1
+    return await VentaService.devolver_orden_a_operario(
+        db=db,
+        venta_id=id,
+        usuario=current_user,
+        motivo=motivo_final,
+        terminal_id=term_id,
+    )
+
+
+@router.put("/{id}/reenviar-caja", response_model=VentaResponse)
+async def reenviar_orden_a_caja(
+    id: int,
+    req: ReenviarCajaRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    return await VentaService.reenviar_orden_a_caja(
+        db=db,
+        venta_id=id,
+        req=req,
+        usuario=current_user,
     )

@@ -461,6 +461,12 @@ def _migrar_archivo_sqlite_directo(db_url: str):
                     ("cobrado_por_nombre", "TEXT"),
                     ("total_original_orden", "REAL"),
                     ("cobro_idempotency_key", "TEXT"),
+                    ("devuelta_por_id", "INTEGER"),
+                    ("devuelta_por_nombre", "TEXT"),
+                    ("motivo_devolucion_operario", "TEXT"),
+                    ("fecha_devolucion_operario", "TEXT"),
+                    ("fecha_reenvio_caja", "TEXT"),
+                    ("veces_devuelta", "INTEGER DEFAULT 0"),
                 ]
                 for c_nom, c_def in cols_v_defs:
                     if c_nom not in cols_vta:

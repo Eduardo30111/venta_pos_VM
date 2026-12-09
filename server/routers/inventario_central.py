@@ -19,10 +19,16 @@ from ..models.inventario import (
     TrasladoInventario,
     CompraInventario,
     DetalleCompra,
+    InventarioOperario,
+    PresentacionProducto,
+    ConsumoMaterialVenta,
 )
 from ..models.usuario import Usuario
 from ..models.terminal import Terminal
 from ..models.finanzas import CuentaPorPagar
+from ..models.nomina import Comision
+from ..models.permiso import PermisoUsuario
+from ..async_lock import SHARED_INVENTORY_LOCK
 from ..schemas.inventario import (
     ArticuloCatalogoCreate,
     ArticuloCatalogoUpdate,
@@ -233,6 +239,10 @@ async def obtener_catalogo_endpoint(
             q_prod = q_prod.where(Producto.estado == "Activo")
         elif debe_ser_inactivo:
             q_prod = q_prod.where(Producto.estado == "Inactivo")
+        elif estado == "Eliminado":
+            q_prod = q_prod.where(Producto.estado == "Eliminado")
+        else:
+            q_prod = q_prod.where(func.lower(func.coalesce(Producto.estado, "Activo")) != "eliminado")
         res_p = await db.execute(q_prod)
         for p in res_p.scalars().all():
             items.append(_producto_a_catalogo(p, prov_map, cat_map))
@@ -243,6 +253,10 @@ async def obtener_catalogo_endpoint(
             q_serv = q_serv.where(Servicio.estado == "Activo")
         elif debe_ser_inactivo:
             q_serv = q_serv.where(Servicio.estado == "Inactivo")
+        elif estado == "Eliminado":
+            q_serv = q_serv.where(Servicio.estado == "Eliminado")
+        else:
+            q_serv = q_serv.where(func.lower(func.coalesce(Servicio.estado, "Activo")) != "eliminado")
         if es_operario:
             # El operario SIEMPRE ve únicamente sus propios servicios privados
             q_serv = q_serv.where(Servicio.creado_por_operario_id == current_user.id)
@@ -251,7 +265,7 @@ async def obtener_catalogo_endpoint(
         elif not incluir_servicios_operarios:
             # Tanto Vendedores/Cajeros como Administradores ven por defecto solo servicios comerciales compartidos
             q_serv = q_serv.where(
-                Servicio.solo_operarios == False,
+                or_(Servicio.solo_operarios == False, Servicio.solo_operarios.is_(None)),
                 Servicio.creado_por_operario_id.is_(None),
             )
         res_s = await db.execute(q_serv)
@@ -345,6 +359,7 @@ async def sugerir_codigo_endpoint(
 @router.get("/articulo/{codigo}")
 async def obtener_articulo_por_codigo_endpoint(
     codigo: str,
+    incluir_servicios_operarios: bool = False,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -365,6 +380,8 @@ async def obtener_articulo_por_codigo_endpoint(
     )
     prod = res_p.scalars().first()
     if prod:
+        if str(prod.estado or "Activo").strip().lower() == "eliminado":
+            raise HTTPException(status_code=404, detail=f"Artículo '{cod_clean}' no encontrado")
         return _producto_a_catalogo(prod, prov_map, cat_map)
 
     res_s = await db.execute(
@@ -377,7 +394,23 @@ async def obtener_articulo_por_codigo_endpoint(
     )
     serv = res_s.scalars().first()
     if serv:
-        return _servicio_a_catalogo(serv, prov_map, cat_map)
+        if str(serv.estado or "Activo").strip().lower() == "eliminado":
+            raise HTTPException(status_code=404, detail=f"Artículo '{cod_clean}' no encontrado")
+        es_priv = bool(getattr(serv, "solo_operarios", False)) or (serv.creado_por_operario_id is not None)
+        rol_norm = (current_user.rol or "").strip().lower()
+        es_admin = is_admin_role(current_user)
+        es_op = (not es_admin) and rol_norm in ("operario", "operador")
+        if es_priv:
+            if es_op and serv.creado_por_operario_id != current_user.id:
+                raise HTTPException(status_code=403, detail="No tienes permiso para acceder al servicio privado de otro operario.")
+            if (not es_op) and (not incluir_servicios_operarios):
+                raise HTTPException(status_code=404, detail=f"Artículo '{cod_clean}' no encontrado en el catálogo comercial.")
+        op_map: Dict[int, str] = {}
+        if serv.creado_por_operario_id is not None:
+            u_op = (await db.execute(select(Usuario).where(Usuario.id == serv.creado_por_operario_id))).scalars().first()
+            if u_op:
+                op_map[u_op.id] = (f"{u_op.nombre or ''} {u_op.apellidos or ''}".strip() or u_op.usuario)
+        return _servicio_a_catalogo(serv, prov_map, cat_map, op_map=op_map)
 
     raise HTTPException(status_code=404, detail=f"Artículo '{cod_clean}' no encontrado")
 
@@ -927,7 +960,7 @@ async def crear_articulo_endpoint(
             proveedor_id=datos.proveedor_id,
             costo_proveedor=float(datos.costo or 0.0),
             porcentaje_comision=pct_com,
-            genera_comision=(datos.proveedor_id is None),
+            genera_comision=True,
             precio_variable=bool(datos.precio_variable),
             solo_operarios=(rol_norm in ("operario", "operador")),
             creado_por_operario_id=(current_user.id if rol_norm in ("operario", "operador") else None),
@@ -1237,6 +1270,268 @@ async def cambiar_estado_articulo_endpoint(
     )
     await db.commit()
     return {"ok": True, "codigo": obj.codigo, "estado": obj.estado}
+
+
+async def _contar_referencias_historicas_articulo(
+    db: AsyncSession,
+    tipo_actual: str,
+    obj: Any,
+) -> Dict[str, int]:
+    """Cuenta referencias históricas/financieras de un producto o servicio para proteger trazabilidad."""
+    if tipo_actual == "Servicio":
+        cnt_ventas = int(
+            (
+                await db.execute(
+                    select(func.count(DetalleVenta.id)).where(
+                        DetalleVenta.item_id == obj.id,
+                        func.lower(func.coalesce(DetalleVenta.tipo_item, "")) == "servicio",
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        cnt_com = int(
+            (await db.execute(select(func.count(Comision.id)).where(Comision.servicio_id == obj.id))).scalar()
+            or 0
+        )
+        return {
+            "ventas_historicas": cnt_ventas,
+            "comisiones": cnt_com,
+        }
+
+    cnt_ventas = int(
+        (
+            await db.execute(
+                select(func.count(DetalleVenta.id)).where(
+                    DetalleVenta.item_id == obj.id,
+                    func.lower(func.coalesce(DetalleVenta.tipo_item, "")).in_(("producto", "fisico")),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    cnt_kardex = int(
+        (await db.execute(select(func.count(MovimientoInventario.id)).where(MovimientoInventario.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_compras = int(
+        (await db.execute(select(func.count(DetalleCompra.id)).where(DetalleCompra.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_traslados = int(
+        (await db.execute(select(func.count(TrasladoInventario.id)).where(TrasladoInventario.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_inv_op = int(
+        (await db.execute(select(func.count(InventarioOperario.id)).where(InventarioOperario.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_pres = int(
+        (await db.execute(select(func.count(PresentacionProducto.id)).where(PresentacionProducto.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_cons = int(
+        (await db.execute(select(func.count(ConsumoMaterialVenta.id)).where(ConsumoMaterialVenta.producto_id == obj.id))).scalar()
+        or 0
+    )
+    cnt_com = int(
+        (await db.execute(select(func.count(Comision.id)).where(Comision.producto_id == obj.id))).scalar()
+        or 0
+    )
+    return {
+        "ventas_historicas": cnt_ventas,
+        "movimientos_kardex": cnt_kardex,
+        "compras_historicas": cnt_compras,
+        "traslados_historicos": cnt_traslados,
+        "inventario_operarios": cnt_inv_op,
+        "presentaciones": cnt_pres,
+        "consumos_material": cnt_cons,
+        "comisiones": cnt_com,
+    }
+
+
+async def eliminar_articulo_con_historial(
+    db: AsyncSession,
+    tipo_actual: str,
+    obj: Any,
+    current_user: Usuario,
+    motivo: Optional[str] = None,
+    estado_logico: str = "Eliminado",
+    modulo_audit: str = "INVENTARIO",
+) -> Dict[str, Any]:
+    """
+    Elimina de forma segura un producto o servicio:
+    - Si posee historial o dependencias financieras/inventario, realiza eliminación lógica permanente
+      (estado='Eliminado' o estado_logico), conservando facturas, movimientos, compras y contabilidad.
+    - Si no posee referencias históricas ni dependencias, realiza eliminación física controlada sin cascadas destructivas.
+    """
+    refs = await _contar_referencias_historicas_articulo(db, tipo_actual, obj)
+    total_refs = sum(refs.values())
+    usuario_nom = (f"{current_user.nombre or ''} {current_user.apellidos or ''}".strip() or current_user.usuario)
+    motivo_limpio = (motivo or "").strip() or None
+    fecha_elim = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    tabla = "servicios" if tipo_actual == "Servicio" else "productos"
+    snap_ant = {
+        "codigo": getattr(obj, "codigo", None),
+        "nombre": getattr(obj, "nombre", None),
+        "tipo_producto": tipo_actual,
+        "estado": getattr(obj, "estado", "Activo"),
+        "precio_venta": float(getattr(obj, "precio_venta", 0.0) or 0.0),
+        "costo_unitario": float(getattr(obj, "costo_unitario", 0.0) or 0.0),
+    }
+
+    if total_refs > 0:
+        obj.estado = estado_logico
+        await log_audit(
+            db=db,
+            usuario_id=current_user.id,
+            usuario_nombre=usuario_nom,
+            terminal_id=None,
+            terminal_nombre="Terminal",
+            accion="ELIMINAR_LOGICO",
+            modulo=modulo_audit,
+            tabla_afectada=tabla,
+            registro_id=str(obj.id),
+            valor_anterior=snap_ant,
+            valor_nuevo={
+                "estado": estado_logico,
+                "codigo": snap_ant["codigo"],
+                "nombre": snap_ant["nombre"],
+                "motivo": motivo_limpio,
+                "fecha_eliminacion": fecha_elim,
+                "referencias_historicas": refs,
+            },
+            descripcion=(
+                f"Eliminación lógica ({estado_logico}) de '{snap_ant['nombre']}' ({snap_ant['codigo']}) "
+                f"conservando {total_refs} referencia(s) histórica(s)."
+                + (f" Motivo: {motivo_limpio}" if motivo_limpio else "")
+            ),
+            auto_commit=False,
+        )
+        await db.commit()
+        return {
+            "ok": True,
+            "id": obj.id,
+            "codigo": snap_ant["codigo"],
+            "nombre": snap_ant["nombre"],
+            "tipo_producto": tipo_actual,
+            "estado": estado_logico,
+            "accion": "ELIMINADO_LOGICO",
+            "eliminacion_logica": True,
+            "desactivado": True,
+            "motivo": motivo_limpio,
+            "fecha_eliminacion": fecha_elim,
+            "eliminado_por": usuario_nom,
+            "referencias_historicas": refs,
+            "message": (
+                f"'{snap_ant['nombre']}' ({snap_ant['codigo']}) fue retirado de los catálogos activos "
+                f"conservando su historial financiero ({total_refs} registro(s) asociado(s))."
+            ),
+        }
+
+    obj_id = obj.id
+    await db.delete(obj)
+    await log_audit(
+        db=db,
+        usuario_id=current_user.id,
+        usuario_nombre=usuario_nom,
+        terminal_id=None,
+        terminal_nombre="Terminal",
+        accion="ELIMINAR_DEFINITIVO",
+        modulo=modulo_audit,
+        tabla_afectada=tabla,
+        registro_id=str(obj_id),
+        valor_anterior=snap_ant,
+        valor_nuevo={
+            "eliminacion_fisica": True,
+            "motivo": motivo_limpio,
+            "fecha_eliminacion": fecha_elim,
+        },
+        descripcion=(
+            f"Eliminación física controlada de '{snap_ant['nombre']}' ({snap_ant['codigo']}) sin historial previo."
+            + (f" Motivo: {motivo_limpio}" if motivo_limpio else "")
+        ),
+        auto_commit=False,
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "id": obj_id,
+        "codigo": snap_ant["codigo"],
+        "nombre": snap_ant["nombre"],
+        "tipo_producto": tipo_actual,
+        "estado": "Eliminado",
+        "accion": "ELIMINADO_DEFINITIVO",
+        "eliminacion_logica": False,
+        "desactivado": False,
+        "motivo": motivo_limpio,
+        "fecha_eliminacion": fecha_elim,
+        "eliminado_por": usuario_nom,
+        "referencias_historicas": refs,
+        "message": f"'{snap_ant['nombre']}' ({snap_ant['codigo']}) eliminado definitivamente (sin movimientos históricos).",
+    }
+
+
+@router.delete("/articulo/{id_o_codigo}")
+async def eliminar_articulo_endpoint(
+    id_o_codigo: str,
+    tipo_producto: Optional[str] = None,
+    motivo: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: Usuario = Depends(get_current_user),
+):
+    async with SHARED_INVENTORY_LOCK:
+        tipo_actual, obj = await _resolver_articulo_existente(db, id_o_codigo, tipo_producto)
+        if not obj:
+            raise HTTPException(status_code=404, detail=f"Artículo '{id_o_codigo}' no encontrado.")
+
+        rol_norm = (current_user.rol or "").strip().lower()
+        es_admin = is_admin_role(current_user)
+        if not es_admin:
+            if tipo_actual == "Servicio" and rol_norm in ("operario", "operador") and obj.creado_por_operario_id == current_user.id:
+                pass
+            elif tipo_actual == "Fisico":
+                perm_res = await db.execute(
+                    select(PermisoUsuario).where(
+                        PermisoUsuario.usuario_id == current_user.id,
+                        PermisoUsuario.permiso == "productos.eliminar",
+                        PermisoUsuario.concedido == True,
+                    )
+                )
+                if not perm_res.scalars().first():
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Permisos insuficientes: se requiere autorización de administrador para eliminar productos del catálogo.",
+                    )
+            else:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Permisos insuficientes: solo un administrador o el operario creador puede eliminar este artículo.",
+                )
+
+        if str(getattr(obj, "estado", "Activo") or "").strip().lower() == "eliminado":
+            return {
+                "ok": True,
+                "id": obj.id,
+                "codigo": obj.codigo,
+                "nombre": obj.nombre,
+                "tipo_producto": tipo_actual,
+                "estado": "Eliminado",
+                "accion": "ELIMINADO_LOGICO",
+                "eliminacion_logica": True,
+                "desactivado": True,
+                "message": f"'{obj.nombre}' ya se encontraba retirado del catálogo.",
+            }
+
+        return await eliminar_articulo_con_historial(
+            db=db,
+            tipo_actual=tipo_actual,
+            obj=obj,
+            current_user=current_user,
+            motivo=motivo,
+            estado_logico="Eliminado",
+            modulo_audit="INVENTARIO",
+        )
 
 
 @router.get("/bodega")

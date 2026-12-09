@@ -16,6 +16,7 @@ from ..middleware.auth import get_current_user, require_permission
 from ..models.usuario import Usuario
 from ..middleware.audit import log_audit
 from ..async_lock import SHARED_INVENTORY_LOCK
+from .inventario_central import eliminar_articulo_con_historial
 
 router = APIRouter(prefix="/productos", tags=["productos"])
 
@@ -37,6 +38,8 @@ async def list_productos(
         query = query.where(Producto.categoria_id == categoria_id)
     if estado:
         query = query.where(Producto.estado == estado)
+    else:
+        query = query.where(func.lower(func.coalesce(Producto.estado, "Activo")) != "eliminado")
 
     count_q = select(func.count()).select_from(query.subquery())
     total_res = await db.execute(count_q)
@@ -165,6 +168,7 @@ async def update_producto(
 @router.delete("/{id}", dependencies=[Depends(require_permission("productos.eliminar"))])
 async def delete_producto(
     id: int,
+    motivo: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: Usuario = Depends(get_current_user),
 ):
@@ -173,50 +177,15 @@ async def delete_producto(
         producto = result.scalars().first()
         if not producto:
             raise HTTPException(status_code=404, detail="Producto no encontrado")
-
-        cnt_kardex = int((await db.execute(select(func.count(MovimientoInventario.id)).where(MovimientoInventario.producto_id == id))).scalar() or 0)
-        cnt_ventas = int((await db.execute(select(func.count(DetalleVenta.id)).where(DetalleVenta.tipo_item == "Producto", DetalleVenta.item_id == id))).scalar() or 0)
-
-        if (cnt_kardex + cnt_ventas) > 0:
-            estado_ant = producto.estado
-            producto.estado = "Inactivo"
-            await log_audit(
-                db,
-                current_user.id,
-                current_user.nombre or current_user.usuario,
-                None,
-                None,
-                "DESACTIVAR_CON_HISTORIAL",
-                "PRODUCTOS",
-                "productos",
-                str(id),
-                valor_anterior={"estado": estado_ant, "codigo": producto.codigo, "nombre": producto.nombre},
-                valor_nuevo={"estado": "Inactivo", "movimientos_kardex": cnt_kardex, "ventas_historicas": cnt_ventas},
-                auto_commit=False,
-            )
-            await db.commit()
-            return {
-                "message": "Producto desactivado lógicamente (Inactivo) para preservar el Kárdex e historial de ventas.",
-                "accion": "DESACTIVADO_CON_HISTORIAL",
-            }
-
-        snap = {"codigo": producto.codigo, "nombre": producto.nombre}
-        await db.delete(producto)
-        await log_audit(
-            db,
-            current_user.id,
-            current_user.nombre or current_user.usuario,
-            None,
-            None,
-            "ELIMINAR",
-            "PRODUCTOS",
-            "productos",
-            str(id),
-            valor_anterior=snap,
-            auto_commit=False,
+        return await eliminar_articulo_con_historial(
+            db=db,
+            tipo_actual="Fisico",
+            obj=producto,
+            current_user=current_user,
+            motivo=motivo,
+            estado_logico="Eliminado",
+            modulo_audit="PRODUCTOS",
         )
-        await db.commit()
-        return {"message": "Producto eliminado exitosamente", "accion": "ELIMINADO_DEFINITIVO"}
 
 
 @router.patch("/{id}/estado", response_model=ProductoResponse, dependencies=[Depends(require_permission("productos.eliminar"))])

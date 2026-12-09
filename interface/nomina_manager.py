@@ -448,6 +448,7 @@ def sincronizar_usuarios_con_api(conn_u: Optional[sqlite3.Connection] = None) ->
     sincronizados = 0
     try:
         items_api: List[Dict[str, Any]] = []
+        es_catalogo_completo_api = False
         try:
             from client.api_client import api
             if getattr(api, "token", None):
@@ -455,6 +456,8 @@ def sincronizar_usuarios_con_api(conn_u: Optional[sqlite3.Connection] = None) ->
                 if resp.status_code == 200:
                     data = resp.json()
                     items_api = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                    if items_api:
+                        es_catalogo_completo_api = True
                 if not items_api:
                     resp_me = api.get("/auth/me")
                     if resp_me.status_code == 200 and isinstance(resp_me.json(), dict):
@@ -463,7 +466,11 @@ def sincronizar_usuarios_con_api(conn_u: Optional[sqlite3.Connection] = None) ->
             pass
 
         for u_dict in items_api:
-            uid_s = sincronizar_usuario_desde_dict(u_dict, conn_u=conn_u, forzar_config=False)
+            uid_s = sincronizar_usuario_desde_dict(
+                u_dict,
+                conn_u=conn_u,
+                forzar_config=es_catalogo_completo_api,
+            )
             if uid_s:
                 sincronizados += 1
     except Exception as e:
@@ -1013,6 +1020,12 @@ def procesar_venta_nomina_y_comisiones(
             aplica_comision = False
 
         es_operario_rol = str(rol or "").strip().lower() in ("operario", "operador")
+        aliases_ben = {
+            str(uname or "").strip().lower(),
+            str(emp.get("nombre") or "").strip().lower(),
+            f"{emp.get('nombre', '')} {emp.get('apellidos', '')}".strip().lower(),
+        }
+        aliases_ben.discard("")
         if aplica_comision and lista_detalles:
             for idx, det in enumerate(lista_detalles, start=1):
                 tipo_it = str(det.get("tipo_item", det.get("tipo_producto", "Producto")) or "Producto")
@@ -1025,9 +1038,13 @@ def procesar_venta_nomina_y_comisiones(
                 # Trazabilidad por procedencia: evitar comisionar líneas de Caja u otro trabajador
                 orig_linea = str(det.get("origen_linea") or "").strip().upper()
                 resp_det_id = det.get("responsable_usuario_id")
+                resp_det_nom = str(det.get("responsable_nombre") or "").strip().lower()
                 if orig_linea == "CAJA":
                     continue
-                if resp_det_id is not None and str(resp_det_id).strip().isdigit() and int(resp_det_id) != int(uid):
+                if resp_det_nom:
+                    if resp_det_nom not in aliases_ben:
+                        continue
+                elif resp_det_id is not None and str(resp_det_id).strip().isdigit() and int(resp_det_id) != int(uid):
                     continue
 
                 desc_det = float(det.get("descuento", 0.0) or 0.0)
@@ -1863,11 +1880,14 @@ def registrar_pago_nomina(
 # FASE 6: RESUMEN DE VENTAS Y RECAUDO DEL EMPLEADO («Por cobrar», «Total pagado», «Recaudado hoy»)
 # ==============================================================================
 
-def obtener_cuenta_comisiones_servidor(usuario_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
+def obtener_cuenta_comisiones_servidor(
+    usuario_id: Optional[int] = None,
+    usuario_login: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Consulta el resumen e historial autoritativo de comisiones en el servidor central (`/nomina/mi-cuenta`
-    o `/nomina/empleados/{id}/cuenta`). Retorna `None` en pruebas aisladas (`VMPOS_DB_USUARIOS`)
-    o si no hay sesión autenticada contra el servidor.
+    o `/nomina/empleados/{id}/cuenta`). Resuelve por `usuario_login` cuando está disponible para prevenir
+    colisiones de ID entre `usuarios.db` y el servidor central.
     """
     if os.environ.get("VMPOS_DB_USUARIOS"):
         return None
@@ -1878,11 +1898,21 @@ def obtener_cuenta_comisiones_servidor(usuario_id: Optional[int] = None) -> Opti
             return None
         if not getattr(api, "token", None):
             return None
-        endpoint = f"/nomina/empleados/{int(usuario_id)}/cuenta" if usuario_id is not None else "/nomina/mi-cuenta"
-        resp = api.get(endpoint)
+        if usuario_id is not None:
+            endpoint = f"/nomina/empleados/{int(usuario_id)}/cuenta"
+            params = {"usuario": usuario_login.strip()} if (usuario_login and str(usuario_login).strip()) else None
+            resp = api.get(endpoint, params=params)
+        else:
+            resp = api.get("/nomina/mi-cuenta")
         if resp is not None and resp.status_code == 200:
             data = resp.json()
             if isinstance(data, dict):
+                if usuario_login and str(usuario_login).strip():
+                    srv_u = str(data.get("usuario") or "").strip().lower()
+                    srv_n = str(data.get("nombre_completo") or "").strip().lower()
+                    q_u = str(usuario_login).strip().lower()
+                    if srv_u and q_u not in (srv_u, srv_n):
+                        return None
                 return data
     except Exception:
         pass
@@ -2002,6 +2032,8 @@ def obtener_resumen_ventas_y_recaudo_empleado(
     fiado_hoy = 0.0
     abonos_hoy = 0.0
     abonos_periodo = 0.0
+    clientes_hoy_loc = 0
+    servicios_hoy_loc = 0
 
     conn_v = conectar_ventas_db()
     if conn_v:
@@ -2032,6 +2064,35 @@ def obtener_resumen_ventas_y_recaudo_empleado(
                     transferencia_hoy += t
                 elif mp == "Fiado":
                     fiado_hoy += t
+
+            cur_v.execute(f"""
+                SELECT id_venta, documento_cliente
+                FROM ventas
+                WHERE fecha_venta = ?
+                  AND (estado IS NULL OR estado != 'Anulada')
+                  AND LOWER(TRIM(COALESCE(operario, ''))) IN ({placeholders_op})
+            """, [hoy_str] + aliases)
+            cli_keys_loc = set()
+            for r_c in cur_v.fetchall():
+                doc_c = str(r_c["documento_cliente"] or "").strip().lower()
+                if doc_c and doc_c not in ("consumidor final", "cf", "none", "null"):
+                    cli_keys_loc.add(f"doc:{doc_c}")
+                else:
+                    cli_keys_loc.add(f"venta:{r_c['id_venta']}")
+            clientes_hoy_loc = len(cli_keys_loc)
+
+            try:
+                cur_v.execute(f"""
+                    SELECT COALESCE(SUM(dv.cantidad), 0)
+                    FROM detalle_ventas dv
+                    JOIN ventas v ON dv.id_venta = v.id_venta
+                    WHERE v.fecha_venta = ?
+                      AND (v.estado IS NULL OR v.estado != 'Anulada')
+                      AND LOWER(TRIM(COALESCE(v.operario, ''))) IN ({placeholders_op})
+                """, [hoy_str] + aliases)
+                servicios_hoy_loc = int(float(cur_v.fetchone()[0] or 0))
+            except Exception:
+                servicios_hoy_loc = ventas_hoy_cant
 
             # B. Ventas del período cobradas de contado (Efectivo + Transferencia)
             cur_v.execute(f"""
@@ -2189,12 +2250,20 @@ def obtener_resumen_ventas_y_recaudo_empleado(
     nom_por_cobrar = float(saldos_nom["saldo_pendiente"])
 
     # En modo conectado (sin VMPOS_DB_USUARIOS), conciliar contra la cuenta central del trabajador
+    clientes_atendidos_hoy = int(clientes_hoy_loc)
+    servicios_realizados_hoy = int(servicios_hoy_loc)
+    valor_trabajos_hoy = round(float(ventas_hoy_facturado), 2)
+    dinero_recaudado_trabajos = round(float(total_pagado_clientes), 2)
+    dinero_recaudado_trabajos_hoy = round(float(recaudado_hoy), 2)
+    pendiente_por_cobrar_trabajos = round(float(por_cobrar_clientes), 2)
+    ordenes_devueltas_count = 0
+
     cuenta_srv = None
     if not os.environ.get("VMPOS_DB_USUARIOS"):
         if str(emp.get("usuario") or "").strip().lower() == str(usuario_nombre or "").strip().lower():
             cuenta_srv = obtener_cuenta_comisiones_servidor(None)
         if not cuenta_srv:
-            cuenta_srv = obtener_cuenta_comisiones_servidor(uid)
+            cuenta_srv = obtener_cuenta_comisiones_servidor(uid, usuario_login=uname)
 
     if isinstance(cuenta_srv, dict):
         porc_comision = float(cuenta_srv.get("porcentaje_comision", porc_comision) or 0.0)
@@ -2205,6 +2274,14 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         com_esp_srv = float(cuenta_srv.get("comision_en_espera_caja") or 0.0)
         com_hoy_srv = float(cuenta_srv.get("comision_hoy") or 0.0)
 
+        clientes_atendidos_hoy = int(cuenta_srv.get("clientes_atendidos_hoy") or 0)
+        servicios_realizados_hoy = cuenta_srv.get("servicios_realizados_hoy", 0)
+        valor_trabajos_hoy = float(cuenta_srv.get("valor_trabajos_hoy") or 0.0)
+        dinero_recaudado_trabajos = float(cuenta_srv.get("dinero_recaudado_trabajos") or 0.0)
+        dinero_recaudado_trabajos_hoy = float(cuenta_srv.get("dinero_recaudado_trabajos_hoy") or 0.0)
+        pendiente_por_cobrar_trabajos = float(cuenta_srv.get("pendiente_por_cobrar_trabajos") or 0.0)
+        ordenes_devueltas_count = int(cuenta_srv.get("ordenes_devueltas_count") or 0)
+
         comision_generada = com_gen_srv
         comision_pendiente = com_pend_srv
         comision_pagada = com_pag_srv
@@ -2212,10 +2289,10 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         comision_hoy = com_hoy_srv
         if com_hoy_srv > 0:
             devengado_hoy = com_hoy_srv
-        if float(cuenta_srv.get("ventas_hoy_cantidad") or 0) > ventas_hoy_cant:
-            ventas_hoy_cant = int(cuenta_srv.get("ventas_hoy_cantidad") or 0)
-        if float(cuenta_srv.get("ventas_hoy_facturado") or 0.0) > ventas_hoy_facturado:
-            ventas_hoy_facturado = float(cuenta_srv.get("ventas_hoy_facturado") or 0.0)
+        if float(cuenta_srv.get("ventas_hoy_cantidad") or cuenta_srv.get("ventas_hoy") or 0) > ventas_hoy_cant:
+            ventas_hoy_cant = int(cuenta_srv.get("ventas_hoy_cantidad") or cuenta_srv.get("ventas_hoy") or 0)
+        if float(cuenta_srv.get("ventas_hoy_facturado") or cuenta_srv.get("total_vendido_hoy") or 0.0) > ventas_hoy_facturado:
+            ventas_hoy_facturado = float(cuenta_srv.get("ventas_hoy_facturado") or cuenta_srv.get("total_vendido_hoy") or 0.0)
 
         # El servidor central es la fuente autoritativa de comisiones por línea/operario
         nom_total_dev = round(
@@ -2254,6 +2331,14 @@ def obtener_resumen_ventas_y_recaudo_empleado(
         "ventas_hoy_cantidad": ventas_hoy_cant,
         "ventas_hoy_facturado": round(ventas_hoy_facturado, 2),
         "total_vendido": round(total_vendido_srv, 2),
+        # Indicadores exclusivos del Operario
+        "clientes_atendidos_hoy": int(clientes_atendidos_hoy),
+        "servicios_realizados_hoy": servicios_realizados_hoy,
+        "valor_trabajos_hoy": round(valor_trabajos_hoy, 2),
+        "dinero_recaudado_trabajos": round(dinero_recaudado_trabajos, 2),
+        "dinero_recaudado_trabajos_hoy": round(dinero_recaudado_trabajos_hoy, 2),
+        "pendiente_por_cobrar_trabajos": round(pendiente_por_cobrar_trabajos, 2),
+        "ordenes_devueltas_count": int(ordenes_devueltas_count),
         "porcentaje_comision": round(porc_comision, 2),
         "comision_generada": round(comision_generada, 2),
         "comision_pendiente": round(comision_pendiente, 2),
@@ -2399,7 +2484,7 @@ def obtener_detalle_nomina_empleado(
         # Conciliar detalle e historial autoritativo desde el servidor cuando exista sesión activa
         cuenta_srv = None
         if not os.environ.get("VMPOS_DB_USUARIOS"):
-            cuenta_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid)
+            cuenta_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid, usuario_login=emp.get("usuario"))
             if not cuenta_srv and id_sol_efectivo == uid:
                 cuenta_srv = obtener_cuenta_comisiones_servidor(None)
         if isinstance(cuenta_srv, dict):
@@ -2590,7 +2675,8 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
             emp = resolver_usuario(usuario_nombre=op_v)
             if not emp:
                 continue
-            if str(emp.get("rol", "")).strip().lower() in ("admin", "administrador", "gerente"):
+            es_adm_emp = str(emp.get("rol", "")).strip().lower() in ("admin", "administrador", "gerente")
+            if es_adm_emp and float(emp.get("comision_porcentaje") or 0.0) <= 0.0 and float(emp.get("salario_diario") or 0.0) <= 0.0:
                 continue
 
             # Obtener ítems de detalle_ventas enriquecidos con su tipo de producto/servicio y procedencia
@@ -2598,11 +2684,14 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
             det_cols = {c[1] for c in cur_v.fetchall()}
             has_orig = "origen_linea" in det_cols
             has_resp = "responsable_usuario_id" in det_cols
+            has_resp_nom = "responsable_nombre" in det_cols
             sel_cols = "dv.id_detalle, dv.codigo_producto, dv.nombre_producto, dv.precio_unitario, dv.cantidad, dv.subtotal"
             if has_orig:
                 sel_cols += ", dv.origen_linea"
             if has_resp:
                 sel_cols += ", dv.responsable_usuario_id"
+            if has_resp_nom:
+                sel_cols += ", dv.responsable_nombre"
             cur_v.execute(f"""
                 SELECT {sel_cols}
                 FROM detalle_ventas dv
@@ -2619,6 +2708,9 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
                 if has_orig:
                     idx_col += 1
                 resp_val = d_r[idx_col] if has_resp else None
+                if has_resp:
+                    idx_col += 1
+                resp_nom_val = d_r[idx_col] if has_resp_nom else None
                 detalles_v.append({
                     "id_detalle": int(d_r[0]),
                     "item_id": 0,
@@ -2630,6 +2722,7 @@ def conciliar_ventas_existentes(fecha_referencia: Optional[str] = None) -> int:
                     "subtotal": float(d_r[5] or 0.0),
                     "origen_linea": orig_val,
                     "responsable_usuario_id": resp_val,
+                    "responsable_nombre": resp_nom_val,
                 })
 
             res_p = procesar_venta_nomina_y_comisiones(
@@ -2667,16 +2760,17 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
         conn_u.row_factory = sqlite3.Row
         cur = conn_u.cursor()
         if incluir_inactivos:
-            cur.execute("SELECT * FROM usuarios WHERE LOWER(rol) NOT IN ('admin', 'administrador') ORDER BY id ASC")
+            cur.execute("SELECT * FROM usuarios ORDER BY id ASC")
         else:
-            cur.execute("SELECT * FROM usuarios WHERE LOWER(rol) NOT IN ('admin', 'administrador') AND COALESCE(estado, 'Activo') = 'Activo' ORDER BY id ASC")
+            cur.execute("SELECT * FROM usuarios WHERE COALESCE(estado, 'Activo') = 'Activo' ORDER BY id ASC")
         rows = [dict(r) for r in cur.fetchall()]
         resultado = []
         for r in rows:
             uid = int(r["id"])
+            rol_u = str(r.get("rol") or "Vendedor")
+            es_adm_row = rol_u.strip().lower() in ("admin", "administrador", "gerente")
             saldos = recalcular_saldo_empleado(uid, conn_u=conn_u)
             nom_comp = f"{r.get('nombre', '')} {r.get('apellidos', '')}".strip() or r.get("usuario", "")
-            rol_u = str(r.get("rol") or "Vendedor")
             regla_raw = str(r.get("regla_devengo") or "Auto")
             if regla_raw in ("Auto", "", "None"):
                 regla_norm = "PRIMERA_VENTA" if es_rol_vendedor(rol_u) else "ASISTENCIA_DIRECTA"
@@ -2692,9 +2786,9 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
             tot_pag_loc = float(saldos["total_pagado"])
             saldo_p_loc = float(saldos["saldo_pendiente"])
             if not os.environ.get("VMPOS_DB_USUARIOS"):
-                c_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid)
+                c_srv = obtener_cuenta_comisiones_servidor(usuario_id=uid, usuario_login=r.get("usuario"))
                 if isinstance(c_srv, dict):
-                    porc_c_loc = max(porc_c_loc, float(c_srv.get("porcentaje_comision") or 0.0))
+                    porc_c_loc = float(c_srv.get("porcentaje_comision") or porc_c_loc or 0.0)
                     com_g_s = float(c_srv.get("comision_generada") or 0.0)
                     com_pend_s = float(c_srv.get("comision_pendiente") or 0.0)
                     com_pag_s = float(c_srv.get("comision_pagada") or 0.0)
@@ -2706,6 +2800,17 @@ def obtener_empleados_configuracion(incluir_inactivos: bool = True) -> List[Dict
                         round(saldos["salarios_generados"] + saldos["ajustes_netos"] - max(0.0, saldos["total_pagado"] - com_pag_s), 2),
                     )
                     saldo_p_loc = round(otros_netos + com_pend_s, 2)
+
+            if es_adm_row:
+                tiene_mov_adm = (
+                    porc_c_loc > 0.0
+                    or float(r.get("salario_diario") or 0.0) > 0.0
+                    or tot_com_loc > 0.0
+                    or tot_dev_loc > 0.0
+                    or tot_pag_loc > 0.0
+                )
+                if not tiene_mov_adm:
+                    continue
 
             resultado.append({
                 "id": uid,
