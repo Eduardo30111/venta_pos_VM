@@ -575,7 +575,7 @@ def validar_usuario(event=None):
     clave = pass_var.get().strip()
     
     if not usuario or not clave:
-        messagebox.showwarning("Campos vacíos", "Por favor ingresa usuario y contraseña")
+        messagebox.showwarning("Campos vacíos", "Por favor ingresa usuario y contraseña", parent=ventana)
         return "break"
 
     _LOGIN_EN_PROCESO = True
@@ -590,7 +590,7 @@ def validar_usuario(event=None):
         success, message = api.login(usuario, clave)
     except Exception as e_log:
         _restaurar_estado_login()
-        messagebox.showerror("Error", str(e_log))
+        messagebox.showerror("Error", str(e_log), parent=ventana)
         return "break"
     
     if not success:
@@ -628,7 +628,7 @@ def validar_usuario(event=None):
                 print(f"Aviso en login offline: {e_off}")
 
         _restaurar_estado_login()
-        messagebox.showerror("Error", message)
+        messagebox.showerror("Error", message, parent=ventana)
         return "break"
 
     # Obtener datos del perfil
@@ -647,7 +647,7 @@ def validar_usuario(event=None):
         )
     else:
         _restaurar_estado_login()
-        messagebox.showerror("Error", "No se pudo cargar el perfil del usuario")
+        messagebox.showerror("Error", "No se pudo cargar el perfil del usuario", parent=ventana)
     return "break"
 
 def limpiar_campos(event=None):
@@ -655,8 +655,8 @@ def limpiar_campos(event=None):
     pass_var.set("")
     if 'entry_pass' in globals() and entry_pass.winfo_exists():
         entry_pass.config(show="*")
-    if 'lbl_toggle_pass' in globals() and lbl_toggle_pass.winfo_exists():
-        lbl_toggle_pass.config(text="👁️ Mostrar contraseña")
+    if '_actualizar_icono_toggle_pass' in globals():
+        _actualizar_icono_toggle_pass()
     entry_user.focus()
 
 ventana = tk.Tk()
@@ -791,13 +791,13 @@ def toggle_theme():
     if sys.platform == "darwin":
         try:
             if tk.TkVersion < 8.6:
-                messagebox.showinfo("Tema", "En macOS con la versión del sistema de Tkinter, el modo visual está fijado en Modo Claro de alto contraste para garantizar la legibilidad del texto.")
+                messagebox.showinfo("Tema", "En macOS con la versión del sistema de Tkinter, el modo visual está fijado en Modo Claro de alto contraste para garantizar la legibilidad del texto.", parent=ventana)
                 return
         except Exception:
             pass
     nuevo = "claro" if theme_mgr.es_oscuro() else "oscuro"
     theme_mgr.cambiar_tema(nuevo)
-    messagebox.showinfo("Tema", f"Tema cambiado a {nuevo.upper()}.\nReinicie la aplicación para reflejar todos los estilos.")
+    messagebox.showinfo("Tema", f"Tema cambiado a {nuevo.upper()}.\nReinicie la aplicación para reflejar todos los estilos.", parent=ventana)
 
 btn_theme_login = tk.Button(login_header, text="🌙/☀️", command=toggle_theme,
                             font=(FONT_FAMILY, 9, "bold"), bg=COLOR_LOGIN, fg=FG_LOGIN,
@@ -847,38 +847,92 @@ pass_header.pack(fill="x", pady=(0, 3))
 
 crear_etiqueta(pass_header, text="🔒 CONTRASEÑA", font=(FONT_FAMILY, 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"], anchor="w").pack(side="left")
 
-def alternar_mostrar_contrasena(event=None):
-    """Alterna la visibilidad de la contraseña escrita sin alterar el contenido del campo."""
-    if entry_pass.cget("show") == "*":
-        entry_pass.config(show="")
-        lbl_toggle_pass.config(text="👁️ Ocultar contraseña")
-    else:
-        entry_pass.config(show="*")
-        lbl_toggle_pass.config(text="👁️ Mostrar contraseña")
-
-lbl_toggle_pass = tk.Label(
-    pass_header,
-    text="👁️ Mostrar contraseña",
-    font=(FONT_FAMILY, 8, "underline"),
-    bg=t["bg_surface"],
-    fg=COLOR_LOGIN if COLOR_LOGIN != "#FFFFFF" else t["accent"],
-    cursor="hand2"
+pass_input_frame = tk.Frame(
+    login_content,
+    bg=t["input_bg"],
+    relief="solid",
+    bd=1,
 )
-lbl_toggle_pass.pack(side="right")
-lbl_toggle_pass.bind("<Button-1>", alternar_mostrar_contrasena)
+pass_input_frame.pack(fill="x", pady=(0, 16))
 
 entry_pass = tk.Entry(
-    login_content,
+    pass_input_frame,
     textvariable=pass_var,
     font=(FONT_FAMILY, 11),
     show="*",
     bg=t["input_bg"],
     fg=t["input_fg"],
     insertbackground=t["input_insert"],
-    relief="solid",
-    bd=1
+    relief="flat",
+    bd=0,
+    highlightthickness=0,
 )
-entry_pass.pack(fill="x", ipady=4, pady=(0, 16))
+entry_pass.pack(side="left", fill="both", expand=True, ipady=4, padx=(2, 0))
+
+btn_toggle_pass = tk.Canvas(
+    pass_input_frame,
+    width=32,
+    height=24,
+    bg=t["input_bg"],
+    highlightthickness=0,
+    bd=0,
+    cursor="hand2",
+)
+btn_toggle_pass.pack(side="right", padx=(2, 4), pady=2)
+lbl_toggle_pass = btn_toggle_pass
+_toggle_hover_activo = [False]
+
+
+def _color_acento_login() -> str:
+    c = business_mgr.color_login or t["accent"]
+    if not c or str(c).strip().upper() in ("#FFFFFF", "#FFF", "WHITE"):
+        return t.get("accent", "#DB2777")
+    return c
+
+
+def _dibujar_icono_ojo(canvas: tk.Canvas, visible: bool, color: str):
+    """Dibuja un icono vectorial minimalista de ojo abierto/cerrado consistente en macOS y Windows."""
+    if not canvas or not canvas.winfo_exists():
+        return
+    canvas.delete("all")
+    fondo = str(canvas.cget("bg") or t["input_bg"])
+    # Contorno simétrico del ojo centrado en (16, 12)
+    canvas.create_line(4, 12, 16, 4, 28, 12, smooth=True, fill=color, width=1.7, capstyle="round")
+    canvas.create_line(4, 12, 16, 20, 28, 12, smooth=True, fill=color, width=1.7, capstyle="round")
+    if visible:
+        canvas.create_oval(12, 8, 20, 16, fill=color, outline=color)
+        canvas.create_oval(14, 10, 16, 12, fill=fondo, outline=fondo)
+        canvas.estado_icono = "visible"
+    else:
+        canvas.create_oval(13, 9, 19, 15, outline=color, width=1.3)
+        canvas.create_line(7, 19, 25, 5, fill=color, width=1.8, capstyle="round")
+        canvas.estado_icono = "oculto"
+
+
+def _actualizar_icono_toggle_pass(hover=None):
+    if hover is not None:
+        _toggle_hover_activo[0] = bool(hover)
+    if not ('btn_toggle_pass' in globals() and btn_toggle_pass.winfo_exists()):
+        return
+    visible = (entry_pass.cget("show") == "") if ('entry_pass' in globals() and entry_pass.winfo_exists()) else False
+    color = _color_acento_login() if (visible or _toggle_hover_activo[0]) else t.get("text_muted", "#64748B")
+    _dibujar_icono_ojo(btn_toggle_pass, visible=visible, color=color)
+
+
+def alternar_mostrar_contrasena(event=None):
+    """Alterna la visibilidad de la contraseña escrita sin alterar el contenido del campo."""
+    if entry_pass.cget("show") == "*":
+        entry_pass.config(show="")
+    else:
+        entry_pass.config(show="*")
+    _actualizar_icono_toggle_pass()
+    return "break"
+
+
+btn_toggle_pass.bind("<Button-1>", alternar_mostrar_contrasena)
+btn_toggle_pass.bind("<Enter>", lambda _e: _actualizar_icono_toggle_pass(hover=True))
+btn_toggle_pass.bind("<Leave>", lambda _e: _actualizar_icono_toggle_pass(hover=False))
+_actualizar_icono_toggle_pass()
 
 btn_login = crear_boton(
     login_content,
@@ -947,8 +1001,9 @@ def recargar_identidad_login():
         btn_net_login.configure(bg=c_login, fg=fg_login, activebackground=c_login, activeforeground=fg_login, highlightbackground=c_login)
         btn_login.configure(bg=c_login, fg=fg_login)
         btn_red_link.configure(fg=c_login if c_login != "#FFFFFF" else t["accent"], activeforeground=c_login)
-        if 'lbl_toggle_pass' in globals() and lbl_toggle_pass.winfo_exists():
-            lbl_toggle_pass.configure(bg=t["bg_surface"], fg=c_login if c_login != "#FFFFFF" else t["accent"])
+        if 'btn_toggle_pass' in globals() and btn_toggle_pass.winfo_exists():
+            btn_toggle_pass.configure(bg=t["input_bg"])
+            _actualizar_icono_toggle_pass()
     except Exception as e_ref:
         print(f"Aviso refrescando identidad en login: {e_ref}")
 
@@ -981,8 +1036,8 @@ def limpiar_para_nuevo_login():
         if 'entry_pass' in globals() and entry_pass.winfo_exists():
             entry_pass.delete(0, tk.END)
             entry_pass.config(show="*")
-        if 'lbl_toggle_pass' in globals() and lbl_toggle_pass.winfo_exists():
-            lbl_toggle_pass.config(text="👁️ Mostrar contraseña")
+        if '_actualizar_icono_toggle_pass' in globals():
+            _actualizar_icono_toggle_pass(hover=False)
         if 'entry_user' in globals() and entry_user.winfo_exists():
             entry_user.delete(0, tk.END)
             entry_user.focus_set()

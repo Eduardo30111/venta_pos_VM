@@ -62,31 +62,32 @@ class TestLoginMostrarPasswordYArranqueDashboard(unittest.TestCase):
         self.assertTrue(hasattr(login_mod, "lbl_toggle_pass"), "El control lbl_toggle_pass debe existir")
         self.assertTrue(hasattr(login_mod, "alternar_mostrar_contrasena"), "La función de toggle debe existir")
 
-        # Estado inicial: oculto con asterisco
+        # Estado inicial: oculto con asterisco e icono vectorial de ojo cerrado
         login_mod.pass_var.set("MiClaveSuperSegura2026!")
         login_mod.entry_pass.config(show="*")
-        login_mod.lbl_toggle_pass.config(text="👁️ Mostrar contraseña")
+        login_mod._actualizar_icono_toggle_pass()
 
         self.assertEqual(login_mod.entry_pass.cget("show"), "*")
+        self.assertEqual(getattr(login_mod.lbl_toggle_pass, "estado_icono", None), "oculto")
         self.assertEqual(login_mod.pass_var.get(), "MiClaveSuperSegura2026!")
 
-        # Primer toggle: Mostrar
+        # Primer toggle: Mostrar -> ojo abierto
         login_mod.alternar_mostrar_contrasena()
         self.assertEqual(login_mod.entry_pass.cget("show"), "", "Al pulsar debe mostrar texto plano")
-        self.assertIn("Ocultar contraseña", login_mod.lbl_toggle_pass.cget("text"))
+        self.assertEqual(getattr(login_mod.lbl_toggle_pass, "estado_icono", None), "visible")
         self.assertEqual(login_mod.pass_var.get(), "MiClaveSuperSegura2026!", "El texto no debe cambiar al mostrar")
 
-        # Segundo toggle: Ocultar
+        # Segundo toggle: Ocultar -> ojo cerrado
         login_mod.alternar_mostrar_contrasena()
         self.assertEqual(login_mod.entry_pass.cget("show"), "*", "Al pulsar de nuevo debe volver a asterisco")
-        self.assertIn("Mostrar contraseña", login_mod.lbl_toggle_pass.cget("text"))
+        self.assertEqual(getattr(login_mod.lbl_toggle_pass, "estado_icono", None), "oculto")
         self.assertEqual(login_mod.pass_var.get(), "MiClaveSuperSegura2026!", "El texto no debe cambiar al ocultar")
 
         # Limpiar campos restaura estado oculto
         login_mod.limpiar_campos()
         self.assertEqual(login_mod.pass_var.get(), "")
         self.assertEqual(login_mod.entry_pass.cget("show"), "*")
-        self.assertIn("Mostrar contraseña", login_mod.lbl_toggle_pass.cget("text"))
+        self.assertEqual(getattr(login_mod.lbl_toggle_pass, "estado_icono", None), "oculto")
 
     def test_02_validacion_credenciales_correctas_e_incorrectas(self):
         """Prueba A: Validación de credenciales para login sin logging de contraseñas."""

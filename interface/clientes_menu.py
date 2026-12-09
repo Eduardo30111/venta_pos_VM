@@ -6,6 +6,7 @@ except ImportError:
     from notificaciones import messagebox
 from datetime import datetime, date, timedelta
 import os
+import queue
 import sys
 import uuid
 import time
@@ -61,9 +62,128 @@ def iniciar_clientes(parent_pid="", parent=None):
     fecha_desde_custom = None
     fecha_hasta_custom = None
     search_var = tk.StringVar()
+    ventana_cerrada = [False]
+    estado_carga_principal = {"en_curso": False, "pendiente": False, "silencioso_pend": True}
+    lbl_estado_carga = None
+    cola_ui = queue.Queue()
+    timers_locales = []
 
     # Cache de clientes cargados
     clientes_cache = []
+
+    def _registrar_timer_local(after_id):
+        if after_id:
+            timers_locales.append(after_id)
+            if len(timers_locales) > 12:
+                del timers_locales[:-6]
+            session_mgr.registrar_timer(ventana, after_id)
+
+    def _cancelar_timers_locales():
+        ventana_cerrada[0] = True
+        for tid in list(timers_locales):
+            try:
+                if ventana.winfo_exists():
+                    ventana.after_cancel(tid)
+            except Exception:
+                pass
+        timers_locales.clear()
+
+    def _ejecutar_en_ui(widget_objetivo, fn):
+        if ventana_cerrada[0]:
+            return
+        cola_ui.put((widget_objetivo, fn))
+
+    def _drenar_cola_ui():
+        if ventana_cerrada[0]:
+            return
+        try:
+            while not ventana_cerrada[0]:
+                widget_objetivo, fn = cola_ui.get_nowait()
+                try:
+                    if widget_objetivo is not None and widget_objetivo.winfo_exists():
+                        fn()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        try:
+            if not ventana_cerrada[0] and ventana.winfo_exists():
+                tid_q = ventana.after(40, _drenar_cola_ui)
+                _registrar_timer_local(tid_q)
+        except Exception:
+            pass
+
+    _drenar_cola_ui()
+
+    def _set_estado_carga(texto=""):
+        if lbl_estado_carga is None or ventana_cerrada[0]:
+            return
+        try:
+            if lbl_estado_carga.winfo_exists():
+                lbl_estado_carga.config(text=texto)
+        except Exception:
+            pass
+
+    def _cerrar_modal_seguro(modal_win, prev_grab=None):
+        try:
+            if modal_win is not None and modal_win.winfo_exists():
+                modal_win.grab_release()
+                modal_win.destroy()
+        except Exception:
+            pass
+        if prev_grab is not None:
+            try:
+                if prev_grab.winfo_exists() and str(prev_grab.state() or "").lower() not in ("withdrawn", "iconic"):
+                    prev_grab.grab_set()
+                    prev_grab.lift()
+            except Exception:
+                pass
+
+    def _preparar_modal(modal_win, parent_win=None):
+        prev_grab = None
+        try:
+            prev_grab = modal_win.grab_current()
+        except Exception:
+            prev_grab = None
+        try:
+            session_mgr.registrar_ventana(modal_win)
+        except Exception:
+            pass
+        if parent_win is not None:
+            try:
+                if parent_win.winfo_exists() and str(parent_win.winfo_toplevel().state() or "").lower() not in ("withdrawn", "iconic"):
+                    modal_win.transient(parent_win)
+            except Exception:
+                pass
+        try:
+            modal_win.lift()
+            modal_win.focus_force()
+            modal_win.grab_set()
+        except Exception:
+            pass
+        modal_win.protocol("WM_DELETE_WINDOW", lambda mw=modal_win, pg=prev_grab: _cerrar_modal_seguro(mw, pg))
+        modal_win.bind("<Escape>", lambda _e, mw=modal_win, pg=prev_grab: _cerrar_modal_seguro(mw, pg))
+        return prev_grab
+
+    def _cerrar_ventana_clientes():
+        _cancelar_timers_locales()
+        try:
+            session_mgr.liberar_todos_los_grabs()
+        except Exception:
+            pass
+        try:
+            session_mgr.desregistrar_modulo("clientes")
+        except Exception:
+            pass
+        try:
+            if ventana.winfo_exists():
+                ventana.grab_release()
+                ventana.destroy()
+        except Exception:
+            pass
+
+    ventana.protocol("WM_DELETE_WINDOW", _cerrar_ventana_clientes)
+    ventana.bind("<Destroy>", lambda e: _cancelar_timers_locales() if getattr(e, "widget", None) is ventana else None, add="+")
 
     # =========================================================================
     # 1. HEADER
@@ -83,8 +203,8 @@ def iniciar_clientes(parent_pid="", parent=None):
 
     def alternar_tema_clientes():
         theme_mgr.alternar_tema()
-        ventana.destroy()
-        iniciar_clientes(parent_pid=parent_pid)
+        _cerrar_ventana_clientes()
+        iniciar_clientes(parent_pid=parent_pid, parent=parent)
 
     btn_theme_txt = "☀️ Modo Claro" if theme_mgr.es_oscuro() else "🌙 Modo Oscuro"
     crear_boton(header_right, btn_theme_txt, alternar_tema_clientes, tipo="secondary", tam_fuente=8, padx=8, pady=2).pack(side="right", padx=(8, 0))
@@ -93,12 +213,14 @@ def iniciar_clientes(parent_pid="", parent=None):
     lbl_tiempo.pack(side="right")
 
     def actualizar_reloj():
+        if ventana_cerrada[0]:
+            return
         try:
             if ventana.winfo_exists():
                 ahora = datetime.now()
                 lbl_tiempo.config(text=f"📅 {ahora.strftime('%d-%m-%Y')}  ⏰ {ahora.strftime('%H:%M:%S')}")
                 tid = ventana.after(1000, actualizar_reloj)
-                session_mgr.registrar_timer(ventana, tid)
+                _registrar_timer_local(tid)
         except Exception:
             pass
 
@@ -264,8 +386,19 @@ def iniciar_clientes(parent_pid="", parent=None):
     ultimo_refresh_ts = [0.0]
 
     def cargar_datos_servidor(silencioso=False):
-        nonlocal clientes_cache
+        if ventana_cerrada[0]:
+            return
         ultimo_refresh_ts[0] = time.time()
+        if estado_carga_principal["en_curso"]:
+            estado_carga_principal["pendiente"] = True
+            estado_carga_principal["silencioso_pend"] = estado_carga_principal["silencioso_pend"] and silencioso
+            return
+
+        estado_carga_principal["en_curso"] = True
+        estado_carga_principal["pendiente"] = False
+        estado_carga_principal["silencioso_pend"] = True
+        _set_estado_carga("⏳ Cargando clientes...")
+
         params = {}
         tipo = filtro_tipo_var.get()
         if tipo in ("compras", "fiados"):
@@ -285,25 +418,43 @@ def iniciar_clientes(parent_pid="", parent=None):
             params["fecha_desde"] = str(fecha_desde_custom)
             params["fecha_hasta"] = str(fecha_hasta_custom)
 
-        try:
-            resp = api.get("/clientes", params=params)
-            if resp.status_code == 200:
-                clientes_cache = resp.json()
-                filtrar_tabla_local()
-                return
-            if not silencioso:
-                try:
-                    det = resp.json().get("detail", resp.text)
-                except Exception:
-                    det = resp.text
-                messagebox.showerror(
-                    "Error de Conexión con Servidor Central",
-                    f"No se pudo consultar la lista de clientes en {api.base_url}:\n\n{det}",
-                    parent=ventana,
-                )
-        except Exception as e:
-            if not silencioso:
-                messagebox.showerror("Error", f"Error al consultar clientes en el servidor central: {e}", parent=ventana)
+        def _worker():
+            datos = None
+            err_msg = None
+            try:
+                resp = api.get("/clientes", params=params, timeout=6.0)
+                if resp.status_code == 200:
+                    datos = resp.json()
+                else:
+                    try:
+                        err_msg = resp.json().get("detail", resp.text)
+                    except Exception:
+                        err_msg = resp.text
+            except Exception as e:
+                err_msg = str(e)
+
+            def _done():
+                nonlocal clientes_cache
+                estado_carga_principal["en_curso"] = False
+                _set_estado_carga("")
+                if datos is not None:
+                    clientes_cache = datos if isinstance(datos, list) else []
+                    filtrar_tabla_local()
+                elif not silencioso and not ventana_cerrada[0]:
+                    messagebox.showerror(
+                        "Error de Conexión con Servidor Central",
+                        f"No se pudo consultar la lista de clientes:\n\n{err_msg}",
+                        parent=ventana,
+                    )
+                if estado_carga_principal["pendiente"] and not ventana_cerrada[0]:
+                    sil_next = estado_carga_principal["silencioso_pend"]
+                    estado_carga_principal["pendiente"] = False
+                    estado_carga_principal["silencioso_pend"] = True
+                    cargar_datos_servidor(silencioso=sil_next)
+
+            _ejecutar_en_ui(ventana, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def filtrar_tabla_local():
         item_to_cliente_map.clear()
@@ -371,10 +522,9 @@ def iniciar_clientes(parent_pid="", parent=None):
         dlg.title("📅 Seleccionar Rango de Fechas")
         t_dlg = aplicar_tema(dlg)
         dlg.configure(bg=t_dlg["bg_surface"])
-        dlg.transient(ventana)
-        dlg.grab_set()
+        prev_grab_rango = _preparar_modal(dlg, ventana)
 
-        calcular_geometria_segura(dlg, 400, 240, 340, 200)
+        calcular_geometria_segura(dlg, 400, 240, 340, 200, modal_padre=ventana)
 
         tk.Label(dlg, text="📅 Rango Personalizado", font=("Segoe UI", 12, "bold"), bg=t_dlg["bg_surface"], fg=t_dlg["text_main"]).pack(pady=10)
 
@@ -401,14 +551,14 @@ def iniciar_clientes(parent_pid="", parent=None):
                     return
                 fecha_desde_custom = d1
                 fecha_hasta_custom = d2
-                dlg.destroy()
+                _cerrar_modal_seguro(dlg, prev_grab_rango)
                 cargar_datos_servidor()
             except ValueError:
                 messagebox.showerror("Error", "Formato de fecha inválido. Utilice AAAA-MM-DD", parent=dlg)
 
         btn_f = tk.Frame(dlg, bg=t_dlg["bg_surface"])
         btn_f.pack(pady=15)
-        crear_boton(btn_f, "Cancelar", dlg.destroy, tipo="secondary", tam_fuente=9).pack(side="left", padx=5)
+        crear_boton(btn_f, "Cancelar", lambda: _cerrar_modal_seguro(dlg, prev_grab_rango), tipo="secondary", tam_fuente=9).pack(side="left", padx=5)
         crear_boton(btn_f, "Aplicar Rango", aplicar, tipo="primary", tam_fuente=9).pack(side="left", padx=5)
 
     # Modal GESTIÓN DE FIADOS
@@ -417,15 +567,16 @@ def iniciar_clientes(parent_pid="", parent=None):
         dlg_f.title("💰 Gestión Especializada de Fiados y Cuentas por Cobrar")
         t_f = aplicar_tema(dlg_f)
         dlg_f.configure(bg=t_f["bg_app"])
-        dlg_f.transient(ventana)
-        dlg_f.grab_set()
+        prev_grab_fiados = _preparar_modal(dlg_f, ventana)
 
-        calcular_geometria_segura(dlg_f, 1080, 680, 860, 500)
+        calcular_geometria_segura(dlg_f, 1080, 680, 860, 500, modal_padre=ventana)
 
         # Header
         h_f = tk.Frame(dlg_f, bg=t_f["bg_header"])
         h_f.pack(fill="x")
         tk.Label(h_f, text="💰 CARTERA DE CUENTAS POR COBRAR (FIADOS)", font=("Segoe UI", 13, "bold"), bg=t_f["bg_header"], fg="white").pack(side="left", padx=16, pady=10)
+        lbl_estado_fiados = tk.Label(h_f, text="", font=("Segoe UI", 9, "bold"), bg=t_f["bg_header"], fg="#FDE68A")
+        lbl_estado_fiados.pack(side="right", padx=16)
 
         # Barra superior de acciones
         bar_f = tk.Frame(dlg_f, bg=t_f["bg_surface_alt"], bd=1, relief="groove")
@@ -493,24 +644,56 @@ def iniciar_clientes(parent_pid="", parent=None):
 
         fiados_raw_cache = []
         item_to_fiado_map = {}
+        fiados_op_lock = {"cargando": False, "eliminando": False}
 
         def cargar_fiados(silencioso=False):
-            nonlocal fiados_raw_cache
+            if fiados_op_lock["cargando"]:
+                return
+            fiados_op_lock["cargando"] = True
             try:
-                r = api.get("/clientes/fiados/resumen")
-                if r.status_code == 200:
-                    fiados_raw_cache = r.json()
-                    filtrar_fiados_local()
-                    return
-                if not silencioso:
+                if dlg_f.winfo_exists():
+                    lbl_estado_fiados.config(text="⏳ Cargando cartera...")
+                    btn_ref_f.config(state="disabled")
+            except Exception:
+                pass
+
+            def _worker_fiados():
+                datos_f = None
+                err_f = None
+                try:
+                    r = api.get("/clientes/fiados/resumen", timeout=6.0)
+                    if r.status_code == 200:
+                        datos_f = r.json()
+                    else:
+                        try:
+                            err_f = r.json().get("detail", r.text)
+                        except Exception:
+                            err_f = r.text
+                except Exception as e:
+                    err_f = str(e)
+
+                def _done_fiados():
+                    nonlocal fiados_raw_cache
+                    fiados_op_lock["cargando"] = False
                     try:
-                        det = r.json().get("detail", r.text)
+                        if dlg_f.winfo_exists():
+                            lbl_estado_fiados.config(text="")
+                            btn_ref_f.config(state="normal")
                     except Exception:
-                        det = r.text
-                    messagebox.showerror("Error", f"No se pudo consultar la cartera de fiados en el servidor central:\n{det}", parent=dlg_f)
-            except Exception as e:
-                if not silencioso:
-                    messagebox.showerror("Error", f"Error de conexión consultando cartera de fiados: {e}", parent=dlg_f)
+                        pass
+                    if datos_f is not None:
+                        fiados_raw_cache = datos_f if isinstance(datos_f, list) else []
+                        filtrar_fiados_local()
+                    elif not silencioso:
+                        try:
+                            if dlg_f.winfo_exists():
+                                messagebox.showerror("Error", f"No se pudo consultar la cartera de fiados en el servidor central:\n{err_f}", parent=dlg_f)
+                        except Exception:
+                            pass
+
+                _ejecutar_en_ui(dlg_f, _done_fiados)
+
+            threading.Thread(target=_worker_fiados, daemon=True).start()
 
         def filtrar_fiados_local(*args):
             item_to_fiado_map.clear()
@@ -567,6 +750,8 @@ def iniciar_clientes(parent_pid="", parent=None):
                 abrir_modal_abonar(cli_info["cliente_id"], parent_win=dlg_f, on_abono_hecho=lambda: (cargar_fiados(), cargar_datos_servidor()))
 
         def eliminar_desde_fiados():
+            if fiados_op_lock["eliminando"]:
+                return
             sel = t_fiados.selection()
             if not sel:
                 messagebox.showwarning("Selección requerida", "Por favor selecciona un cliente de la lista para eliminar.", parent=dlg_f)
@@ -599,24 +784,54 @@ def iniciar_clientes(parent_pid="", parent=None):
             if not confirmacion:
                 return
 
+            fiados_op_lock["eliminando"] = True
             try:
-                resp = api.delete(f"/clientes/{cid}", params={"permanente": True, "forzar": True})
-                if resp.status_code == 200:
-                    msg_api = resp.json().get("message")
-                else:
-                    try:
-                        detail = resp.json().get("detail", resp.text)
-                    except Exception:
-                        detail = resp.text
-                    messagebox.showerror("Error", f"No se pudo eliminar en el servidor central:\n{detail}", parent=dlg_f)
-                    return
-            except Exception as e_api:
-                messagebox.showerror("Error de Red", f"No se pudo comunicar con el servidor central:\n{e_api}", parent=dlg_f)
-                return
+                if dlg_f.winfo_exists():
+                    btn_eliminar_f.config(state="disabled", text="⏳ Eliminando...")
+                    lbl_estado_fiados.config(text="⏳ Eliminando cliente...")
+            except Exception:
+                pass
 
-            messagebox.showinfo("Cliente Eliminado", msg_api or f"✅ Cliente '{nom}' eliminado en el servidor central.", parent=dlg_f)
-            cargar_fiados()
-            cargar_datos_servidor()
+            def _worker_del_f():
+                ok_del = False
+                msg_api = None
+                err_del = None
+                try:
+                    resp = api.delete(f"/clientes/{cid}", params={"permanente": True, "forzar": True}, timeout=10.0)
+                    if resp.status_code == 200:
+                        ok_del = True
+                        try:
+                            msg_api = resp.json().get("message")
+                        except Exception:
+                            msg_api = None
+                    else:
+                        try:
+                            err_del = resp.json().get("detail", resp.text)
+                        except Exception:
+                            err_del = resp.text
+                except Exception as e_api:
+                    err_del = str(e_api)
+
+                def _done_del_f():
+                    fiados_op_lock["eliminando"] = False
+                    try:
+                        if dlg_f.winfo_exists():
+                            btn_eliminar_f.config(state="normal", text="🗑️  ELIMINAR CLIENTE")
+                            lbl_estado_fiados.config(text="")
+                    except Exception:
+                        pass
+                    if ok_del:
+                        padre_msg = dlg_f if dlg_f.winfo_exists() else ventana
+                        messagebox.showinfo("Cliente Eliminado", msg_api or f"✅ Cliente '{nom}' eliminado en el servidor central.", parent=padre_msg)
+                        cargar_fiados()
+                        cargar_datos_servidor()
+                    else:
+                        padre_msg = dlg_f if dlg_f.winfo_exists() else ventana
+                        messagebox.showerror("Error", f"No se pudo eliminar en el servidor central:\n{err_del}", parent=padre_msg)
+
+                _ejecutar_en_ui(dlg_f, _done_del_f)
+
+            threading.Thread(target=_worker_del_f, daemon=True).start()
 
         t_fiados.bind("<Double-1>", lambda e: abonar_desde_fiados())
         cargar_fiados()
@@ -628,10 +843,9 @@ def iniciar_clientes(parent_pid="", parent=None):
         modal_nf.title("➕ Registrar Cliente para Fiado (Antiduplicados)")
         t_nf = aplicar_tema(modal_nf)
         modal_nf.configure(bg=t_nf["bg_surface"])
-        modal_nf.transient(parent)
-        modal_nf.grab_set()
+        prev_grab_nf = _preparar_modal(modal_nf, parent)
 
-        calcular_geometria_segura(modal_nf, 520, 620, 440, 420)
+        calcular_geometria_segura(modal_nf, 520, 620, 440, 420, modal_padre=parent)
 
         # 1. Header fijo
         tk.Label(modal_nf, text="➕ NUEVO CLIENTE PARA CRÉDITO / FIADO", font=("Segoe UI", 12, "bold"), bg=t_nf["bg_surface"], fg=t_nf["text_main"]).pack(pady=10)
@@ -689,43 +903,76 @@ def iniciar_clientes(parent_pid="", parent=None):
         chk_fiado.grid(row=5, column=0, columnspan=2, sticky="w", pady=6)
         step2_frame.columnconfigure(1, weight=1)
 
+        nf_estado = {"buscando": False, "guardando": False}
+
         def ejecutar_precheck():
+            if nf_estado["buscando"]:
+                return
             q = precheck_var.get().strip()
             if not q:
                 return
+            nf_estado["buscando"] = True
             try:
-                res = api.get("/clientes/buscar-precheck", params={"q": q})
-                if res.status_code == 200:
-                    data = res.json()
-                    if data.get("existe"):
-                        cli = data["cliente"]
-                        lbl_status_pre.config(
-                            text=f"⚠️ Cliente YA existe: {cli['nombre']} (Doc: {cli['documento']})\nDeuda actual: ${cli['saldo_pendiente']:,.0f}",
-                            fg=t_nf["btn_danger_bg"]
-                        )
-                        # Rellenar
-                        e_doc.delete(0, "end")
-                        e_doc.insert(0, cli["documento"])
-                        e_nom.delete(0, "end")
-                        e_nom.insert(0, cli["nombre"])
-                        e_tel.delete(0, "end")
-                        e_tel.insert(0, cli.get("telefono") or "")
-                        e_dir.delete(0, "end")
-                        e_dir.insert(0, cli.get("direccion") or "")
-                        permite_var.set(bool(cli.get("permite_fiado", True)))
+                btn_verificar.config(state="disabled", text="⏳ Buscando...")
+                lbl_status_pre.config(text="Consultando identidad en el servidor...", fg=t_nf["text_muted"])
+            except Exception:
+                pass
+
+            def _worker_pre():
+                data = None
+                err_p = None
+                try:
+                    res = api.get("/clientes/buscar-precheck", params={"q": q}, timeout=6.0)
+                    if res.status_code == 200:
+                        data = res.json()
                     else:
-                        lbl_status_pre.config(text="✅ Cliente no encontrado. Puede crearlo a continuación.", fg=t_nf["btn_success_bg"])
-                        # Si era un documento numérico, colocarlo
-                        if q.isdigit() and len(q) >= 5:
+                        err_p = f"HTTP {res.status_code}"
+                except Exception as e:
+                    err_p = str(e)
+
+                def _done_pre():
+                    nf_estado["buscando"] = False
+                    try:
+                        if modal_nf.winfo_exists():
+                            btn_verificar.config(state="normal", text="🔍  Verificar")
+                    except Exception:
+                        pass
+                    if not modal_nf.winfo_exists():
+                        return
+                    if data is not None:
+                        if data.get("existe"):
+                            cli = data["cliente"]
+                            lbl_status_pre.config(
+                                text=f"⚠️ Cliente YA existe: {cli['nombre']} (Doc: {cli['documento']})\nDeuda actual: ${cli['saldo_pendiente']:,.0f}",
+                                fg=t_nf["btn_danger_bg"]
+                            )
                             e_doc.delete(0, "end")
-                            e_doc.insert(0, q)
-            except Exception as e:
-                lbl_status_pre.config(text=f"Error en consulta: {e}", fg=t_nf["btn_danger_bg"])
+                            e_doc.insert(0, cli["documento"])
+                            e_nom.delete(0, "end")
+                            e_nom.insert(0, cli["nombre"])
+                            e_tel.delete(0, "end")
+                            e_tel.insert(0, cli.get("telefono") or "")
+                            e_dir.delete(0, "end")
+                            e_dir.insert(0, cli.get("direccion") or "")
+                            permite_var.set(bool(cli.get("permite_fiado", True)))
+                        else:
+                            lbl_status_pre.config(text="✅ Cliente no encontrado. Puede crearlo a continuación.", fg=t_nf["btn_success_bg"])
+                            if q.isdigit() and len(q) >= 5:
+                                e_doc.delete(0, "end")
+                                e_doc.insert(0, q)
+                    else:
+                        lbl_status_pre.config(text=f"Error en consulta: {err_p}", fg=t_nf["btn_danger_bg"])
+
+                _ejecutar_en_ui(modal_nf, _done_pre)
+
+            threading.Thread(target=_worker_pre, daemon=True).start()
 
         btn_verificar = crear_boton(pre_box, "Verificar", ejecutar_precheck, tipo="info", icono="🔍", tam_fuente=9)
         btn_verificar.pack(side="right")
 
         def guardar_nuevo_fiado():
+            if nf_estado["guardando"]:
+                return
             doc = e_doc.get().strip()
             nom = e_nom.get().strip()
             tel = e_tel.get().strip()
@@ -750,25 +997,50 @@ def iniciar_clientes(parent_pid="", parent=None):
                 "estado": "Activo",
             }
 
+            nf_estado["guardando"] = True
             try:
-                resp = api.post("/clientes", json=payload)
-                if resp.status_code in (200, 201):
-                    messagebox.showinfo("Éxito", f"Cliente '{nom}' registrado correctamente en el servidor central.", parent=modal_nf)
-                    modal_nf.destroy()
-                    if on_success:
-                        on_success()
-                    cargar_datos_servidor()
-                else:
-                    try:
-                        detail = resp.json().get("detail", resp.text)
-                    except Exception:
-                        detail = resp.text
-                    messagebox.showerror("No se pudo guardar", f"El servidor central rechazó el registro:\n\n{detail}", parent=modal_nf)
-            except Exception as e:
-                messagebox.showerror("Error de Conexión", f"No se pudo conectar con el servidor central:\n{e}", parent=modal_nf)
+                btn_guardar_nf.config(state="disabled", text="⏳ Guardando...")
+            except Exception:
+                pass
 
-        crear_boton(footer_nf, "Cancelar", modal_nf.destroy, tipo="secondary", icono="❌", tam_fuente=9).pack(side="right", padx=5, pady=4)
-        crear_boton(footer_nf, "Guardar Cliente Fiado", guardar_nuevo_fiado, tipo="success", icono="💾", tam_fuente=9).pack(side="right", padx=5, pady=4)
+            def _worker_save_nf():
+                ok_s = False
+                err_s = None
+                try:
+                    resp = api.post("/clientes", json=payload, timeout=10.0)
+                    if resp.status_code in (200, 201):
+                        ok_s = True
+                    else:
+                        try:
+                            err_s = resp.json().get("detail", resp.text)
+                        except Exception:
+                            err_s = resp.text
+                except Exception as e:
+                    err_s = str(e)
+
+                def _done_save_nf():
+                    nf_estado["guardando"] = False
+                    if ok_s:
+                        _cerrar_modal_seguro(modal_nf, prev_grab_nf)
+                        messagebox.showinfo("Éxito", f"Cliente '{nom}' registrado correctamente en el servidor central.", parent=parent)
+                        if on_success:
+                            on_success()
+                        cargar_datos_servidor()
+                    else:
+                        try:
+                            if modal_nf.winfo_exists():
+                                btn_guardar_nf.config(state="normal", text="💾  Guardar Cliente Fiado")
+                                messagebox.showerror("No se pudo guardar", f"El servidor central rechazó el registro:\n\n{err_s}", parent=modal_nf)
+                        except Exception:
+                            pass
+
+                _ejecutar_en_ui(modal_nf, _done_save_nf)
+
+            threading.Thread(target=_worker_save_nf, daemon=True).start()
+
+        crear_boton(footer_nf, "Cancelar", lambda: _cerrar_modal_seguro(modal_nf, prev_grab_nf), tipo="secondary", icono="❌", tam_fuente=9).pack(side="right", padx=5, pady=4)
+        btn_guardar_nf = crear_boton(footer_nf, "Guardar Cliente Fiado", guardar_nuevo_fiado, tipo="success", icono="💾", tam_fuente=9)
+        btn_guardar_nf.pack(side="right", padx=5, pady=4)
 
     # Modal VER / ABONAR
     def abrir_modal_abonar(cliente_id, parent_win=None, on_abono_hecho=None):
@@ -777,13 +1049,13 @@ def iniciar_clientes(parent_pid="", parent=None):
         modal_ab.title("💵 Cuenta de Fiados, Libro Mayor y Registro de Abono")
         t_ab = aplicar_tema(modal_ab)
         modal_ab.configure(bg=t_ab["bg_app"])
-        modal_ab.transient(parent)
-        modal_ab.grab_set()
+        prev_grab_ab = _preparar_modal(modal_ab, parent)
 
-        calcular_geometria_segura(modal_ab, 920, 680, 780, 520)
+        calcular_geometria_segura(modal_ab, 920, 680, 780, 520, modal_padre=parent)
 
         # Datos detalle del cliente
         detalle_data = {}
+        abono_refrescando = [False]
 
         # Header
         hdr_ab = tk.Frame(modal_ab, bg=t_ab["bg_header"])
@@ -794,7 +1066,7 @@ def iniciar_clientes(parent_pid="", parent=None):
         # Footer fijo al fondo
         ftr_ab = tk.Frame(modal_ab, bg=t_ab["bg_surface_alt"], bd=1, relief="ridge")
         ftr_ab.pack(fill="x", side="bottom", padx=14, pady=8)
-        crear_boton(ftr_ab, "Cerrar", modal_ab.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=5, pady=4)
+        crear_boton(ftr_ab, "Cerrar", lambda: _cerrar_modal_seguro(modal_ab, prev_grab_ab), tipo="secondary", tam_fuente=9).pack(side="right", padx=5, pady=4)
 
         # Panel de Resumen Financiero
         summary_panel = tk.Frame(modal_ab, bg=t_ab["bg_card"], relief="solid", bd=1)
@@ -894,48 +1166,74 @@ def iniciar_clientes(parent_pid="", parent=None):
         e_obs.pack(side="left", padx=4)
 
         def refrescar_detalle():
-            nonlocal detalle_data
+            if abono_refrescando[0]:
+                return
+            abono_refrescando[0] = True
             try:
-                r = api.get(f"/clientes/{cliente_id}/deuda-detalle")
-                if r.status_code == 200:
-                    detalle_data = r.json()
-                    c_info = detalle_data.get("cliente", {})
-                    lbl_nombre_cli.config(text=f"Cliente: {c_info.get('nombre', '')} | Doc: {c_info.get('documento', '')} | Tel: {c_info.get('telefono', '—')}")
-                    
-                    tf = float(detalle_data.get("total_fiado", 0) or 0)
-                    ta = float(detalle_data.get("total_abonado", 0) or 0)
-                    da = float(detalle_data.get("deuda_actual", 0) or 0)
+                if modal_ab.winfo_exists():
+                    lbl_nombre_cli.config(text="⏳ Consultando estado de cuenta en el servidor...")
+            except Exception:
+                pass
 
-                    lbl_tot_fiado.config(text=f"Total Fiado: ${tf:,.0f}")
-                    lbl_tot_abonado.config(text=f"Total Abonado: ${ta:,.0f}")
-                    lbl_saldo_actual.config(text=f"DEUDA ACTUAL: ${da:,.0f} COP")
+            def _worker_ref_det():
+                data_det = None
+                err_det = None
+                try:
+                    r = api.get(f"/clientes/{cliente_id}/deuda-detalle", timeout=6.0)
+                    if r.status_code == 200:
+                        data_det = r.json()
+                    else:
+                        err_det = f"Error al cargar detalle ({r.status_code})"
+                except Exception as e:
+                    err_det = f"Error de red: {e}"
 
-                    t_movs.delete(*t_movs.get_children())
-                    for mov in detalle_data.get("movimientos", []):
-                        f_str = str(mov.get("created_at", ""))[:19].replace("T", " ")
-                        tipo_m = mov.get("tipo", "")
-                        monto_m = float(mov.get("monto", 0) or 0)
-                        s_ant = float(mov.get("saldo_anterior", 0) or 0)
-                        s_post = float(mov.get("saldo_nuevo", 0) or 0)
-                        v_num = mov.get("numero_venta") or "—"
-                        met = mov.get("metodo_pago") or "—"
-                        u_nom = mov.get("usuario_nombre") or ""
+                def _done_ref_det():
+                    nonlocal detalle_data
+                    abono_refrescando[0] = False
+                    if not modal_ab.winfo_exists():
+                        return
+                    if data_det is not None:
+                        detalle_data = data_det
+                        c_info = detalle_data.get("cliente", {})
+                        lbl_nombre_cli.config(text=f"Cliente: {c_info.get('nombre', '')} | Doc: {c_info.get('documento', '')} | Tel: {c_info.get('telefono', '—')}")
 
-                        signo = "+" if tipo_m in ("FIADO",) else ("-" if tipo_m in ("ABONO", "ANULACION") else "")
-                        t_movs.insert("", "end", values=(
-                            f_str,
-                            tipo_m,
-                            v_num,
-                            f"{signo}${monto_m:,.0f}",
-                            f"${s_ant:,.0f}",
-                            f"${s_post:,.0f}",
-                            met,
-                            u_nom
-                        ), tags=(tipo_m,))
-                else:
-                    messagebox.showerror("Error", f"Error al cargar detalle: {r.status_code}", parent=modal_ab)
-            except Exception as e:
-                messagebox.showerror("Error", f"Error de red: {e}", parent=modal_ab)
+                        tf = float(detalle_data.get("total_fiado", 0) or 0)
+                        ta = float(detalle_data.get("total_abonado", 0) or 0)
+                        da = float(detalle_data.get("deuda_actual", 0) or 0)
+
+                        lbl_tot_fiado.config(text=f"Total Fiado: ${tf:,.0f}")
+                        lbl_tot_abonado.config(text=f"Total Abonado: ${ta:,.0f}")
+                        lbl_saldo_actual.config(text=f"DEUDA ACTUAL: ${da:,.0f} COP")
+
+                        t_movs.delete(*t_movs.get_children())
+                        for mov in detalle_data.get("movimientos", []):
+                            f_str = str(mov.get("created_at", ""))[:19].replace("T", " ")
+                            tipo_m = mov.get("tipo", "")
+                            monto_m = float(mov.get("monto", 0) or 0)
+                            s_ant = float(mov.get("saldo_anterior", 0) or 0)
+                            s_post = float(mov.get("saldo_nuevo", 0) or 0)
+                            v_num = mov.get("numero_venta") or "—"
+                            met = mov.get("metodo_pago") or "—"
+                            u_nom = mov.get("usuario_nombre") or ""
+
+                            signo = "+" if tipo_m in ("FIADO",) else ("-" if tipo_m in ("ABONO", "ANULACION") else "")
+                            t_movs.insert("", "end", values=(
+                                f_str,
+                                tipo_m,
+                                v_num,
+                                f"{signo}${monto_m:,.0f}",
+                                f"${s_ant:,.0f}",
+                                f"${s_post:,.0f}",
+                                met,
+                                u_nom
+                            ), tags=(tipo_m,))
+                    else:
+                        lbl_nombre_cli.config(text="Cliente: No se pudo cargar el detalle")
+                        messagebox.showerror("Error", err_det or "Error consultando el servidor central", parent=modal_ab)
+
+                _ejecutar_en_ui(modal_ab, _done_ref_det)
+
+            threading.Thread(target=_worker_ref_det, daemon=True).start()
 
         def intentar_registrar_abono():
             monto = e_monto.get_value()
@@ -961,10 +1259,9 @@ def iniciar_clientes(parent_pid="", parent=None):
             conf.title("Confirmar Registro de Abono")
             t_conf = aplicar_tema(conf)
             conf.configure(bg=t_conf["bg_surface"])
-            conf.transient(modal_ab)
-            conf.grab_set()
+            prev_grab_conf = _preparar_modal(conf, modal_ab)
 
-            calcular_geometria_segura(conf, 400, 280, 360, 240)
+            calcular_geometria_segura(conf, 400, 280, 360, 240, modal_padre=modal_ab)
 
             tk.Label(conf, text="⚠️ CONFIRMAR ABONO", font=("Segoe UI", 12, "bold"), bg=t_conf["bg_surface"], fg=t_conf["text_main"]).pack(pady=10)
 
@@ -979,6 +1276,13 @@ def iniciar_clientes(parent_pid="", parent=None):
 
             idem_abono_key = f"abono-{uuid.uuid4()}"
             estado_abono = {"en_curso": False}
+
+            def _cerrar_conf_si_libre(_e=None):
+                if not estado_abono["en_curso"]:
+                    _cerrar_modal_seguro(conf, prev_grab_conf)
+
+            conf.protocol("WM_DELETE_WINDOW", _cerrar_conf_si_libre)
+            conf.bind("<Escape>", _cerrar_conf_si_libre)
 
             c_btn_f = tk.Frame(conf, bg=t_conf["bg_surface"])
             c_btn_f.pack(pady=10)
@@ -1005,12 +1309,13 @@ def iniciar_clientes(parent_pid="", parent=None):
                             "idempotency_key": idem_abono_key,
                         }
                         resp_api = api.post(f"/clientes/{cliente_id}/abonos", json=payload, timeout=10.0)
-                        ventana.after(0, lambda: _finalizar_abono_ui(resp_api, None))
+                        _ejecutar_en_ui(ventana, lambda: _finalizar_abono_ui(resp_api, None))
                     except Exception as exc_ab:
-                        ventana.after(0, lambda: _finalizar_abono_ui(None, exc_ab))
+                        _ejecutar_en_ui(ventana, lambda: _finalizar_abono_ui(None, exc_ab))
 
                 def _finalizar_abono_ui(resp_api, exc_ab):
                     estado_abono["en_curso"] = False
+                    padre_err = conf if (conf.winfo_exists()) else (modal_ab if modal_ab.winfo_exists() else ventana)
                     if exc_ab is not None:
                         try:
                             if conf.winfo_exists():
@@ -1018,37 +1323,37 @@ def iniciar_clientes(parent_pid="", parent=None):
                                 btn_canc_abono.config(state="normal")
                         except Exception:
                             pass
-                        messagebox.showerror("Error de Red", f"No se pudo registrar el abono en el servidor central:\n{exc_ab}", parent=conf)
+                        messagebox.showerror("Error de Red", f"No se pudo registrar el abono en el servidor central:\n{exc_ab}", parent=padre_err)
                         return
 
                     if resp_api is not None and resp_api.status_code in (200, 201):
                         data_api = resp_api.json()
                         nuevo_saldo_mostrar = float(data_api.get("saldo_nuevo", saldo_nuevo))
-                        try:
-                            if conf.winfo_exists():
-                                conf.destroy()
-                        except Exception:
-                            pass
+                        _cerrar_modal_seguro(conf, prev_grab_conf)
+                        padre_exito = modal_ab if modal_ab.winfo_exists() else ventana
                         messagebox.showinfo(
                             "✅ Abono Registrado",
                             f"Abono registrado correctamente para {c_nom}.\n\n"
                             f"💵 Monto abonado: ${monto:,.0f} COP ({metodo})\n"
                             f"📉 Nuevo saldo pendiente: ${nuevo_saldo_mostrar:,.0f} COP",
-                            parent=modal_ab,
+                            parent=padre_exito,
                         )
-                        e_monto.clear()
-                        obs_var.set("")
-                        refrescar_detalle()
+                        if modal_ab.winfo_exists():
+                            e_monto.clear()
+                            obs_var.set("")
+                            refrescar_detalle()
 
                         if str(metodo).strip().lower() == "efectivo":
-                            try:
+                            def _abrir_gaveta_async():
                                 try:
-                                    from interface.receipt_manager import pulsar_apertura_cajon
-                                except ImportError:
-                                    from receipt_manager import pulsar_apertura_cajon
-                                pulsar_apertura_cajon()
-                            except Exception as e_caj:
-                                print(f"Aviso abriendo gaveta en abono: {e_caj}")
+                                    try:
+                                        from interface.receipt_manager import pulsar_apertura_cajon
+                                    except ImportError:
+                                        from receipt_manager import pulsar_apertura_cajon
+                                    pulsar_apertura_cajon()
+                                except Exception as e_caj:
+                                    print(f"Aviso abriendo gaveta en abono: {e_caj}")
+                            threading.Thread(target=_abrir_gaveta_async, daemon=True).start()
 
                         if on_abono_hecho:
                             on_abono_hecho()
@@ -1066,7 +1371,7 @@ def iniciar_clientes(parent_pid="", parent=None):
                         messagebox.showerror(
                             "No se pudo registrar el abono",
                             f"El servidor central rechazó o no pudo procesar el abono:\n\n{det_err}",
-                            parent=conf,
+                            parent=padre_err,
                         )
 
                 threading.Thread(target=_worker_abono, daemon=True).start()
@@ -1074,7 +1379,7 @@ def iniciar_clientes(parent_pid="", parent=None):
             btn_canc_abono = crear_boton(
                 c_btn_f,
                 "Cancelar",
-                lambda: None if estado_abono["en_curso"] else conf.destroy(),
+                _cerrar_conf_si_libre,
                 tipo="secondary",
                 tam_fuente=9,
             )
@@ -1093,10 +1398,9 @@ def iniciar_clientes(parent_pid="", parent=None):
         modal_det.title("📋 Ficha y Compras del Cliente")
         t_det = aplicar_tema(modal_det)
         modal_det.configure(bg=t_det["bg_app"])
-        modal_det.transient(ventana)
-        modal_det.grab_set()
+        prev_grab_det = _preparar_modal(modal_det, ventana)
 
-        calcular_geometria_segura(modal_det, 960, 680, 800, 500)
+        calcular_geometria_segura(modal_det, 960, 680, 800, 500, modal_padre=ventana)
 
         hdr_d = tk.Frame(modal_det, bg=t_det["bg_header"])
         hdr_d.pack(fill="x")
@@ -1107,17 +1411,17 @@ def iniciar_clientes(parent_pid="", parent=None):
         ftr_d.pack(fill="x", side="bottom", padx=14, pady=8)
 
         def ir_a_abonar():
-            modal_det.destroy()
+            _cerrar_modal_seguro(modal_det, prev_grab_det)
             abrir_modal_abonar(cliente_id, on_abono_hecho=lambda: cargar_datos_servidor())
 
         crear_boton(ftr_d, "Ver Historial y Abonar", ir_a_abonar, tipo="info", icono="💵", tam_fuente=9).pack(side="left", padx=10, pady=4)
-        crear_boton(ftr_d, "Cerrar", modal_det.destroy, tipo="secondary", tam_fuente=9).pack(side="right", padx=5, pady=4)
+        crear_boton(ftr_d, "Cerrar", lambda: _cerrar_modal_seguro(modal_det, prev_grab_det), tipo="secondary", tam_fuente=9).pack(side="right", padx=5, pady=4)
 
         # Resumen superior
         info_panel = tk.Frame(modal_det, bg=t_det["bg_card"], relief="solid", bd=1)
         info_panel.pack(fill="x", padx=14, pady=8)
 
-        lbl_info_cli = tk.Label(info_panel, text="Cargando información...", font=("Segoe UI", 10), bg=t_det["bg_card"], fg=t_det["text_main"], justify="left")
+        lbl_info_cli = tk.Label(info_panel, text="⏳ Cargando información del cliente...", font=("Segoe UI", 10), bg=t_det["bg_card"], fg=t_det["text_main"], justify="left")
         lbl_info_cli.pack(anchor="w", padx=14, pady=8)
 
         # Tabla compras del cliente
@@ -1155,24 +1459,41 @@ def iniciar_clientes(parent_pid="", parent=None):
         vs_c.grid(row=0, column=1, sticky="ns")
         hs_c.grid(row=1, column=0, sticky="ew")
 
-        # Cargar datos cliente y compras
-        try:
-            r_cli = api.get(f"/clientes/{cliente_id}")
-            r_dd = api.get(f"/clientes/{cliente_id}/deuda-detalle")
-            if r_cli.status_code == 200:
-                cli = r_cli.json()
-                dd = r_dd.json() if r_dd.status_code == 200 else {}
-                txt = (
-                    f"Cliente: {cli.get('nombre')}    |    Documento: {cli.get('documento')}    |    Teléfono: {cli.get('telefono') or '—'}\n"
-                    f"Permite Fiado: {'Sí' if cli.get('permite_fiado') else 'No'}    |    Límite Crédito: ${cli.get('limite_credito', 0):,.0f}    |    Estado: {cli.get('estado')}\n"
-                    f"Total Compras: ${dd.get('total_compras', 0):,.0f}    |    Total Fiado: ${dd.get('total_fiado', 0):,.0f}    |    Total Abonado: ${dd.get('total_abonado', 0):,.0f}    |    Deuda Actual: ${dd.get('deuda_actual', 0):,.0f}"
-                )
-                lbl_info_cli.config(text=txt)
+        def _worker_detalle_cli():
+            cli_d = None
+            dd_d = {}
+            compras_d = []
+            err_det = None
+            try:
+                r_cli = api.get(f"/clientes/{cliente_id}", timeout=6.0)
+                r_dd = api.get(f"/clientes/{cliente_id}/deuda-detalle", timeout=6.0)
+                if r_cli.status_code == 200:
+                    cli_d = r_cli.json()
+                    dd_d = r_dd.json() if r_dd.status_code == 200 else {}
+                else:
+                    err_det = f"No se pudo consultar el cliente ({r_cli.status_code})"
+                r_comp = api.get(f"/clientes/{cliente_id}/compras", timeout=6.0)
+                if r_comp.status_code == 200:
+                    compras_d = r_comp.json() or []
+            except Exception as ex:
+                err_det = str(ex)
 
-            r_comp = api.get(f"/clientes/{cliente_id}/compras")
-            if r_comp.status_code == 200:
-                compras = r_comp.json()
-                for c in compras:
+            def _done_detalle_cli():
+                if not modal_det.winfo_exists():
+                    return
+                if err_det and cli_d is None:
+                    lbl_info_cli.config(text="No se pudo cargar la ficha del cliente.")
+                    messagebox.showerror("Error", f"Error al consultar detalle: {err_det}", parent=modal_det)
+                    return
+                if cli_d is not None:
+                    txt = (
+                        f"Cliente: {cli_d.get('nombre')}    |    Documento: {cli_d.get('documento')}    |    Teléfono: {cli_d.get('telefono') or '—'}\n"
+                        f"Permite Fiado: {'Sí' if cli_d.get('permite_fiado') else 'No'}    |    Límite Crédito: ${cli_d.get('limite_credito', 0):,.0f}    |    Estado: {cli_d.get('estado')}\n"
+                        f"Total Compras: ${dd_d.get('total_compras', 0):,.0f}    |    Total Fiado: ${dd_d.get('total_fiado', 0):,.0f}    |    Total Abonado: ${dd_d.get('total_abonado', 0):,.0f}    |    Deuda Actual: ${dd_d.get('deuda_actual', 0):,.0f}"
+                    )
+                    lbl_info_cli.config(text=txt)
+                t_compras.delete(*t_compras.get_children())
+                for c in compras_d:
                     t_compras.insert("", "end", values=(
                         c.get("id"),
                         c.get("numero"),
@@ -1183,8 +1504,10 @@ def iniciar_clientes(parent_pid="", parent=None):
                         c.get("vendedor"),
                         c.get("estado")
                     ))
-        except Exception as ex:
-            messagebox.showerror("Error", f"Error al consultar detalle: {ex}", parent=modal_det)
+
+            _ejecutar_en_ui(modal_det, _done_detalle_cli)
+
+        threading.Thread(target=_worker_detalle_cli, daemon=True).start()
 
     # Modal Crear / Editar Cliente
     def abrir_modal_cliente(cliente_data=None):
@@ -1193,10 +1516,9 @@ def iniciar_clientes(parent_pid="", parent=None):
         modal_c.title("✏️ Editar Cliente" if es_edit else "👤 Nuevo Cliente")
         t_c = aplicar_tema(modal_c)
         modal_c.configure(bg=t_c["bg_surface"])
-        modal_c.transient(ventana)
-        modal_c.grab_set()
+        prev_grab_mc = _preparar_modal(modal_c, ventana)
 
-        calcular_geometria_segura(modal_c, 460, 420, 400, 350)
+        calcular_geometria_segura(modal_c, 460, 420, 400, 350, modal_padre=ventana)
 
         titulo = "✏️ EDITAR CLIENTE" if es_edit else "👤 REGISTRAR NUEVO CLIENTE"
         tk.Label(modal_c, text=titulo, font=("Segoe UI", 12, "bold"), bg=t_c["bg_surface"], fg=t_c["text_main"]).pack(pady=10)
@@ -1244,7 +1566,11 @@ def iniciar_clientes(parent_pid="", parent=None):
         else:
             e_lim.insert(0, "0")
 
+        mc_guardando = [False]
+
         def guardar():
+            if mc_guardando[0]:
+                return
             doc = e_doc.get().strip()
             nom = e_nom.get().strip()
             tel = e_tel.get().strip()
@@ -1268,32 +1594,60 @@ def iniciar_clientes(parent_pid="", parent=None):
                 "limite_credito": lim,
             }
 
+            mc_guardando[0] = True
             try:
-                if es_edit:
-                    cid = cliente_data["id"]
-                    resp = api.put(f"/clientes/{cid}", json=payload)
-                else:
-                    payload["estado"] = "Activo"
-                    resp = api.post("/clientes", json=payload)
+                btn_guardar_mc.config(state="disabled", text="⏳ Guardando...")
+            except Exception:
+                pass
 
-                if resp.status_code in (200, 201):
-                    modal_c.destroy()
-                    messagebox.showinfo("Éxito", "Cliente guardado exitosamente en el servidor central.", parent=ventana)
-                    cargar_datos_servidor()
-                else:
-                    try:
-                        detail = resp.json().get("detail", resp.text)
-                    except Exception:
-                        detail = resp.text
-                    messagebox.showerror("No se pudo guardar", f"El servidor central rechazó la operación:\n\n{detail}", parent=modal_c)
-            except Exception as e:
-                messagebox.showerror("Error de Conexión", f"No se pudo conectar con el servidor central:\n{e}", parent=modal_c)
+            def _worker_save_mc():
+                ok_mc = False
+                err_mc = None
+                try:
+                    if es_edit:
+                        cid = cliente_data["id"]
+                        resp = api.put(f"/clientes/{cid}", json=payload, timeout=10.0)
+                    else:
+                        payload["estado"] = "Activo"
+                        resp = api.post("/clientes", json=payload, timeout=10.0)
+                    if resp.status_code in (200, 201):
+                        ok_mc = True
+                    else:
+                        try:
+                            err_mc = resp.json().get("detail", resp.text)
+                        except Exception:
+                            err_mc = resp.text
+                except Exception as e:
+                    err_mc = str(e)
 
-        crear_boton(footer_mc, "Cancelar", modal_c.destroy, tipo="secondary", icono="❌", tam_fuente=9).pack(side="right", padx=5, pady=4)
-        crear_boton(footer_mc, "Guardar", guardar, tipo="success", icono="💾", tam_fuente=9).pack(side="right", padx=5, pady=4)
+                def _done_save_mc():
+                    mc_guardando[0] = False
+                    if ok_mc:
+                        _cerrar_modal_seguro(modal_c, prev_grab_mc)
+                        messagebox.showinfo("Éxito", "Cliente guardado exitosamente en el servidor central.", parent=ventana)
+                        cargar_datos_servidor()
+                    else:
+                        try:
+                            if modal_c.winfo_exists():
+                                btn_guardar_mc.config(state="normal", text="💾  Guardar")
+                                messagebox.showerror("No se pudo guardar", f"El servidor central rechazó la operación:\n\n{err_mc}", parent=modal_c)
+                        except Exception:
+                            pass
+
+                _ejecutar_en_ui(modal_c, _done_save_mc)
+
+            threading.Thread(target=_worker_save_mc, daemon=True).start()
+
+        crear_boton(footer_mc, "Cancelar", lambda: _cerrar_modal_seguro(modal_c, prev_grab_mc), tipo="secondary", icono="❌", tam_fuente=9).pack(side="right", padx=5, pady=4)
+        btn_guardar_mc = crear_boton(footer_mc, "Guardar", guardar, tipo="success", icono="💾", tam_fuente=9)
+        btn_guardar_mc.pack(side="right", padx=5, pady=4)
+
+    ops_accion_lock = {"eliminando": False, "reactivando": False}
 
     # Eliminar definitivamente cliente de la base de datos central
     def eliminar_cliente_ui():
+        if ops_accion_lock["eliminando"]:
+            return
         cli = get_cliente_seleccionado()
         if not cli:
             messagebox.showwarning("Selección requerida", "Por favor selecciona un cliente de la lista.", parent=ventana)
@@ -1322,23 +1676,48 @@ def iniciar_clientes(parent_pid="", parent=None):
         if not confirmacion:
             return
 
-        try:
-            resp = api.delete(f"/clientes/{cid}", params={"permanente": True, "forzar": True})
-            if resp.status_code == 200:
-                msg_api = resp.json().get("message")
-                messagebox.showinfo("Cliente Eliminado", msg_api or f"✅ Cliente '{nom}' eliminado en el servidor central.", parent=ventana)
-                cargar_datos_servidor()
-            else:
-                try:
-                    detail = resp.json().get("detail", resp.text)
-                except Exception:
-                    detail = resp.text
-                messagebox.showerror("Error", f"No se pudo eliminar en el servidor central:\n{detail}", parent=ventana)
-        except Exception as e:
-            messagebox.showerror("Error de Red", f"No se pudo conectar con el servidor central:\n{e}", parent=ventana)
+        ops_accion_lock["eliminando"] = True
+        _set_estado_carga("⏳ Eliminando cliente...")
+
+        def _worker_del_cli():
+            ok_d = False
+            msg_api = None
+            err_d = None
+            try:
+                resp = api.delete(f"/clientes/{cid}", params={"permanente": True, "forzar": True}, timeout=10.0)
+                if resp.status_code == 200:
+                    ok_d = True
+                    try:
+                        msg_api = resp.json().get("message")
+                    except Exception:
+                        msg_api = None
+                else:
+                    try:
+                        err_d = resp.json().get("detail", resp.text)
+                    except Exception:
+                        err_d = resp.text
+            except Exception as e:
+                err_d = str(e)
+
+            def _done_del_cli():
+                ops_accion_lock["eliminando"] = False
+                _set_estado_carga("")
+                if ventana_cerrada[0]:
+                    return
+                if ok_d:
+                    messagebox.showinfo("Cliente Eliminado", msg_api or f"✅ Cliente '{nom}' eliminado en el servidor central.", parent=ventana)
+                    cargar_datos_servidor()
+                else:
+                    messagebox.showerror("Error", f"No se pudo eliminar en el servidor central:\n{err_d}", parent=ventana)
+
+            _ejecutar_en_ui(ventana, _done_del_cli)
+
+        threading.Thread(target=_worker_del_cli, daemon=True).start()
 
     # Reactivar cliente para crédito y ventas en el servidor central
     def reactivar_cliente_ui():
+        if ops_accion_lock["reactivando"]:
+            return
         cli = get_cliente_seleccionado()
         if not cli:
             messagebox.showwarning("Selección requerida", "Por favor selecciona un cliente de la lista para reactivar.", parent=ventana)
@@ -1346,20 +1725,38 @@ def iniciar_clientes(parent_pid="", parent=None):
 
         cid = cli["id"]
         nom = cli["nombre"]
+        ops_accion_lock["reactivando"] = True
+        _set_estado_carga("⏳ Reactivando cliente...")
 
-        try:
-            resp = api.put(f"/clientes/{cid}", json={"estado": "Activo", "permite_fiado": True})
-            if resp.status_code in (200, 201):
-                messagebox.showinfo("Cliente Reactivado", f"✅ Cliente '{nom}' reactivado exitosamente con crédito habilitado.", parent=ventana)
-                cargar_datos_servidor()
-            else:
-                try:
-                    det = resp.json().get("detail", resp.text)
-                except Exception:
-                    det = resp.text
-                messagebox.showerror("Error", f"No se pudo reactivar al cliente:\n{det}", parent=ventana)
-        except Exception as e_api:
-            messagebox.showerror("Error de Red", f"No se pudo conectar con el servidor central:\n{e_api}", parent=ventana)
+        def _worker_react_cli():
+            ok_r = False
+            err_r = None
+            try:
+                resp = api.put(f"/clientes/{cid}", json={"estado": "Activo", "permite_fiado": True}, timeout=10.0)
+                if resp.status_code in (200, 201):
+                    ok_r = True
+                else:
+                    try:
+                        err_r = resp.json().get("detail", resp.text)
+                    except Exception:
+                        err_r = resp.text
+            except Exception as e_api:
+                err_r = str(e_api)
+
+            def _done_react_cli():
+                ops_accion_lock["reactivando"] = False
+                _set_estado_carga("")
+                if ventana_cerrada[0]:
+                    return
+                if ok_r:
+                    messagebox.showinfo("Cliente Reactivado", f"✅ Cliente '{nom}' reactivado exitosamente con crédito habilitado.", parent=ventana)
+                    cargar_datos_servidor()
+                else:
+                    messagebox.showerror("Error", f"No se pudo reactivar al cliente:\n{err_r}", parent=ventana)
+
+            _ejecutar_en_ui(ventana, _done_react_cli)
+
+        threading.Thread(target=_worker_react_cli, daemon=True).start()
 
     # Doble clic en tabla principal abre el detalle
     def on_doble_clic(event):
@@ -1378,27 +1775,30 @@ def iniciar_clientes(parent_pid="", parent=None):
     btn_actions = tk.Frame(bottom_bar, bg=t["bg_app"])
     btn_actions.pack(side="left")
 
+    lbl_estado_carga = tk.Label(bottom_bar, text="", font=("Segoe UI", 9, "bold"), bg=t["bg_app"], fg=t["text_muted"])
+    lbl_estado_carga.pack(side="right", padx=6)
+
     def on_nuevo_clic():
         abrir_modal_cliente()
 
     def on_editar_clic():
         cli = get_cliente_seleccionado()
         if not cli:
-            messagebox.showwarning("Selección requerida", "Selecciona un cliente para editar.")
+            messagebox.showwarning("Selección requerida", "Selecciona un cliente para editar.", parent=ventana)
             return
         abrir_modal_cliente(cli)
 
     def on_detalle_clic():
         cli = get_cliente_seleccionado()
         if not cli:
-            messagebox.showwarning("Selección requerida", "Selecciona un cliente para ver su detalle.")
+            messagebox.showwarning("Selección requerida", "Selecciona un cliente para ver su detalle.", parent=ventana)
             return
         abrir_modal_ver_detalle(cli["id"])
 
     def on_abonar_directo():
         cli = get_cliente_seleccionado()
         if not cli:
-            messagebox.showwarning("Selección requerida", "Selecciona un cliente para gestionar su deuda.")
+            messagebox.showwarning("Selección requerida", "Selecciona un cliente para gestionar su deuda.", parent=ventana)
             return
         abrir_modal_abonar(cli["id"], on_abono_hecho=lambda: cargar_datos_servidor())
 

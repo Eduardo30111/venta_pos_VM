@@ -734,7 +734,7 @@ def iniciar_gastos(parent_pid="", parent=None):
                 modal.destroy()
                 recargar_todo()
                 origen_txt = f"\nFondo: {origen_elegido}" if origen_elegido else "\n(Obligación pendiente — sin salida de fondos)"
-                messagebox.showinfo("Éxito", f"Gasto registrado exitosamente:\n\n{conc} - ${monto:,.0f} ({est}){origen_txt}")
+                messagebox.showinfo("Éxito", f"Gasto registrado exitosamente:\n\n{conc} - ${monto:,.0f} ({est}){origen_txt}", parent=ventana)
             else:
                 det_err = _ULTIMO_ERROR_GASTO or "No se pudo registrar el gasto en la base de datos."
                 messagebox.showerror("No se pudo registrar el gasto", det_err, parent=modal)
@@ -756,7 +756,7 @@ def iniciar_gastos(parent_pid="", parent=None):
     def pagar_gasto_seleccionado():
         item = tree_gastos.focus()
         if not item:
-            messagebox.showwarning("Selección Requerida", "Por favor selecciona un gasto para liquidar/pagar.")
+            messagebox.showwarning("Selección Requerida", "Por favor selecciona un gasto para liquidar/pagar.", parent=ventana)
             return
         g_info = mapa_gastos_ui.get(item)
         g_id = tree_gastos.item(item)["values"][0]
@@ -772,15 +772,15 @@ def iniciar_gastos(parent_pid="", parent=None):
             row = cur.fetchone()
             conn.close()
             if not row:
-                messagebox.showerror("Error", f"No se encontró el detalle del gasto #{g_id}.")
+                messagebox.showerror("Error", f"No se encontró el detalle del gasto #{g_id}.", parent=ventana)
                 return
             concepto, valor, estado_act, met_act = row[0], float(row[1]), row[2], row[3]
 
         if estado_act == "Pagado":
-            messagebox.showinfo("Ya Pagado", f"El gasto #{g_id} ya fue pagado previamente.")
+            messagebox.showinfo("Ya Pagado", f"El gasto #{g_id} ya fue pagado previamente.", parent=ventana)
             return
         if estado_act == "Anulado":
-            messagebox.showwarning("Gasto Anulado", f"El gasto #{g_id} está anulado.")
+            messagebox.showwarning("Gasto Anulado", f"El gasto #{g_id} está anulado.", parent=ventana)
             return
 
         # Selector obligatorio de origen del dinero (Caja física / Fondo de ganancias operativas / Banco)
@@ -818,14 +818,14 @@ def iniciar_gastos(parent_pid="", parent=None):
                 f"• Medio: {res.get('metodo_pago', sel_f['metodo_pago'])}\n"
                 f"• Monto: ${float(res.get('monto', valor)):,.0f} COP"
             )
-            messagebox.showinfo("Gasto Liquidado", msg)
+            messagebox.showinfo("Gasto Liquidado", msg, parent=ventana)
         except Exception as e:
-            messagebox.showerror("Error liquidando gasto", str(e))
+            messagebox.showerror("Error liquidando gasto", str(e), parent=ventana)
 
     def anular_gasto():
         item = tree_gastos.focus()
         if not item:
-            messagebox.showwarning("Selección", "Por favor selecciona un gasto para anular.")
+            messagebox.showwarning("Selección", "Por favor selecciona un gasto para anular.", parent=ventana)
             return
         g_info = mapa_gastos_ui.get(item) or {}
         if str(g_info.get("tipo") or "") in ("Liquidacion_Nomina", "Proveedor", "Pago_Proveedor"):

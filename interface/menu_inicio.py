@@ -109,36 +109,36 @@ try:
     from reportes_menu import iniciar_reportes
 except ImportError as e:
     print(f"Warning: reportes_menu module not found: {e}")
-    def iniciar_reportes():
-        messagebox.showwarning("Módulo no disponible", "El módulo de reportes no está disponible.")
+    def iniciar_reportes(parent=None, **_kwargs):
+        messagebox.showwarning("Módulo no disponible", "El módulo de reportes no está disponible.", parent=parent)
 
 try:
     from clientes_menu import iniciar_clientes
 except ImportError as e:
     print(f"Warning: clientes_menu module not found: {e}")
-    def iniciar_clientes():
-        messagebox.showwarning("Módulo no disponible", "El módulo de clientes no está disponible.")
+    def iniciar_clientes(parent=None, **_kwargs):
+        messagebox.showwarning("Módulo no disponible", "El módulo de clientes no está disponible.", parent=parent)
 
 try:
     from configuracion_menu import iniciar_configuracion
 except ImportError as e:
     print(f"Warning: configuracion_menu module not found: {e}")
-    def iniciar_configuracion():
-        messagebox.showwarning("Módulo no disponible", "El módulo de configuración no está disponible.")
+    def iniciar_configuracion(parent=None, **_kwargs):
+        messagebox.showwarning("Módulo no disponible", "El módulo de configuración no está disponible.", parent=parent)
 
 try:
     from usuarios_menu import iniciar_usuarios
 except ImportError as e:
     print(f"Warning: usuarios_menu module not found: {e}")
-    def iniciar_usuarios():
-        messagebox.showwarning("Módulo no disponible", "El módulo de usuarios no está disponible.")
+    def iniciar_usuarios(parent=None, **_kwargs):
+        messagebox.showwarning("Módulo no disponible", "El módulo de usuarios no está disponible.", parent=parent)
 
 try:
     from inventario_menu import iniciar_inventario
 except ImportError as e:
     print(f"Warning: inventario_menu module not found: {e}")
-    def iniciar_inventario():
-        messagebox.showwarning("Módulo no disponible", "El módulo de inventario no está disponible.")
+    def iniciar_inventario(parent=None, **_kwargs):
+        messagebox.showwarning("Módulo no disponible", "El módulo de inventario no está disponible.", parent=parent)
 
 try:
     from database_manager import inicializar_base_datos, conectar_db as _conectar_db
@@ -633,12 +633,12 @@ class VmPOSDashboard(tk.Toplevel):
 
     def _cerrar_sesion(self):
         """Cierra la sesión actual y vuelve a la pantalla de login in-process de forma segura."""
-        if messagebox.askyesno("Cerrar Sesión", "¿Deseas cerrar la sesión activa y volver al inicio de sesión?"):
+        if messagebox.askyesno("Cerrar Sesión", "¿Deseas cerrar la sesión activa y volver al inicio de sesión?", parent=self):
             session_mgr.cerrar_sesion(root_window=self, lanzar_login=True, login_window=getattr(self, "login_window", None))
 
     def _salir_sistema(self):
         """Sale completamente del sistema VmPOS tras confirmación del usuario."""
-        if messagebox.askyesno("Salir de VmPOS", "¿Estás seguro que deseas salir completamente del sistema?"):
+        if messagebox.askyesno("Salir de VmPOS", "¿Estás seguro que deseas salir completamente del sistema?", parent=self):
             try:
                 if hasattr(business_mgr, "_listeners") and self.refrescar_identidad_negocio in business_mgr._listeners:
                     business_mgr._listeners.remove(self.refrescar_identidad_negocio)

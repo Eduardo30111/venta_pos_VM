@@ -82,6 +82,8 @@ async def list_clientes(
     query = query.order_by(Cliente.nombre.asc())
     result = await db.execute(query)
     clientes = result.scalars().all()
+    if not clientes:
+        return []
 
     f_inicio, f_fin = parse_date_range(fecha_filtro, fecha_desde, fecha_hasta)
     f_ini_s = f_inicio.isoformat() if f_inicio else None
@@ -90,58 +92,73 @@ async def list_clientes(
     venta_fecha_col = func.coalesce(Venta.fecha, func.date(Venta.created_at))
     cxc_fecha_col = func.coalesce(CuentaPorCobrar.fecha, func.date(CuentaPorCobrar.created_at))
 
-    items = []
-    for c in clientes:
-        q_ventas = select(func.sum(Venta.total)).where(
-            Venta.cliente_id == c.id,
-            Venta.estado != "Anulada",
+    cliente_ids = [c.id for c in clientes]
+    compras_map: Dict[int, float] = {}
+    fiado_map: Dict[int, float] = {}
+    deuda_map: Dict[int, float] = {}
+    abonado_map: Dict[int, float] = {}
+    operario_map: Dict[int, str] = {}
+
+    for chunk_i in range(0, len(cliente_ids), 400):
+        chunk = cliente_ids[chunk_i : chunk_i + 400]
+
+        q_ventas = (
+            select(Venta.cliente_id, func.sum(Venta.total))
+            .where(Venta.cliente_id.in_(chunk), Venta.estado != "Anulada")
         )
         if f_ini_s and f_fin_s:
             q_ventas = q_ventas.where(venta_fecha_col >= f_ini_s, venta_fecha_col <= f_fin_s)
-        res_v = await db.execute(q_ventas)
-        total_compras = float(res_v.scalar() or 0.0)
+        for cid, tot in (await db.execute(q_ventas.group_by(Venta.cliente_id))).all():
+            compras_map[cid] = float(tot or 0.0)
 
-        q_fiado = select(func.sum(CuentaPorCobrar.monto_original)).where(
-            CuentaPorCobrar.cliente_id == c.id,
-            CuentaPorCobrar.estado != "Anulada",
+        q_fiado = (
+            select(CuentaPorCobrar.cliente_id, func.sum(CuentaPorCobrar.monto_original))
+            .where(CuentaPorCobrar.cliente_id.in_(chunk), CuentaPorCobrar.estado != "Anulada")
         )
         if f_ini_s and f_fin_s:
             q_fiado = q_fiado.where(cxc_fecha_col >= f_ini_s, cxc_fecha_col <= f_fin_s)
-        res_f = await db.execute(q_fiado)
-        total_fiado = float(res_f.scalar() or 0.0)
+        for cid, tot in (await db.execute(q_fiado.group_by(CuentaPorCobrar.cliente_id))).all():
+            fiado_map[cid] = float(tot or 0.0)
 
-        res_d = await db.execute(
-            select(func.sum(CuentaPorCobrar.saldo_pendiente)).where(
-                CuentaPorCobrar.cliente_id == c.id,
-                CuentaPorCobrar.estado == "Pendiente",
-            )
+        q_deuda = (
+            select(CuentaPorCobrar.cliente_id, func.sum(CuentaPorCobrar.saldo_pendiente))
+            .where(CuentaPorCobrar.cliente_id.in_(chunk), CuentaPorCobrar.estado == "Pendiente")
+            .group_by(CuentaPorCobrar.cliente_id)
         )
-        deuda_total = round(float(res_d.scalar() or 0.0), 2)
+        for cid, tot in (await db.execute(q_deuda)).all():
+            deuda_map[cid] = round(float(tot or 0.0), 2)
 
-        res_ab = await db.execute(
-            select(func.sum(Abono.monto))
+        q_abono = (
+            select(CuentaPorCobrar.cliente_id, func.sum(Abono.monto))
             .join(CuentaPorCobrar, Abono.cuenta_id == CuentaPorCobrar.id)
-            .where(CuentaPorCobrar.cliente_id == c.id)
+            .where(CuentaPorCobrar.cliente_id.in_(chunk))
+            .group_by(CuentaPorCobrar.cliente_id)
         )
-        total_abonado = round(float(res_ab.scalar() or 0.0), 2)
+        for cid, tot in (await db.execute(q_abono)).all():
+            abonado_map[cid] = round(float(tot or 0.0), 2)
 
-        q_op = (
-            select(Usuario.nombre, Usuario.rol)
-            .select_from(Venta)
-            .join(Usuario, Venta.usuario_id == Usuario.id)
-            .where(Venta.cliente_id == c.id, Venta.estado != "Anulada")
-            .order_by(Venta.id.desc())
-            .limit(1)
+        q_max_v = (
+            select(Venta.cliente_id.label("cid"), func.max(Venta.id).label("max_vid"))
+            .where(Venta.cliente_id.in_(chunk), Venta.estado != "Anulada")
         )
         if f_ini_s and f_fin_s:
-            q_op = q_op.where(venta_fecha_col >= f_ini_s, venta_fecha_col <= f_fin_s)
-        res_op = await db.execute(q_op)
-        row_op = res_op.first()
-        if row_op:
-            u_nom, u_rol = row_op
-            operario_venta = f"{u_nom} ({u_rol})" if u_rol else u_nom
-        else:
-            operario_venta = "—"
+            q_max_v = q_max_v.where(venta_fecha_col >= f_ini_s, venta_fecha_col <= f_fin_s)
+        subq_v = q_max_v.group_by(Venta.cliente_id).subquery()
+        q_op = (
+            select(Venta.cliente_id, Usuario.nombre, Usuario.rol)
+            .join(subq_v, Venta.id == subq_v.c.max_vid)
+            .join(Usuario, Venta.usuario_id == Usuario.id)
+        )
+        for cid, u_nom, u_rol in (await db.execute(q_op)).all():
+            operario_map[cid] = f"{u_nom} ({u_rol})" if u_rol else u_nom
+
+    items = []
+    for c in clientes:
+        total_compras = compras_map.get(c.id, 0.0)
+        total_fiado = fiado_map.get(c.id, 0.0)
+        deuda_total = deuda_map.get(c.id, 0.0)
+        total_abonado = abonado_map.get(c.id, 0.0)
+        operario_venta = operario_map.get(c.id, "—")
 
         if filtro_tipo == "compras" and total_compras <= 0:
             continue
@@ -194,57 +211,84 @@ async def resumen_fiados(
     query = query.order_by(Cliente.nombre.asc())
     res = await db.execute(query)
     clientes = res.scalars().all()
+    if not clientes:
+        return []
+
+    cliente_ids = [c.id for c in clientes]
+    fiado_map: Dict[int, float] = {}
+    deuda_map: Dict[int, float] = {}
+    abonado_map: Dict[int, float] = {}
+    ultimo_abono_map: Dict[int, Any] = {}
+    operario_map: Dict[int, str] = {}
+
+    for chunk_i in range(0, len(cliente_ids), 400):
+        chunk = cliente_ids[chunk_i : chunk_i + 400]
+
+        for cid, tot in (
+            await db.execute(
+                select(CuentaPorCobrar.cliente_id, func.sum(CuentaPorCobrar.monto_original))
+                .where(CuentaPorCobrar.cliente_id.in_(chunk), CuentaPorCobrar.estado != "Anulada")
+                .group_by(CuentaPorCobrar.cliente_id)
+            )
+        ).all():
+            fiado_map[cid] = round(float(tot or 0.0), 2)
+
+        for cid, tot in (
+            await db.execute(
+                select(CuentaPorCobrar.cliente_id, func.sum(CuentaPorCobrar.saldo_pendiente))
+                .where(CuentaPorCobrar.cliente_id.in_(chunk), CuentaPorCobrar.estado == "Pendiente")
+                .group_by(CuentaPorCobrar.cliente_id)
+            )
+        ).all():
+            deuda_map[cid] = round(float(tot or 0.0), 2)
+
+        for cid, tot in (
+            await db.execute(
+                select(CuentaPorCobrar.cliente_id, func.sum(Abono.monto))
+                .join(CuentaPorCobrar, Abono.cuenta_id == CuentaPorCobrar.id)
+                .where(CuentaPorCobrar.cliente_id.in_(chunk))
+                .group_by(CuentaPorCobrar.cliente_id)
+            )
+        ).all():
+            abonado_map[cid] = round(float(tot or 0.0), 2)
+
+        subq_ult = (
+            select(CuentaPorCobrar.cliente_id.label("cid"), func.max(Abono.id).label("max_aid"))
+            .join(CuentaPorCobrar, Abono.cuenta_id == CuentaPorCobrar.id)
+            .where(CuentaPorCobrar.cliente_id.in_(chunk))
+            .group_by(CuentaPorCobrar.cliente_id)
+            .subquery()
+        )
+        for cid, created_at_val in (
+            await db.execute(
+                select(subq_ult.c.cid, Abono.created_at).join(Abono, Abono.id == subq_ult.c.max_aid)
+            )
+        ).all():
+            ultimo_abono_map[cid] = created_at_val
+
+        subq_op = (
+            select(CuentaPorCobrar.cliente_id.label("cid"), func.max(CuentaPorCobrar.id).label("max_cid"))
+            .where(CuentaPorCobrar.cliente_id.in_(chunk), CuentaPorCobrar.estado != "Anulada")
+            .group_by(CuentaPorCobrar.cliente_id)
+            .subquery()
+        )
+        for cid, unom, urol in (
+            await db.execute(
+                select(CuentaPorCobrar.cliente_id, Usuario.nombre, Usuario.rol)
+                .join(subq_op, CuentaPorCobrar.id == subq_op.c.max_cid)
+                .join(Venta, CuentaPorCobrar.venta_id == Venta.id)
+                .join(Usuario, Venta.usuario_id == Usuario.id)
+            )
+        ).all():
+            operario_map[cid] = f"{unom} ({urol})" if urol else unom
 
     lista_fiados = []
     for c in clientes:
-        res_f = await db.execute(
-            select(func.sum(CuentaPorCobrar.monto_original)).where(
-                CuentaPorCobrar.cliente_id == c.id,
-                CuentaPorCobrar.estado != "Anulada",
-            )
-        )
-        total_fiado = round(float(res_f.scalar() or 0.0), 2)
-
-        res_d = await db.execute(
-            select(func.sum(CuentaPorCobrar.saldo_pendiente)).where(
-                CuentaPorCobrar.cliente_id == c.id,
-                CuentaPorCobrar.estado == "Pendiente",
-            )
-        )
-        deuda_actual = round(float(res_d.scalar() or 0.0), 2)
-
-        res_ab = await db.execute(
-            select(func.sum(Abono.monto))
-            .join(CuentaPorCobrar, Abono.cuenta_id == CuentaPorCobrar.id)
-            .where(CuentaPorCobrar.cliente_id == c.id)
-        )
-        total_abonado = round(float(res_ab.scalar() or 0.0), 2)
-
-        res_ult = await db.execute(
-            select(Abono.created_at)
-            .join(CuentaPorCobrar, Abono.cuenta_id == CuentaPorCobrar.id)
-            .where(CuentaPorCobrar.cliente_id == c.id)
-            .order_by(Abono.id.desc())
-            .limit(1)
-        )
-        ultimo_abono = res_ult.scalar()
-
-        q_op_f = (
-            select(Usuario.nombre, Usuario.rol)
-            .select_from(CuentaPorCobrar)
-            .join(Venta, CuentaPorCobrar.venta_id == Venta.id)
-            .join(Usuario, Venta.usuario_id == Usuario.id)
-            .where(CuentaPorCobrar.cliente_id == c.id, CuentaPorCobrar.estado != "Anulada")
-            .order_by(CuentaPorCobrar.id.desc())
-            .limit(1)
-        )
-        res_opf = await db.execute(q_op_f)
-        row_opf = res_opf.first()
-        if row_opf:
-            unom, urol = row_opf
-            operario_fiado = f"{unom} ({urol})" if urol else unom
-        else:
-            operario_fiado = "—"
+        total_fiado = fiado_map.get(c.id, 0.0)
+        deuda_actual = deuda_map.get(c.id, 0.0)
+        total_abonado = abonado_map.get(c.id, 0.0)
+        ultimo_abono = ultimo_abono_map.get(c.id)
+        operario_fiado = operario_map.get(c.id, "—")
 
         if total_fiado > 0 or deuda_actual > 0 or c.permite_fiado:
             estado_desc = "PENDIENTE" if deuda_actual > 0 else ("PAGADO" if total_abonado > 0 else "AL DÍA")

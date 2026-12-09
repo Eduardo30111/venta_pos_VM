@@ -1599,7 +1599,7 @@ class ContabilidadApp:
 
     def _ejecutar_cierre_caja(self):
         if not getattr(self, "sesion_activa_id", None):
-            messagebox.showwarning("Sin Sesión", "No hay ninguna sesión de caja abierta para cerrar.")
+            messagebox.showwarning("Sin Sesión", "No hay ninguna sesión de caja abierta para cerrar.", parent=self.root)
             return
 
         real_ef = float(self.entry_efectivo_contado.get_value())
@@ -1612,7 +1612,7 @@ class ContabilidadApp:
         msg += f"• Bancos Verificado: ${verif_bc:,.0f} (Diferencia: ${dif_bc:,.0f})\n\n"
         msg += "Esta acción finalizará el turno y guardará el registro inmutable."
 
-        if messagebox.askyesno("Confirmar Cierre de Caja", msg):
+        if messagebox.askyesno("Confirmar Cierre de Caja", msg, parent=self.root):
             try:
                 obs = self.entry_cierre_obs.get().strip() or f"Cierre contable. Dif Efectivo: ${dif_ef:,.0f}, Dif Bancos: ${dif_bc:,.0f}"
                 res = cerrar_sesion_caja(
@@ -1623,10 +1623,10 @@ class ContabilidadApp:
                     monto_transferencias_verificado=verif_bc
                 )
 
-                messagebox.showinfo("Cierre Exitoso", f"Sesión #{self.sesion_activa_id} cerrada con éxito.\n\nEfectivo contado: ${real_ef:,.0f}\nDiferencia: ${dif_ef:,.0f}")
+                messagebox.showinfo("Cierre Exitoso", f"Sesión #{self.sesion_activa_id} cerrada con éxito.\n\nEfectivo contado: ${real_ef:,.0f}\nDiferencia: ${dif_ef:,.0f}", parent=self.root)
                 self.actualizar_todo()
             except Exception as e:
-                messagebox.showerror("Error", f"Error al ejecutar el cierre: {e}")
+                messagebox.showerror("Error", f"Error al ejecutar el cierre: {e}", parent=self.root)
 
     # --------------------------------------------------------------------------
     # ACTUALIZACIÓN INTEGRAL DE DATOS

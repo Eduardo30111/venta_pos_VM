@@ -39,12 +39,18 @@ class APIClient:
         self._lock = threading.RLock()
         self.recargar_configuracion_red()
 
+    def _construir_timeout(self, req_timeout=None):
+        val = float(self.timeout if req_timeout is None else req_timeout)
+        if not HTTPX_DISPONIBLE:
+            return val
+        return httpx.Timeout(connect=min(3.0, val), read=val, write=val, pool=3.0)
+
     def _init_client(self):
         if HTTPX_DISPONIBLE:
             with self._lock:
                 try:
                     old_client = self._client
-                    self._client = httpx.Client(timeout=self.timeout)
+                    self._client = httpx.Client(timeout=self._construir_timeout())
                     if old_client is not None:
                         try:
                             old_client.close()
@@ -57,7 +63,7 @@ class APIClient:
         with self._lock:
             if self._client is None and HTTPX_DISPONIBLE:
                 try:
-                    self._client = httpx.Client(timeout=self.timeout)
+                    self._client = httpx.Client(timeout=self._construir_timeout())
                 except Exception:
                     return None
             return self._client
@@ -235,7 +241,7 @@ class APIClient:
     def _ejecutar_request(self, method: str, endpoint: str, params=None, data=None, json_body=None, timeout=None):
         if not self._asegurar_disponibilidad():
             return DummyResponse(503, {"detail": "Servidor central no disponible"}, is_network_error=True, error_type="unavailable")
-        req_timeout = timeout if timeout is not None else self.timeout
+        req_timeout = self._construir_timeout(timeout)
 
         try:
             client = self._get_http_client() or httpx.Client(timeout=req_timeout)

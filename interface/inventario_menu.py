@@ -1399,7 +1399,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
     def alternar_tema():
         theme_mgr.alternar_tema()
         ventana.destroy()
-        iniciar_inventario(usuario_actual, parent_pid=parent_pid)
+        iniciar_inventario(usuario_actual, parent_pid=parent_pid, parent=parent)
 
     btn_tema_txt = "☀️ Modo Claro" if theme_mgr.es_oscuro() else "🌙 Modo Oscuro"
     crear_boton(h_right, btn_tema_txt, alternar_tema, tipo="secondary", tam_fuente=8, padx=8, pady=2).pack(anchor="e", pady=(0, 4))

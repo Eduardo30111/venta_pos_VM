@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import traceback
 import uuid
 from datetime import datetime
@@ -771,6 +772,65 @@ def _display_disponible(parent=None) -> bool:
 _DIALOGOS_ACTIVOS = {}
 
 
+def _es_ventana_visible(w) -> bool:
+    """Retorna True si el widget pertenece a una ventana Tk/Toplevel existente y no oculta/minimizada."""
+    if w is None or tk is None:
+        return False
+    try:
+        if not bool(w.winfo_exists()):
+            return False
+        top = w.winfo_toplevel()
+        if not bool(top.winfo_exists()):
+            return False
+        est = str(top.state() or "").lower()
+        return est not in ("withdrawn", "iconic")
+    except Exception:
+        return False
+
+
+def _buscar_ventana_visible_activa():
+    """
+    Busca una ventana visible en pantalla para usarla como padre seguro de notificaciones.
+    Nunca devuelve una ventana oculta (withdrawn) ni minimizada (iconic).
+    """
+    if tk is None:
+        return None
+    root = getattr(tk, "_default_root", None)
+    if root is None:
+        return None
+    try:
+        if not root.winfo_exists():
+            return None
+    except Exception:
+        return None
+
+    activos_set = set(_DIALOGOS_ACTIVOS.values())
+
+    # 1. Ventana enfocada actualmente si está visible y no es un diálogo de notificación
+    for getter_name in ("focus_displayof", "focus_get"):
+        try:
+            foc = getattr(root, getter_name)()
+            if foc is not None and foc.winfo_exists():
+                top = foc.winfo_toplevel()
+                if top not in activos_set and _es_ventana_visible(top):
+                    return top
+        except Exception:
+            pass
+
+    # 2. Toplevels hijos visibles (orden inverso: el más reciente/superior primero)
+    try:
+        for ch in reversed(root.winfo_children()):
+            if isinstance(ch, tk.Toplevel) and ch not in activos_set and _es_ventana_visible(ch):
+                return ch
+    except Exception:
+        pass
+
+    # 3. Root principal solo si está visible (nunca si tiene withdraw())
+    if _es_ventana_visible(root):
+        return root
+    return None
+
+
 def hay_dialogo_activo(firma) -> bool:
     """Indica si ya existe una ventana emergente viva con la misma firma."""
     w = _DIALOGOS_ACTIVOS.get(firma)
@@ -820,17 +880,23 @@ class DialogoNotificacion:
         self.win = None
 
     def _resolver_padre_tk(self):
-        if self.parent is not None:
+        if _es_ventana_visible(self.parent):
             try:
-                if self.parent.winfo_exists():
-                    return self.parent
+                return self.parent.winfo_toplevel()
             except Exception:
                 pass
-        if tk is not None:
-            return getattr(tk, "_default_root", None)
-        return None
+        return _buscar_ventana_visible_activa()
 
     def mostrar(self):
+        if threading.current_thread() is not threading.main_thread():
+            registrar_evento_tecnico(
+                modulo="notificaciones",
+                operacion="mostrar",
+                mensaje=f"Diálogo '{self.titulo}' invocado fuera del hilo principal: {self.mensaje}",
+                nivel="WARNING",
+            )
+            return self.boton_defecto
+
         firma = (self.tipo, self.titulo, self.mensaje)
         win_existente = _DIALOGOS_ACTIVOS.get(firma)
         if win_existente is not None:
@@ -856,8 +922,9 @@ class DialogoNotificacion:
         accent_color = t.get(token_key, fallback_color)
         badge_bg = bg_badge_dark if es_oscuro else bg_badge_light
 
-        if padre is not None:
-            win = tk.Toplevel(padre)
+        master_tk = padre if padre is not None else getattr(tk, "_default_root", None)
+        if master_tk is not None:
+            win = tk.Toplevel(master_tk)
         else:
             win = tk.Toplevel()
         self.win = win
@@ -871,9 +938,14 @@ class DialogoNotificacion:
         except Exception:
             pass
 
-        if padre is not None:
+        if padre is not None and _es_ventana_visible(padre):
             try:
                 win.transient(padre)
+            except Exception:
+                pass
+        else:
+            try:
+                win.attributes("-topmost", True)
             except Exception:
                 pass
 
@@ -1024,18 +1096,40 @@ class DialogoNotificacion:
         win.bind("<Escape>", lambda e: _elegir(self.botones[0][0]))
         win.bind("<Return>", lambda e: _elegir(self.boton_defecto))
 
+        prev_grab = None
+        try:
+            prev_grab = win.grab_current()
+        except Exception:
+            prev_grab = None
+
         self._posicionar_y_mostrar(win, padre)
         try:
-            win.grab_set()
+            if win.winfo_exists():
+                win.deiconify()
+                win.lift()
+                win.focus_force()
+                win.grab_set()
         except Exception:
             pass
         try:
-            win.wait_window()
+            if win.winfo_exists():
+                win.wait_window()
         except Exception:
             pass
         finally:
+            try:
+                if win.winfo_exists():
+                    win.grab_release()
+            except Exception:
+                pass
             if _DIALOGOS_ACTIVOS.get(firma) is win:
                 _DIALOGOS_ACTIVOS.pop(firma, None)
+            if prev_grab is not None and prev_grab is not win and _es_ventana_visible(prev_grab):
+                try:
+                    prev_grab.grab_set()
+                    prev_grab.lift()
+                except Exception:
+                    pass
         return self.resultado
 
     @staticmethod

@@ -2152,7 +2152,7 @@ def iniciar_nomina(parent_pid="", parent=None):
     def revertir_pago_seleccionado():
         sel = tree_hist_prov.selection()
         if not sel:
-            messagebox.showwarning("Atención", "Seleccione una liquidación de la tabla de historial para revertir.")
+            messagebox.showwarning("Atención", "Seleccione una liquidación de la tabla de historial para revertir.", parent=ventana)
             return
 
         vals = tree_hist_prov.item(sel[0], "values")
@@ -2162,7 +2162,7 @@ def iniciar_nomina(parent_pid="", parent=None):
         estado = vals[9]
 
         if "Anulado" in estado or "Revertida" in estado:
-            messagebox.showwarning("Operación no válida", f"El recibo {recibo} ya se encuentra anulado o revertido.")
+            messagebox.showwarning("Operación no válida", f"El recibo {recibo} ya se encuentra anulado o revertido.", parent=ventana)
             return
 
         # Extraer ID de liquidación
@@ -2173,23 +2173,24 @@ def iniciar_nomina(parent_pid="", parent=None):
             liq_id = None
 
         if not liq_id:
-            messagebox.showerror("Error", "No se pudo identificar el identificador del recibo.")
+            messagebox.showerror("Error", "No se pudo identificar el identificador del recibo.", parent=ventana)
             return
 
         if not messagebox.askyesno(
             "Confirmar Reversión",
             f"¿Desea revertir y anular la liquidación {recibo} de '{prov_nom}' por {monto_str}?\n\n"
-            f"Esto reabrirá las cuentas por pagar asociadas y revertirá los movimientos contables."
+            f"Esto reabrirá las cuentas por pagar asociadas y revertirá los movimientos contables.",
+            parent=ventana
         ):
             return
 
         res = revertir_liquidacion_proveedor_db(liq_id, usuario_nombre="Administrador")
         if res.get("exito"):
-            messagebox.showinfo("✅ Liquidación Revertida", f"La liquidación {recibo} fue revertida con éxito.")
+            messagebox.showinfo("✅ Liquidación Revertida", f"La liquidación {recibo} fue revertida con éxito.", parent=ventana)
             cargar_proveedores()
             actualizar_combo_meses_prov()
         else:
-            messagebox.showerror("Error", f"No se pudo revertir la liquidación: {res.get('mensaje')}")
+            messagebox.showerror("Error", f"No se pudo revertir la liquidación: {res.get('mensaje')}", parent=ventana)
 
     def abrir_dialogo_editar_fecha_liquidacion():
         sel = tree_hist_prov.selection()
