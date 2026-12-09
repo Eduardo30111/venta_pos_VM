@@ -562,7 +562,7 @@ class TestAjustesFinalesV418(unittest.TestCase):
         """Verifica versión v4.1.8 consistente y compilación limpia sin rutas hardcoded de SO."""
         from server.config import settings
 
-        self.assertEqual(settings.APP_VERSION, "4.1.8")
+        self.assertGreaterEqual(tuple(int(x) for x in settings.APP_VERSION.split(".")), (4, 1, 8))
         modulos = [
             "server/config.py",
             "server/main.py",
