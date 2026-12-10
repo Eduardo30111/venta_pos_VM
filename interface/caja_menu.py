@@ -594,10 +594,15 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
             canvas.bind("<Configure>", _on_canvas_cfg)
 
             def _on_map(event=None):
-                interior.update_idletasks()
-                bbox = canvas.bbox("all")
-                if bbox:
-                    canvas.configure(scrollregion=bbox)
+                try:
+                    if not (canvas.winfo_exists() and interior.winfo_exists()):
+                        return
+                    interior.update_idletasks()
+                    bbox = canvas.bbox("all")
+                    if bbox:
+                        canvas.configure(scrollregion=bbox)
+                except Exception:
+                    pass
 
             canvas.bind("<Map>", _on_map)
             interior.bind("<Map>", _on_map)
@@ -628,11 +633,11 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                 lbl_img = None
                 if self.pil_activa and fpath and os.path.exists(fpath):
                     try:
-                        im = self.Image.open(fpath)
-                        target_size = (54, 28) if not es_moneda else (28, 28)
-                        resample_filter = getattr(self.Image, "Resampling", self.Image).LANCZOS if hasattr(self.Image, "Resampling") else getattr(self.Image, "ANTIALIAS", 1)
-                        im.thumbnail(target_size, resample_filter)
-                        im_tk = self.ImageTk.PhotoImage(im, master=self.master_dialog)
+                        with self.Image.open(fpath) as im:
+                            target_size = (54, 28) if not es_moneda else (28, 28)
+                            resample_filter = getattr(self.Image, "Resampling", self.Image).LANCZOS if hasattr(self.Image, "Resampling") else getattr(self.Image, "ANTIALIAS", 1)
+                            im.thumbnail(target_size, resample_filter)
+                            im_tk = self.ImageTk.PhotoImage(im.copy(), master=self.master_dialog)
                         self.img_cache.append(im_tk)
                         lbl_img = tk.Label(row_f, image=im_tk, bg=self.t["bg_surface"], cursor="hand2")
                         lbl_img.pack(side="left", padx=(2, 8))
@@ -718,7 +723,7 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                     _bind_wheel_recursively(child)
             _bind_wheel_recursively(interior)
 
-            parent_tab.after(50, lambda: canvas.configure(scrollregion=canvas.bbox("all")))
+            parent_tab.after(50, _on_map)
 
         def _on_tab_change(self, event=None):
             if self.master_dialog and self.master_dialog.winfo_exists():
@@ -1569,6 +1574,7 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
         tk.Label(bot_f, text=f"Total de turnos cerrados consultados: {len(cierres)}", font=("Segoe UI", 9), bg=t_h["bg_surface"], fg=t_h["text_muted"]).pack(side="left")
 
     _last_focusin = [0.0]
+    _timer_focus_caja = [None]
 
     def _on_focusin(event):
         try:
@@ -1577,9 +1583,40 @@ def iniciar_control_caja(usuario_actual="Administrador", rol_actual="Administrad
                 now = time.time()
                 if now - _last_focusin[0] > 2.5:
                     _last_focusin[0] = now
-                    ventana.after(100, refrescar_vista)
+                    if _timer_focus_caja[0]:
+                        try:
+                            ventana.after_cancel(_timer_focus_caja[0])
+                        except Exception:
+                            pass
+                    _timer_focus_caja[0] = ventana.after(
+                        100, lambda: refrescar_vista() if ventana.winfo_exists() else None
+                    )
         except Exception:
             pass
+
+    def _limpiar_recursos_caja():
+        if _timer_focus_caja[0]:
+            try:
+                if ventana.winfo_exists():
+                    ventana.after_cancel(_timer_focus_caja[0])
+            except Exception:
+                pass
+            _timer_focus_caja[0] = None
+        try:
+            session_mgr.cancelar_timers(ventana)
+        except Exception:
+            pass
+
+    def _cerrar_caja():
+        _limpiar_recursos_caja()
+        try:
+            if ventana.winfo_exists():
+                ventana.destroy()
+        except Exception:
+            pass
+
+    ventana.protocol("WM_DELETE_WINDOW", _cerrar_caja)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_caja() if getattr(e, "widget", None) is ventana else None, add="+")
 
     try:
         ventana.bind("<FocusIn>", _on_focusin, add="+")

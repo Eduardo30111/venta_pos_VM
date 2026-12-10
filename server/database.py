@@ -34,8 +34,12 @@ def _migrar_archivo_sqlite_directo(db_url: str):
         if not db_path or not os.path.exists(db_path):
             return
         import sqlite3
-        conn = sqlite3.connect(db_path, timeout=12)
+        conn = sqlite3.connect(db_path, timeout=15)
         cur = conn.cursor()
+        try:
+            cur.execute("PRAGMA busy_timeout=15000;")
+        except Exception:
+            pass
 
         def _safe_alter_column_direct(c, sql: str, desc: str = ""):
             try:
@@ -789,9 +793,9 @@ def _crear_engine(db_url: str):
         def _set_sqlite_pragma(dbapi_connection, connection_record):
             cursor = dbapi_connection.cursor()
             try:
+                cursor.execute("PRAGMA busy_timeout=30000;")
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("PRAGMA busy_timeout=30000;")
             finally:
                 cursor.close()
 

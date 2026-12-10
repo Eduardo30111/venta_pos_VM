@@ -92,12 +92,15 @@ async def _sincronizar_usuarios_locales():
         from .models.usuario import Usuario
         from .middleware.auth import hash_password
 
-        conn = sqlite3.connect(DB_USUARIOS_PATH, timeout=5)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM usuarios")
-        filas = cur.fetchall()
-        conn.close()
+        conn = sqlite3.connect(DB_USUARIOS_PATH, timeout=15)
+        try:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("PRAGMA busy_timeout=15000;")
+            cur.execute("SELECT * FROM usuarios")
+            filas = cur.fetchall()
+        finally:
+            conn.close()
 
         for r in filas:
             d = dict(r)
@@ -739,7 +742,7 @@ async def pagina_descargas():
     </head>
     <body>
         <div class="card">
-            <h1>🚀 Descargas VmPOS (v4.1.11)</h1>
+            <h1>🚀 Descargas VmPOS (v4.1.12)</h1>
             <p>Selecciona tu sistema operativo para descargar el instalador directo.</p>
             <a class="btn" href="/descargar/windows">🪟 Descargar Instalador Windows (.exe) <span class="badge">Oficial</span></a>
             <a class="btn btn-sec" href="/descargar/windows-portable">📦 Descargar Windows Portátil (.zip) <span class="badge">Portable</span></a>
@@ -754,7 +757,7 @@ async def pagina_descargas():
 @app.get("/descargar/windows")
 async def descargar_windows():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for f_nom in ("VmPOS_Setup_v4.1.11.exe", "VmPOS_Setup_v4.1.10.exe", "VmPOS_Setup_v4.1.9.exe", "VmPOS_Setup_v4.1.8.exe", "VmPOS_Setup_v4.1.7.exe", "VmPOS_Setup_v4.1.6.exe", "VmPOS_Setup_v4.1.5.exe", "VmPOS_Setup_v4.1.4.exe", "VmPOS_Setup_v4.1.3.exe", "VmPOS_Setup_v4.1.2.exe", "VmPOS_Setup_v4.1.0.exe"):
+    for f_nom in ("VmPOS_Setup_v4.1.12.exe", "VmPOS_Setup_v4.1.11.exe", "VmPOS_Setup_v4.1.10.exe", "VmPOS_Setup_v4.1.9.exe", "VmPOS_Setup_v4.1.8.exe", "VmPOS_Setup_v4.1.7.exe", "VmPOS_Setup_v4.1.6.exe", "VmPOS_Setup_v4.1.5.exe", "VmPOS_Setup_v4.1.4.exe", "VmPOS_Setup_v4.1.3.exe", "VmPOS_Setup_v4.1.2.exe", "VmPOS_Setup_v4.1.0.exe"):
         path = os.path.join(root, "dist", f_nom)
         if os.path.exists(path):
             return FileResponse(path, filename=f_nom, media_type="application/vnd.microsoft.portable-executable")

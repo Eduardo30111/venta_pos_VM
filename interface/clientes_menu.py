@@ -109,7 +109,7 @@ def iniciar_clientes(parent_pid="", parent=None):
         try:
             if not ventana_cerrada[0] and ventana.winfo_exists():
                 tid_q = ventana.after(40, _drenar_cola_ui)
-                _registrar_timer_local(tid_q)
+                timers_locales.append(tid_q)
         except Exception:
             pass
 
@@ -168,7 +168,16 @@ def iniciar_clientes(parent_pid="", parent=None):
     def _cerrar_ventana_clientes():
         _cancelar_timers_locales()
         try:
-            session_mgr.liberar_todos_los_grabs()
+            # Liberar grab únicamente en esta ventana y sus submodales (no tocar otras ventanas como Ventas)
+            for sub_w in list(ventana.winfo_children()):
+                if isinstance(sub_w, tk.Toplevel):
+                    try:
+                        if sub_w.winfo_exists():
+                            sub_w.grab_release()
+                    except Exception:
+                        pass
+            if ventana.winfo_exists():
+                ventana.grab_release()
         except Exception:
             pass
         try:
@@ -177,7 +186,6 @@ def iniciar_clientes(parent_pid="", parent=None):
             pass
         try:
             if ventana.winfo_exists():
-                ventana.grab_release()
                 ventana.destroy()
         except Exception:
             pass
@@ -204,7 +212,12 @@ def iniciar_clientes(parent_pid="", parent=None):
     def alternar_tema_clientes():
         theme_mgr.alternar_tema()
         _cerrar_ventana_clientes()
-        iniciar_clientes(parent_pid=parent_pid, parent=parent)
+        nueva = iniciar_clientes(parent_pid=parent_pid, parent=parent)
+        if nueva:
+            try:
+                session_mgr.registrar_modulo("clientes", nueva)
+            except Exception:
+                pass
 
     btn_theme_txt = "☀️ Modo Claro" if theme_mgr.es_oscuro() else "🌙 Modo Oscuro"
     crear_boton(header_right, btn_theme_txt, alternar_tema_clientes, tipo="secondary", tam_fuente=8, padx=8, pady=2).pack(side="right", padx=(8, 0))
@@ -1309,9 +1322,9 @@ def iniciar_clientes(parent_pid="", parent=None):
                             "idempotency_key": idem_abono_key,
                         }
                         resp_api = api.post(f"/clientes/{cliente_id}/abonos", json=payload, timeout=10.0)
-                        _ejecutar_en_ui(ventana, lambda: _finalizar_abono_ui(resp_api, None))
+                        _ejecutar_en_ui(ventana, lambda r=resp_api: _finalizar_abono_ui(r, None))
                     except Exception as exc_ab:
-                        _ejecutar_en_ui(ventana, lambda: _finalizar_abono_ui(None, exc_ab))
+                        _ejecutar_en_ui(ventana, lambda _e=exc_ab: _finalizar_abono_ui(None, _e))
 
                 def _finalizar_abono_ui(resp_api, exc_ab):
                     estado_abono["en_curso"] = False

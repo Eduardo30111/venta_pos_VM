@@ -67,6 +67,8 @@ class SyncManager:
         self._listeners = []
         self._ultimo_sync_ts = 0.0
         self._ultimo_error_sync = ""
+        self._stop_event = threading.Event()
+        self._daemon_thread = None
         self.asegurar_tabla_cola()
 
     def asegurar_tabla_cola(self, conn: Optional[sqlite3.Connection] = None):
@@ -616,27 +618,55 @@ class SyncManager:
     def iniciar_demonio_sincronizacion(self, intervalo_segundos: int = 15):
         """Inicia el demonio de fondo que intenta sincronizar la cola periódicamente."""
         with self._lock:
-            if self._daemon_iniciado:
+            if self._daemon_iniciado and self._daemon_thread is not None and self._daemon_thread.is_alive():
                 return
+            self._stop_event.clear()
             self._daemon_iniciado = True
 
         def _bucle():
-            while True:
+            while not self._stop_event.wait(intervalo_segundos):
+                if self._stop_event.is_set():
+                    break
                 try:
-                    time.sleep(intervalo_segundos)
                     conteo = self.obtener_conteo_pendientes()
+                    if self._stop_event.is_set():
+                        break
                     if conteo["pendientes"] > 0 or conteo["errores"] > 0:
                         self.procesar_cola()
                 except Exception as e:
                     print(f"Aviso en demonio de sincronización: {e}")
+            with self._lock:
+                self._daemon_iniciado = False
 
         t = threading.Thread(target=_bucle, daemon=True, name="VmPOS_SyncDaemon")
+        self._daemon_thread = t
         t.start()
+
+    def detener_demonio_sincronizacion(self, timeout: float = 1.5):
+        """Detiene ordenadamente el hilo demonio de sincronización al cerrar el sistema."""
+        self._stop_event.set()
+        with self._lock:
+            self._daemon_iniciado = False
+            t = self._daemon_thread
+            self._daemon_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=timeout)
+            except Exception:
+                pass
 
     def agregar_observador(self, callback):
         """Agrega un listener para actualizar indicadores de estado en la UI."""
         if callable(callback) and callback not in self._listeners:
             self._listeners.append(callback)
+
+    def remover_observador(self, callback):
+        """Elimina un listener previamente registrado."""
+        try:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+        except Exception:
+            pass
 
     def _notificar_cambio(self):
         for cb in list(self._listeners):

@@ -342,7 +342,7 @@ def buscar_actualizaciones_sistema(parent_window=None):
     info_box = tk.Frame(box, bg=t["bg_surface"])
     info_box.pack(fill="x", padx=15, pady=12)
 
-    version_actual = "v4.1.11 (Corrección Liquidación Nómina y Proveedores + Control de Fondos)"
+    version_actual = "v4.1.12 (Estabilidad Windows, Cierre Seguro y Diagnóstico Integrado)"
     canal = "Canal Oficial Estable"
     fecha_check = datetime.now().strftime("%d/%m/%Y %H:%M")
 
@@ -371,14 +371,25 @@ def buscar_actualizaciones_sistema(parent_window=None):
     btn_box = tk.Frame(ventana_act, bg=t["bg_app"])
     btn_box.pack(fill="x", padx=20, pady=(0, 15))
 
+    _act_tid = [None]
+
     def comprobar_de_nuevo():
         lbl_status.config(text="🔄 Buscando actualizaciones en el servidor...", fg=t["btn_info_bg"])
         lbl_detalle.config(text="Verificando integridad del paquete y versiones...")
-        ventana_act.update()
-        ventana_act.after(900, lambda: [
-            lbl_status.config(text="✅ Sistema 100% actualizado. No se requieren descargas.", fg=t["success"]),
-            lbl_detalle.config(text=f"Comprobación exitosa el {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
-        ])
+        ventana_act.update_idletasks()
+        if _act_tid[0]:
+            try:
+                if ventana_act.winfo_exists():
+                    ventana_act.after_cancel(_act_tid[0])
+            except Exception:
+                pass
+
+        def _done():
+            if ventana_act.winfo_exists():
+                lbl_status.config(text="✅ Sistema 100% actualizado. No se requieren descargas.", fg=t["success"])
+                lbl_detalle.config(text=f"Comprobación exitosa el {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+
+        _act_tid[0] = ventana_act.after(900, _done)
 
     crear_boton(btn_box, "🔍 Comprobar Ahora", comprobar_de_nuevo, tipo="primary").pack(side="left", padx=(0, 10))
     crear_boton(btn_box, "Cerrar", ventana_act.destroy, tipo="secondary").pack(side="right")
@@ -433,6 +444,11 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
     reloj_lbl = tk.Label(header_frame, font=("Segoe UI", 10, "bold"), bg=COLOR_HEADER, fg=FG_HEADER)
     reloj_lbl.pack(side="right", padx=20)
     reloj_after_id = None
+    try:
+        from interface.diagnostico_estabilidad import UIQueueDispatcher
+    except ImportError:
+        from diagnostico_estabilidad import UIQueueDispatcher  # type: ignore
+    _cfg_ui_queue = UIQueueDispatcher(ventana)
 
     def tick_reloj():
         nonlocal reloj_after_id
@@ -440,17 +456,30 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
             reloj_lbl.config(text=f"🕒 {datetime.now().strftime('%d/%m/%Y  %H:%M:%S')}")
             reloj_after_id = ventana.after(1000, tick_reloj)
 
-    def cerrar_configuracion():
+    def _limpiar_recursos_config():
         nonlocal reloj_after_id
         if reloj_after_id:
             try:
-                ventana.after_cancel(reloj_after_id)
+                if ventana.winfo_exists():
+                    ventana.after_cancel(reloj_after_id)
             except tk.TclError:
                 pass
             reloj_after_id = None
-        ventana.destroy()
+        try:
+            _cfg_ui_queue.detener()
+        except Exception:
+            pass
+
+    def cerrar_configuracion():
+        _limpiar_recursos_config()
+        try:
+            if ventana.winfo_exists():
+                ventana.destroy()
+        except Exception:
+            pass
 
     ventana.protocol("WM_DELETE_WINDOW", cerrar_configuracion)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_config() if getattr(e, "widget", None) is ventana else None, add="+")
     tick_reloj()
 
     # 2. Sticky Footer con acciones globales
@@ -845,19 +874,46 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
     imp_sel_frame = tk.Frame(grid_imp, bg=t["bg_surface"])
     imp_sel_frame.grid(row=0, column=1, sticky="ew", pady=5, padx=(0, 20))
 
-    lista_impresoras = detectar_impresoras_disponibles()
-    if var_impresora_nombre.get() and var_impresora_nombre.get() not in lista_impresoras:
-        lista_impresoras.append(var_impresora_nombre.get())
+    lista_impresoras = [var_impresora_nombre.get()] if var_impresora_nombre.get() else ["Impresora Predeterminada / PDF"]
 
     cb_impresora = ttk.Combobox(imp_sel_frame, textvariable=var_impresora_nombre, values=lista_impresoras, width=28)
     cb_impresora.pack(side="left", fill="x", expand=True, padx=(0, 6))
 
+    _detectando_imp = [False]
+
+    def _cargar_impresoras_async(notificar=False):
+        if _detectando_imp[0]:
+            return
+        _detectando_imp[0] = True
+        import threading
+
+        def _w():
+            nuevas = []
+            try:
+                nuevas = detectar_impresoras_disponibles()
+            except Exception:
+                pass
+
+            def _ui():
+                _detectando_imp[0] = False
+                if not ventana.winfo_exists():
+                    return
+                if var_impresora_nombre.get() and var_impresora_nombre.get() not in nuevas:
+                    nuevas.append(var_impresora_nombre.get())
+                cb_impresora["values"] = nuevas
+                if var_impresora_nombre.get() not in nuevas and nuevas:
+                    var_impresora_nombre.set(nuevas[0])
+                if notificar:
+                    messagebox.showinfo("🖨️ Impresoras Detectadas", f"Se encontraron {len(nuevas)} opciones de salida disponibles.", parent=ventana)
+
+            _cfg_ui_queue.publicar(_ui)
+
+        threading.Thread(target=_w, daemon=True, name="VmPOS-DetectImp").start()
+
+    ventana.after(80, lambda: _cargar_impresoras_async(notificar=False))
+
     def refrescar_impresoras():
-        nuevas = detectar_impresoras_disponibles()
-        cb_impresora["values"] = nuevas
-        if var_impresora_nombre.get() not in nuevas and nuevas:
-            var_impresora_nombre.set(nuevas[0])
-        messagebox.showinfo("🖨️ Impresoras Detectadas", f"Se encontraron {len(nuevas)} opciones de salida disponibles.", parent=ventana)
+        _cargar_impresoras_async(notificar=True)
 
     crear_boton(imp_sel_frame, "🔄 Detectar", refrescar_impresoras, tipo="secondary", tam_fuente=8).pack(side="left")
 
@@ -918,43 +974,64 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
 
     var_cajon_combo.trace_add("write", _sync_cajon_modo)
 
+    _cajon_en_curso = [False]
+
     def _probar_cajon_config():
-        try:
+        if _cajon_en_curso[0]:
+            return
+        _cajon_en_curso[0] = True
+        import threading
+        cfg_temp = {
+            "ip_impresora_red": var_ip_impresora_red.get().strip(),
+            "impresora_nombre": var_impresora_nombre.get().strip(),
+            "comando_cajon_modo": var_comando_cajon.get().strip(),
+            "abrir_cajon": True,
+        }
+
+        def _w_cajon():
+            ok_c = False
+            exc_c = None
             try:
-                from interface.receipt_manager import pulsar_apertura_cajon
-            except ImportError:
-                from receipt_manager import pulsar_apertura_cajon
-            cfg_temp = {
-                "ip_impresora_red": var_ip_impresora_red.get().strip(),
-                "impresora_nombre": var_impresora_nombre.get().strip(),
-                "comando_cajon_modo": var_comando_cajon.get().strip(),
-                "abrir_cajon": True
-            }
-            ok_c, msg_c = pulsar_apertura_cajon(config_override=cfg_temp)
-            if ok_c:
-                mostrar_exito(
-                    "Cajón monedero",
-                    "La señal de apertura se envió correctamente a la impresora.",
-                    instruccion="Si la gaveta no abrió, revisa el cable de conexión o confirma que la cerradura no esté con llave.",
-                    parent=ventana,
-                )
-            else:
-                mostrar_advertencia(
-                    "No encontramos el cajón o impresora",
-                    "No fue posible enviar la orden de apertura en este momento.",
-                    instruccion="Verifica que la impresora esté encendida, conectada al equipo y seleccionada correctamente.",
-                    parent=ventana,
-                )
-        except Exception as _e_c:
-            mostrar_error(
-                "No encontramos la impresora",
-                "No fue posible probar la apertura de la gaveta.",
-                instruccion="Verifica que la impresora esté encendida y conectada al equipo.",
-                parent=ventana,
-                error=_e_c,
-                contexto="configuracion.impresora",
-                operacion="probar_cajon",
-            )
+                try:
+                    from interface.receipt_manager import pulsar_apertura_cajon
+                except ImportError:
+                    from receipt_manager import pulsar_apertura_cajon
+                ok_c, _msg_c = pulsar_apertura_cajon(config_override=cfg_temp)
+            except Exception as _e_c:
+                exc_c = _e_c
+
+            def _ui_cajon():
+                _cajon_en_curso[0] = False
+                if not ventana.winfo_exists():
+                    return
+                if exc_c is not None:
+                    mostrar_error(
+                        "No encontramos la impresora",
+                        "No se pudo completar la prueba de apertura del cajón.",
+                        instruccion="Revisa la conexión de la impresora e inténtalo de nuevo.",
+                        parent=ventana,
+                        error=exc_c,
+                        contexto="configuracion",
+                        operacion="probar_cajon",
+                    )
+                elif ok_c:
+                    mostrar_exito(
+                        "Cajón monedero",
+                        "La señal de apertura se envió correctamente a la impresora.",
+                        instruccion="Si la gaveta no abrió, revisa el cable de conexión o confirma que la cerradura no esté con llave.",
+                        parent=ventana,
+                    )
+                else:
+                    mostrar_advertencia(
+                        "No encontramos el cajón o impresora",
+                        "No fue posible enviar la orden de apertura en este momento.",
+                        instruccion="Verifica que la impresora esté encendida, conectada al equipo y seleccionada correctamente.",
+                        parent=ventana,
+                    )
+
+            _cfg_ui_queue.publicar(_ui_cajon)
+
+        threading.Thread(target=_w_cajon, daemon=True, name="VmPOS-CfgCajon").start()
 
     # Fila 3: IP de Impresora de Red (LAN / WiFi / Digital POS)
     tk.Label(grid_imp, text="IP Impresora Red (LAN / WiFi):", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"]).grid(row=3, column=0, sticky="w", pady=5, padx=(0, 10))
@@ -1207,29 +1284,50 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
             config_override=cfg_imp
         )
 
+    _imp_prueba_curso = [False]
+
     def ejecutar_impresion_prueba():
+        if _imp_prueba_curso[0]:
+            return
+        _imp_prueba_curso[0] = True
+        import threading
         guardar_config_completa(mostrar_alerta=False)
         cfg_imp = recolectar_datos_impresora_formulario()
-        exito, msg, datos_p = imprimir_prueba_configuracion(config_override=cfg_imp)
-        if exito:
-            mostrar_exito("¡Prueba enviada!", "El comprobante de prueba se envió correctamente a la impresora.", parent=ventana)
-        else:
-            ver_previa = confirmar(
-                "No encontramos la impresora",
-                "Verifica que esté encendida, con papel y correctamente conectada al equipo.\n\n"
-                f"¿Deseas ver la vista previa del formato ({cfg_imp['formato_papel']}) o guardarlo en PDF?",
-                parent=ventana,
-                texto_si="Ver vista previa",
-                texto_no="Cancelar",
-                tipo_si="info",
-            )
-            if ver_previa:
-                mostrar_dialogo_factura(
-                    ventana,
-                    datos_p,
-                    modo_confirmacion_venta=False,
-                    config_override=cfg_imp
-                )
+
+        def _w_imp_p():
+            exito, msg, datos_p = False, "", {}
+            try:
+                exito, msg, datos_p = imprimir_prueba_configuracion(config_override=cfg_imp)
+            except Exception as exc_ip:
+                msg = str(exc_ip)
+
+            def _ui_imp_p():
+                _imp_prueba_curso[0] = False
+                if not ventana.winfo_exists():
+                    return
+                if exito:
+                    mostrar_exito("¡Prueba enviada!", "El comprobante de prueba se envió correctamente a la impresora.", parent=ventana)
+                else:
+                    ver_previa = confirmar(
+                        "No encontramos la impresora",
+                        "Verifica que esté encendida, con papel y correctamente conectada al equipo.\n\n"
+                        f"¿Deseas ver la vista previa del formato ({cfg_imp['formato_papel']}) o guardarlo en PDF?",
+                        parent=ventana,
+                        texto_si="Ver vista previa",
+                        texto_no="Cancelar",
+                        tipo_si="info",
+                    )
+                    if ver_previa:
+                        mostrar_dialogo_factura(
+                            ventana,
+                            datos_p,
+                            modo_confirmacion_venta=False,
+                            config_override=cfg_imp
+                        )
+
+            _cfg_ui_queue.publicar(_ui_imp_p)
+
+        threading.Thread(target=_w_imp_p, daemon=True, name="VmPOS-CfgImpPrueba").start()
 
     # Botonera en Sección Negocio
     btns_neg_row = tk.Frame(body_negocio, bg=t["bg_surface"])
@@ -1389,7 +1487,7 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
     u_left = tk.Frame(u_body, bg=t["bg_surface"])
     u_left.pack(side="left", fill="both", expand=True)
 
-    tk.Label(u_left, text="Estado: ✅ Sistema en la versión oficial v4.1.11 (Actualizado)", font=("Segoe UI", 10, "bold"),
+    tk.Label(u_left, text="Estado: ✅ Sistema en la versión oficial v4.1.12 (Actualizado)", font=("Segoe UI", 10, "bold"),
              bg=t["bg_surface"], fg=t["success"]).pack(anchor="w")
     tk.Label(u_left, text="Canal de actualizaciones: Estable • Compatible con Windows 10/11 y macOS", font=("Segoe UI", 9),
              bg=t["bg_surface"], fg=t["text_muted"]).pack(anchor="w", pady=(2, 0))
@@ -1420,7 +1518,12 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
         theme_mgr.guardar_preferencia(nuevo_modo)
         messagebox.showinfo("🎨 Tema Actualizado", f"Tema establecido en modo: {nuevo_modo.upper()}.\nSe recargará la ventana de configuración.", parent=ventana)
         cerrar_configuracion()
-        iniciar_configuracion(parent=parent, on_save_callback=on_save_callback)
+        nueva_cfg = iniciar_configuracion(parent=parent, on_save_callback=on_save_callback)
+        if nueva_cfg:
+            try:
+                session_mgr.registrar_modulo("configuracion", nueva_cfg)
+            except Exception:
+                pass
 
     crear_boton(t_btns, "☀️ Modo Claro", lambda: cambiar_tema("claro"),
                 tipo="primary" if theme_mgr.modo_preferido == "claro" else "secondary").pack(side="left", padx=(0, 10))

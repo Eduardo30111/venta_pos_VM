@@ -65,7 +65,13 @@ class TurnosMenuApp:
         self.segundos_timer_local = 0
         self._timer_after_id = None
         self._poll_after_id = None
+        self._poll_en_curso = False
         self._alerta_sonada = False
+        try:
+            from interface.diagnostico_estabilidad import UIQueueDispatcher
+        except ImportError:
+            from diagnostico_estabilidad import UIQueueDispatcher  # type: ignore
+        self._ui_dispatcher = UIQueueDispatcher(self.root)
 
         self._configurar_estilos()
         self._construir_ui()
@@ -73,6 +79,7 @@ class TurnosMenuApp:
         self._iniciar_timers()
 
         self.root.protocol("WM_DELETE_WINDOW", self._al_cerrar)
+        self.root.bind("<Destroy>", lambda e: self._limpiar_recursos() if getattr(e, "widget", None) is self.root else None, add="+")
 
     def _configurar_estilos(self):
         self.style = ttk.Style()
@@ -455,6 +462,8 @@ class TurnosMenuApp:
         self._programar_poll()
 
     def _segundo_tic(self):
+        if not self.root.winfo_exists():
+            return
         self.segundos_timer_local += 1
         fmt = self._formato_tiempo(self.segundos_timer_local)
 
@@ -464,13 +473,15 @@ class TurnosMenuApp:
         elif self.es_admin and hasattr(self, "lbl_spot_timer") and self.lbl_spot_timer:
             self.lbl_spot_timer.config(text=fmt)
 
-        self._timer_after_id = self.root.after(1000, self._segundo_tic)
-        session_mgr.registrar_timer(self.root, self._timer_after_id)
+        if self.root.winfo_exists():
+            self._timer_after_id = self.root.after(1000, self._segundo_tic)
 
     def _programar_poll(self):
+        if not self.root.winfo_exists():
+            return
         self.refrescar_datos(silencioso=True)
-        self._poll_after_id = self.root.after(2500, self._programar_poll)
-        session_mgr.registrar_timer(self.root, self._poll_after_id)
+        if self.root.winfo_exists():
+            self._poll_after_id = self.root.after(2500, self._programar_poll)
 
     def _formato_tiempo(self, segs):
         if segs < 0:
@@ -480,40 +491,79 @@ class TurnosMenuApp:
         s = segs % 60
         return f"{h:02d}:{m:02d}:{s:02d}"
 
+    def _limpiar_recursos(self):
+        try:
+            session_mgr.cancelar_timers(self.root)
+        except Exception:
+            pass
+        for attr in ("_timer_after_id", "_poll_after_id"):
+            aid = getattr(self, attr, None)
+            if aid:
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after_cancel(aid)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        try:
+            if getattr(self, "_ui_dispatcher", None) is not None:
+                self._ui_dispatcher.detener()
+        except Exception:
+            pass
+
     def _al_cerrar(self):
-        session_mgr.cancelar_timers(self.root)
-        if self._timer_after_id:
-            try:
-                self.root.after_cancel(self._timer_after_id)
-            except Exception:
-                pass
-        if self._poll_after_id:
-            try:
-                self.root.after_cancel(self._poll_after_id)
-            except Exception:
-                pass
-        self.root.destroy()
+        self._limpiar_recursos()
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except Exception:
+            pass
 
     # =========================================================================
     #   PETICIONES API Y ACTUALIZACIÓN DE DATOS
     # =========================================================================
 
     def refrescar_datos(self, silencioso=False):
-        try:
-            resp = api.get("/turnos/estado-actual")
-            if resp.status_code == 200:
-                self.lbl_conexion.config(text="🟢 Conectado", bg="#10B981")
-                self.datos_estado = resp.json()
-                self._actualizar_ui_con_datos(self.datos_estado)
-            elif resp.status_code == 404:
-                # Si no hay ciclo, intentar abrirlo
-                api.post("/turnos/abrir-ciclo")
-            else:
-                self.lbl_conexion.config(text="⚠️ Error Servidor", bg="#DC2626")
-        except Exception as e:
-            self.lbl_conexion.config(text="⚠️ Reconectando...", bg="#D97706")
-            if not silencioso:
-                print(f"Error al conectar con servidor de turnos: {e}")
+        if self._poll_en_curso:
+            return
+        self._poll_en_curso = True
+        import threading
+
+        def _worker_turnos():
+            estado_ui = "ok"
+            payload = None
+            err_str = ""
+            try:
+                resp = api.get("/turnos/estado-actual", timeout=3.5)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                elif resp.status_code == 404:
+                    estado_ui = "404"
+                    api.post("/turnos/abrir-ciclo", timeout=3.5)
+                else:
+                    estado_ui = "err_srv"
+            except Exception as e:
+                estado_ui = "exc"
+                err_str = str(e)
+
+            def _aplicar_turnos():
+                self._poll_en_curso = False
+                if not self.root.winfo_exists():
+                    return
+                if payload is not None:
+                    self.lbl_conexion.config(text="🟢 Conectado", bg="#10B981")
+                    self.datos_estado = payload
+                    self._actualizar_ui_con_datos(self.datos_estado)
+                elif estado_ui == "err_srv":
+                    self.lbl_conexion.config(text="⚠️ Error Servidor", bg="#DC2626")
+                elif estado_ui == "exc":
+                    self.lbl_conexion.config(text="⚠️ Reconectando...", bg="#D97706")
+                    if not silencioso:
+                        print(f"Error al conectar con servidor de turnos: {err_str}")
+
+            self._ui_dispatcher.publicar(_aplicar_turnos)
+
+        threading.Thread(target=_worker_turnos, daemon=True, name="VmPOS-TurnosPoll").start()
 
     def _actualizar_ui_con_datos(self, data):
         ciclo = data.get("ciclo")

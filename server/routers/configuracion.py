@@ -140,9 +140,11 @@ def _leer_semilla_local_servidor() -> Dict[str, Any]:
             pass
 
     if os.path.exists(DB_VENTAS_PATH):
+        conn = None
         try:
-            conn = sqlite3.connect(DB_VENTAS_PATH, timeout=5)
+            conn = sqlite3.connect(DB_VENTAS_PATH, timeout=15)
             cur = conn.cursor()
+            cur.execute("PRAGMA busy_timeout=15000;")
             cur.execute("PRAGMA table_info(configuracion_negocio)")
             cols = {row[1] for row in cur.fetchall()}
             row = None
@@ -152,13 +154,18 @@ def _leer_semilla_local_servidor() -> Dict[str, Any]:
             elif "datos_json" in cols:
                 cur.execute("SELECT datos_json FROM configuracion_negocio WHERE id = 1")
                 row = cur.fetchone()
-            conn.close()
             if row and row[0]:
                 cargado_db = json.loads(row[0])
                 if isinstance(cargado_db, dict):
                     datos.update({k: v for k, v in cargado_db.items() if v is not None})
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     # Cargar bytes del logo si existe en el servidor
     logo_path = str(datos.get("logo_path", "") or "").strip()
@@ -246,36 +253,39 @@ def _sincronizar_hacia_archivos_servidor(cfg: ConfiguracionNegocio):
                     pass
 
         if os.path.exists(DB_VENTAS_PATH):
-            conn = sqlite3.connect(DB_VENTAS_PATH, timeout=5)
-            cur = conn.cursor()
-            cur.execute("PRAGMA table_info(configuracion_negocio)")
-            cols = {row[1] for row in cur.fetchall()}
-            if not cols:
-                # Esquema canónico compatible con interface/business_manager.py
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS configuracion_negocio (
-                        clave TEXT PRIMARY KEY,
-                        valor_json TEXT NOT NULL,
-                        actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            conn = sqlite3.connect(DB_VENTAS_PATH, timeout=15)
+            try:
+                cur = conn.cursor()
+                cur.execute("PRAGMA busy_timeout=15000;")
+                cur.execute("PRAGMA table_info(configuracion_negocio)")
+                cols = {row[1] for row in cur.fetchall()}
+                if not cols:
+                    # Esquema canónico compatible con interface/business_manager.py
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS configuracion_negocio (
+                            clave TEXT PRIMARY KEY,
+                            valor_json TEXT NOT NULL,
+                            actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
+                    cols = {"clave", "valor_json", "actualizado_en"}
+                payload_str = json.dumps(payload_local, ensure_ascii=False)
+                if "clave" in cols and "valor_json" in cols:
+                    cur.execute(
+                        "INSERT INTO configuracion_negocio (clave, valor_json, actualizado_en) "
+                        "VALUES ('business_config', ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT(clave) DO UPDATE SET valor_json = excluded.valor_json, actualizado_en = CURRENT_TIMESTAMP",
+                        (payload_str,),
                     )
-                """)
-                cols = {"clave", "valor_json", "actualizado_en"}
-            payload_str = json.dumps(payload_local, ensure_ascii=False)
-            if "clave" in cols and "valor_json" in cols:
-                cur.execute(
-                    "INSERT INTO configuracion_negocio (clave, valor_json, actualizado_en) "
-                    "VALUES ('business_config', ?, CURRENT_TIMESTAMP) "
-                    "ON CONFLICT(clave) DO UPDATE SET valor_json = excluded.valor_json, actualizado_en = CURRENT_TIMESTAMP",
-                    (payload_str,),
-                )
-            elif "datos_json" in cols:
-                cur.execute(
-                    "INSERT INTO configuracion_negocio (id, datos_json, actualizado_en) VALUES (1, ?, CURRENT_TIMESTAMP) "
-                    "ON CONFLICT(id) DO UPDATE SET datos_json = excluded.datos_json, actualizado_en = CURRENT_TIMESTAMP",
-                    (payload_str,),
-                )
-            conn.commit()
-            conn.close()
+                elif "datos_json" in cols:
+                    cur.execute(
+                        "INSERT INTO configuracion_negocio (id, datos_json, actualizado_en) VALUES (1, ?, CURRENT_TIMESTAMP) "
+                        "ON CONFLICT(id) DO UPDATE SET datos_json = excluded.datos_json, actualizado_en = CURRENT_TIMESTAMP",
+                        (payload_str,),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
     except Exception as e:
         print(f"Aviso sincronizando configuración en disco del servidor: {e}")
 

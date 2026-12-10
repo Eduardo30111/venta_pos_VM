@@ -831,8 +831,11 @@ class PrintEngine:
         except Exception as e:
             return False, f"No se pudo enviar a imprimir: {e}"
         finally:
-            # Mantener el temporal unos segundos o eliminar si ya terminó
-            pass
+            if sys.platform.startswith("darwin") or sys.platform.startswith("linux"):
+                try:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                except Exception:
+                    pass
 
 
 # ==============================================================================

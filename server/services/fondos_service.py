@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import shutil
@@ -1509,12 +1510,22 @@ class FondosService:
                 rutas.append(p)
         for r in rutas:
             dest = os.path.join(bk_dir, os.path.basename(r))
+            c_src = None
+            c_dst = None
             try:
                 import sqlite3
-                with sqlite3.connect(r, timeout=5) as c_src, sqlite3.connect(dest) as c_dst:
-                    c_src.backup(c_dst)
+                c_src = sqlite3.connect(r, timeout=10)
+                c_dst = sqlite3.connect(dest, timeout=10)
+                c_src.backup(c_dst)
             except Exception:
                 shutil.copy2(r, dest)
+            finally:
+                for c_tmp in (c_dst, c_src):
+                    if c_tmp is not None:
+                        try:
+                            c_tmp.close()
+                        except Exception:
+                            pass
             archivos_ok.append(os.path.basename(r))
         with open(os.path.join(bk_dir, "manifest.json"), "w", encoding="utf-8") as fp:
             json.dump({"fecha": datetime.now().isoformat(), "archivos": archivos_ok}, fp, indent=2)
@@ -1584,7 +1595,7 @@ class FondosService:
             fondo = await FondosService.obtener_fondo(db, cod, for_update=True)
             saldo_ant = await FondosService.obtener_saldo_disponible(db, cod)
 
-        bk_dir = FondosService._respaldar_bd_conciliacion()
+        bk_dir = await asyncio.to_thread(FondosService._respaldar_bd_conciliacion)
         ahora = datetime.now()
         f_str = ahora.strftime("%Y-%m-%d")
         h_str = ahora.strftime("%H:%M:%S")

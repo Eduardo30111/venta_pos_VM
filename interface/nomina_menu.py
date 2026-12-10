@@ -3156,9 +3156,35 @@ def iniciar_nomina(parent_pid="", parent=None):
         bg="#D97706", fg="white", hover_bg="#B45309", font=("Segoe UI", 9, "bold"), padx=10, pady=4
     ).pack(side="right", padx=4)
 
-    def auto_refresco_nomina():
+    _nomina_tid = [None]
+
+    def _limpiar_recursos_nomina():
+        if _nomina_tid[0]:
+            try:
+                if ventana.winfo_exists():
+                    ventana.after_cancel(_nomina_tid[0])
+            except Exception:
+                pass
+            _nomina_tid[0] = None
+        try:
+            session_mgr.cancelar_timers(ventana)
+        except Exception:
+            pass
+
+    def _cerrar_nomina():
+        _limpiar_recursos_nomina()
         try:
             if ventana.winfo_exists():
+                ventana.destroy()
+        except Exception:
+            pass
+
+    ventana.protocol("WM_DELETE_WINDOW", _cerrar_nomina)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_nomina() if getattr(e, "widget", None) is ventana else None, add="+")
+
+    def auto_refresco_nomina():
+        try:
+            if ventana.winfo_exists() and ventana.grab_current() is None:
                 cargar_empleados()
                 cargar_proveedores()
         except Exception as e:
@@ -3167,6 +3193,7 @@ def iniciar_nomina(parent_pid="", parent=None):
             try:
                 if ventana.winfo_exists():
                     tid = ventana.after(8000, auto_refresco_nomina)
+                    _nomina_tid[0] = tid
                     session_mgr.registrar_timer(ventana, tid)
             except Exception:
                 pass
@@ -3176,7 +3203,9 @@ def iniciar_nomina(parent_pid="", parent=None):
     actualizar_combo_meses_emp()
     cargar_proveedores()
     actualizar_combo_meses_prov()
-    auto_refresco_nomina()
+    if ventana.winfo_exists():
+        _nomina_tid[0] = ventana.after(8000, auto_refresco_nomina)
+        session_mgr.registrar_timer(ventana, _nomina_tid[0])
 
     if not parent:
         ventana.mainloop()

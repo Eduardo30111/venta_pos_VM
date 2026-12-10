@@ -9,16 +9,49 @@ builtins.Optional = typing.Optional
 builtins.Any = typing.Any
 from typing import Tuple, List, Dict, Optional, Any
 
-if not hasattr(sys.stdout, "name") or sys.stdout.name != "vmpos.log":
+import atexit
+import os
+import sys
+
+try:
+    from interface.config import LOGS_DIR as _DASH_LOGS_DIR
+except Exception:
     try:
-        log_file = open("vmpos.log", "a", encoding="utf-8")
-        sys.stdout = log_file
-        sys.stderr = log_file
+        from config import LOGS_DIR as _DASH_LOGS_DIR  # type: ignore
+    except Exception:
+        _DASH_LOGS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+
+_vmpos_log_fh = None
+if not hasattr(sys.stdout, "name") or os.path.basename(str(sys.stdout.name)) != "vmpos.log":
+    try:
+        os.makedirs(_DASH_LOGS_DIR, exist_ok=True)
+        _ruta_vmpos_log = os.path.join(_DASH_LOGS_DIR, "vmpos.log")
+        _vmpos_log_fh = open(_ruta_vmpos_log, "a", encoding="utf-8")
+        sys.stdout = _vmpos_log_fh
+        sys.stderr = _vmpos_log_fh
+
+        def _cerrar_vmpos_log():
+            global _vmpos_log_fh
+            fh = _vmpos_log_fh
+            _vmpos_log_fh = None
+            if fh is not None:
+                try:
+                    fh.flush()
+                    fh.close()
+                except Exception:
+                    pass
+
+        atexit.register(_cerrar_vmpos_log)
     except Exception:
         class DevNull(io.TextIOBase):
             def write(self, msg): pass
         sys.stdout = DevNull()
         sys.stderr = DevNull()
+
+try:
+    from interface.diagnostico_estabilidad import monitor_estabilidad, WatchdogUI, UIQueueDispatcher
+except ImportError:
+    from diagnostico_estabilidad import monitor_estabilidad, WatchdogUI, UIQueueDispatcher  # type: ignore
 
 import tkinter as tk
 from tkinter import ttk
@@ -34,6 +67,7 @@ import os
 import sys
 
 import threading
+import time
 
 # Agregar rutas base
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -238,7 +272,18 @@ class VmPOSDashboard(tk.Toplevel):
             user_id=self.datos_usuario.get("id"),
             token=getattr(api, "token", None)
         )
+        self._dash_timers = {}
+        self._inflight = {}
+        self._ultimo_focus_ts = 0.0
+        self._ui_dispatcher = UIQueueDispatcher(self)
+        self._watchdog_ui = None
+        if self.login_window is None:
+            self._watchdog_ui = WatchdogUI(intervalo_latido_ms=1000, umbral_bloqueo_seg=6.0)
+            self._watchdog_ui.iniciar(self)
+        monitor_estabilidad.registrar_modulo_activo("Dashboard Principal")
+
         self.protocol("WM_DELETE_WINDOW", self._on_close_window)
+        self.bind("<Destroy>", self._on_destroy_dashboard, add="+")
 
         self._setup_main_window()
         self._create_header()
@@ -246,7 +291,7 @@ class VmPOSDashboard(tk.Toplevel):
         self._create_footer()
         self._bind_shortcuts()
         business_mgr.agregar_listener(self.refrescar_identidad_negocio)
-        self.bind("<FocusIn>", lambda e: (self._actualizar_estadisticas(), self._actualizar_estadisticas_empleado()) if e.widget == self else None)
+        self.bind("<FocusIn>", self._on_focus_in)
         
         # Actualizar estadísticas cada 30 segundos
         self._actualizar_estadisticas()
@@ -255,10 +300,8 @@ class VmPOSDashboard(tk.Toplevel):
         self._verificar_asistencia()
         
         # Recordatorio único al administrador al iniciar sesión (se muestra a lo sumo 1 vez al día)
-        t_rec = self.after(2000, self._recordar_asistencia_admin)
-        t_stats = self.after(30000, self._programa_actualizacion_stats)
-        session_mgr.registrar_timer(self, t_rec)
-        session_mgr.registrar_timer(self, t_stats)
+        self._programar_timer("rec_admin", 2000, self._recordar_asistencia_admin)
+        self._programar_timer("stats_gen", 30000, self._programa_actualizacion_stats)
 
         # Iniciar demonio de sincronización offline-first
         try:
@@ -286,6 +329,72 @@ class VmPOSDashboard(tk.Toplevel):
             self.focus_force()
         except Exception as e_vis:
             print(f"Aviso asegurando visibilidad del Dashboard: {e_vis}")
+
+    def _programar_timer(self, clave: str, ms: int, callback):
+        """Programa un temporizador único por clave cancelando cualquier instancia previa para evitar multiplicación."""
+        aid_prev = self._dash_timers.pop(clave, None)
+        if aid_prev:
+            try:
+                if self.winfo_exists():
+                    self.after_cancel(aid_prev)
+            except Exception:
+                pass
+        try:
+            if self.winfo_exists():
+                self._dash_timers[clave] = self.after(ms, callback)
+        except Exception:
+            pass
+
+    def _cancelar_timers_dashboard(self):
+        """Cancela todos los temporizadores propios del Dashboard sin afectar otras ventanas."""
+        for clave, aid in list(getattr(self, "_dash_timers", {}).items()):
+            try:
+                if aid and self.winfo_exists():
+                    self.after_cancel(aid)
+            except Exception:
+                pass
+        if hasattr(self, "_dash_timers"):
+            self._dash_timers.clear()
+        try:
+            session_mgr.cancelar_timers(self)
+        except Exception:
+            pass
+
+    def _limpiar_recursos_dashboard(self):
+        """Libera timers, dispatcher UI, watchdog y listeners al salir o destruir el Dashboard."""
+        self._cancelar_timers_dashboard()
+        try:
+            if getattr(self, "_ui_dispatcher", None) is not None:
+                self._ui_dispatcher.detener()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_watchdog_ui", None) is not None:
+                self._watchdog_ui.detener()
+        except Exception:
+            pass
+        try:
+            if hasattr(business_mgr, "_listeners") and self.refrescar_identidad_negocio in business_mgr._listeners:
+                business_mgr._listeners.remove(self.refrescar_identidad_negocio)
+        except Exception:
+            pass
+
+    def _on_destroy_dashboard(self, event=None):
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        self._limpiar_recursos_dashboard()
+
+    def _on_focus_in(self, event=None):
+        """Refresca métricas al recuperar foco con cooldown de 5s y sin bifurcar nuevos bucles."""
+        if event is not None and getattr(event, "widget", None) is not self:
+            return
+        ahora = time.monotonic() if "time" in globals() else 0.0
+        if ahora and (ahora - getattr(self, "_ultimo_focus_ts", 0.0)) < 5.0:
+            return
+        self._ultimo_focus_ts = ahora
+        self._actualizar_estadisticas()
+        if hasattr(self, "_refrescar_estadisticas_empleado_async"):
+            self._refrescar_estadisticas_empleado_async(reprogramar=False)
 
     def _on_close_window(self):
         """Maneja el evento de cierre de ventana desde el sistema operativo (X superior)."""
@@ -321,7 +430,7 @@ class VmPOSDashboard(tk.Toplevel):
     def _toggle_tema(self):
         """Alterna entre modo claro y oscuro con actualización visual inmediata manteniendo la sesión activa."""
         # Cancelar timers previos para evitar multiplicación exponencial de polling tras reconstruir widgets
-        session_mgr.cancelar_timers(self)
+        self._cancelar_timers_dashboard()
         nuevo = theme_mgr.alternar_tema()
         self.t = aplicar_tema(self)
         self.configure(bg=self.t["bg_app"])
@@ -345,8 +454,7 @@ class VmPOSDashboard(tk.Toplevel):
         self._create_footer()
         self._bind_shortcuts()
         self._actualizar_estadisticas()
-        t_stats = self.after(30000, self._programa_actualizacion_stats)
-        session_mgr.registrar_timer(self, t_stats)
+        self._programar_timer("stats_gen", 30000, self._programa_actualizacion_stats)
 
     def _renderizar_logo_header(self, bg_h, fg_h):
         """Renderiza o actualiza el logo institucional (o ícono por defecto) en el encabezado."""
@@ -533,59 +641,63 @@ class VmPOSDashboard(tk.Toplevel):
             pass
         self._actualizar_estado_red()
 
-    def _actualizar_estado_red(self, _cfg=None):
-        """Monitorea el estado real de conectividad (/api/health) y sincroniza cambios comerciales del servidor."""
-        def _worker_red():
-            try:
-                from interface.network_manager import obtener_config_red, verificar_salud_servidor
-                cfg = obtener_config_red()
-                modo = cfg.get("modo", "servidor")
-                puerto = int(cfg.get("servidor_puerto", 8000))
-                ip_check = "127.0.0.1" if modo == "servidor" else cfg.get("servidor_ip", "127.0.0.1")
-                ip_mostrar = cfg.get("servidor_ip", "127.0.0.1")
-                ok_salud, datos_h, _msg, _ms = verificar_salud_servidor(ip_check, puerto=puerto, timeout=1.5)
-                api.servidor_disponible = ok_salud
+    def _actualizar_estado_red(self, _cfg=None, reprogramar=True):
+        """Monitorea el estado real de conectividad (/api/health) sin llamadas Tk desde hilos secundarios."""
+        if not self._inflight.get("red"):
+            self._inflight["red"] = True
 
-                # Si es Caja Secundaria y el servidor actualizó su nombre o logo, sincronizar en caliente
-                cambio_comercial = False
-                if ok_salud and modo == "cliente":
-                    rem_nombre = datos_h.get("nombre_negocio") or ""
-                    rem_hash = datos_h.get("logo_hash") or ""
-                    if rem_nombre and (rem_nombre != business_mgr.nombre or rem_hash != str(business_mgr.obtener("logo_hash", ""))):
-                        if business_mgr.sincronizar_desde_servidor(ip=ip_check, puerto=puerto, notificar=False):
-                            business_mgr._config["logo_hash"] = rem_hash
-                            cambio_comercial = True
+            def _worker_red():
+                try:
+                    from interface.network_manager import obtener_config_red, verificar_salud_servidor
+                    cfg = obtener_config_red()
+                    modo = cfg.get("modo", "servidor")
+                    puerto = int(cfg.get("servidor_puerto", 8000))
+                    ip_check = "127.0.0.1" if modo == "servidor" else cfg.get("servidor_ip", "127.0.0.1")
+                    ip_mostrar = cfg.get("servidor_ip", "127.0.0.1")
+                    ok_salud, datos_h, _msg, _ms = verificar_salud_servidor(ip_check, puerto=puerto, timeout=1.5)
+                    api.servidor_disponible = ok_salud
 
-                def _aplicar_ui():
-                    if not self.winfo_exists():
-                        return
-                    if cambio_comercial:
-                        try:
-                            self.refrescar_identidad_negocio()
-                        except Exception:
-                            pass
-                    if hasattr(self, "lbl_estado_red") and self.lbl_estado_red.winfo_exists():
-                        if ok_salud:
-                            etiqueta_modo = "Servidor" if modo == "servidor" else f"Conectado a {ip_mostrar}:{puerto}"
-                            self.lbl_estado_red.config(text=f"🟢 {etiqueta_modo}", fg="#047857", bg="#D1FAE5")
-                        elif modo == "cliente":
-                            self.lbl_estado_red.config(text=f"🔴 Sin conexión [{ip_mostrar}:{puerto}]", fg="#B91C1C", bg="#FEE2E2")
-                        else:
-                            self.lbl_estado_red.config(text="🟡 Modo Local (Servidor detenido)", fg="#92400E", bg="#FEF3C7")
+                    cambio_comercial = False
+                    if ok_salud and modo == "cliente":
+                        rem_nombre = datos_h.get("nombre_negocio") or ""
+                        rem_hash = datos_h.get("logo_hash") or ""
+                        if rem_nombre and (rem_nombre != business_mgr.nombre or rem_hash != str(business_mgr.obtener("logo_hash", ""))):
+                            if business_mgr.sincronizar_desde_servidor(ip=ip_check, puerto=puerto, notificar=False):
+                                business_mgr._config["logo_hash"] = rem_hash
+                                cambio_comercial = True
 
-                if self.winfo_exists():
-                    self.after(0, _aplicar_ui)
-            except Exception:
-                pass
+                    def _aplicar_ui():
+                        self._inflight["red"] = False
+                        if not self.winfo_exists():
+                            return
+                        if cambio_comercial:
+                            try:
+                                self.refrescar_identidad_negocio()
+                            except Exception:
+                                pass
+                        if hasattr(self, "lbl_estado_red") and self.lbl_estado_red.winfo_exists():
+                            if ok_salud:
+                                etiqueta_modo = "Servidor" if modo == "servidor" else f"Conectado a {ip_mostrar}:{puerto}"
+                                self.lbl_estado_red.config(text=f"🟢 {etiqueta_modo}", fg="#047857", bg="#D1FAE5")
+                            elif modo == "cliente":
+                                self.lbl_estado_red.config(text=f"🔴 Sin conexión [{ip_mostrar}:{puerto}]", fg="#B91C1C", bg="#FEE2E2")
+                            else:
+                                self.lbl_estado_red.config(text="🟡 Modo Local (Servidor detenido)", fg="#92400E", bg="#FEF3C7")
 
-        import threading
-        threading.Thread(target=_worker_red, daemon=True).start()
-        if self.winfo_exists() and session_mgr.sesion_activa:
-            self.after(10000, self._actualizar_estado_red)
+                    self._ui_dispatcher.publicar(_aplicar_ui)
+                except Exception:
+                    self._ui_dispatcher.publicar(lambda: self._inflight.__setitem__("red", False))
 
-    def _actualizar_notificaciones_admin(self):
-        try:
-            if hasattr(self, 'btn_notif_liq') and self.btn_notif_liq.winfo_exists():
+            threading.Thread(target=_worker_red, daemon=True, name="VmPOS-DashRed").start()
+
+        if reprogramar and self.winfo_exists() and session_mgr.sesion_activa:
+            self._programar_timer("red", 10000, self._actualizar_estado_red)
+
+    def _actualizar_notificaciones_admin(self, reprogramar=True):
+        if hasattr(self, 'btn_notif_liq') and not self._inflight.get("notif_admin"):
+            self._inflight["notif_admin"] = True
+
+            def _worker_notif():
                 activas = []
                 try:
                     try:
@@ -598,75 +710,106 @@ class VmPOSDashboard(tk.Toplevel):
 
                 if not activas and getattr(api, "token", None):
                     try:
-                        resp = api.get("/nomina/solicitudes-pendientes")
+                        resp = api.get("/nomina/solicitudes-pendientes", timeout=3.0)
                         if resp.status_code == 200:
                             solicitudes = resp.json()
                             activas = [s for s in solicitudes if s.get("activa", True)]
                     except Exception:
                         pass
 
-                if activas:
-                    cant = len(activas)
-                    nombres = ", ".join((s.get("nombre_completo") or s.get("usuario", "")) for s in activas[:2])
-                    total_liq = sum(float(s.get("saldo_pendiente", s.get("comisiones_pendientes", 0.0)) or 0.0) for s in activas)
-                    txt = f"🔔 {cant} Solicitud{'es' if cant > 1 else ''}: {nombres} (${total_liq:,.0f}) [Liquidar]"
-                    self.btn_notif_liq.config(
-                        text=txt,
-                        bg=self.t["btn_warning_bg"],
-                        fg=self.t["btn_warning_fg"],
-                        activebackground=self.t["btn_warning_hover"],
-                        activeforeground=self.t["btn_warning_fg"]
-                    )
-                else:
-                    self.btn_notif_liq.config(
-                        text="✅ Sin solicitudes pendientes",
-                        bg=self.t["btn_secondary_bg"],
-                        fg=self.t["btn_secondary_fg"],
-                        activebackground=self.t["btn_secondary_hover"],
-                        activeforeground=self.t["btn_secondary_fg"]
-                    )
-        except Exception as e:
-            print("Error en notificaciones admin:", e)
-        finally:
-            if hasattr(self, 'btn_notif_liq') and self.winfo_exists() and session_mgr.sesion_activa:
-                self.after(5000, self._actualizar_notificaciones_admin)
+                def _aplicar():
+                    self._inflight["notif_admin"] = False
+                    if not (hasattr(self, 'btn_notif_liq') and self.btn_notif_liq.winfo_exists()):
+                        return
+                    if activas:
+                        cant = len(activas)
+                        nombres = ", ".join((s.get("nombre_completo") or s.get("usuario", "")) for s in activas[:2])
+                        total_liq = sum(float(s.get("saldo_pendiente", s.get("comisiones_pendientes", 0.0)) or 0.0) for s in activas)
+                        txt = f"🔔 {cant} Solicitud{'es' if cant > 1 else ''}: {nombres} (${total_liq:,.0f}) [Liquidar]"
+                        self.btn_notif_liq.config(
+                            text=txt,
+                            bg=self.t["btn_warning_bg"],
+                            fg=self.t["btn_warning_fg"],
+                            activebackground=self.t["btn_warning_hover"],
+                            activeforeground=self.t["btn_warning_fg"]
+                        )
+                    else:
+                        self.btn_notif_liq.config(
+                            text="✅ Sin solicitudes pendientes",
+                            bg=self.t["btn_secondary_bg"],
+                            fg=self.t["btn_secondary_fg"],
+                            activebackground=self.t["btn_secondary_hover"],
+                            activeforeground=self.t["btn_secondary_fg"]
+                        )
+
+                self._ui_dispatcher.publicar(_aplicar)
+
+            threading.Thread(target=_worker_notif, daemon=True, name="VmPOS-DashNotif").start()
+
+        if reprogramar and hasattr(self, 'btn_notif_liq') and self.winfo_exists() and session_mgr.sesion_activa:
+            self._programar_timer("notif_admin", 5000, self._actualizar_notificaciones_admin)
 
     def _cerrar_sesion(self):
         """Cierra la sesión actual y vuelve a la pantalla de login in-process de forma segura."""
+        if session_mgr.hay_operaciones_criticas_activas():
+            messagebox.showwarning(
+                "Operación en curso",
+                "Hay una venta o transacción financiera procesándose en este momento.\n\nEspera unos segundos a que finalice antes de cerrar sesión.",
+                parent=self,
+            )
+            return
         if messagebox.askyesno("Cerrar Sesión", "¿Deseas cerrar la sesión activa y volver al inicio de sesión?", parent=self):
+            self._limpiar_recursos_dashboard()
             session_mgr.cerrar_sesion(root_window=self, lanzar_login=True, login_window=getattr(self, "login_window", None))
 
     def _salir_sistema(self):
         """Sale completamente del sistema VmPOS tras confirmación del usuario."""
+        if session_mgr.hay_operaciones_criticas_activas():
+            messagebox.showwarning(
+                "Operación en curso",
+                "Hay una venta o transacción financiera procesándose en este momento.\n\nNo se puede cerrar hasta que concluya de forma segura.",
+                parent=self,
+            )
+            return
         if messagebox.askyesno("Salir de VmPOS", "¿Estás seguro que deseas salir completamente del sistema?", parent=self):
-            try:
-                if hasattr(business_mgr, "_listeners") and self.refrescar_identidad_negocio in business_mgr._listeners:
-                    business_mgr._listeners.remove(self.refrescar_identidad_negocio)
-            except Exception:
-                pass
+            self._limpiar_recursos_dashboard()
             session_mgr.cerrar_sesion(root_window=self, lanzar_login=False, login_window=getattr(self, "login_window", None))
 
-    def _actualizar_comision_empleado(self):
-        try:
-            if hasattr(self, 'lbl_comision') and self.lbl_comision.winfo_exists():
+    def _actualizar_comision_empleado(self, reprogramar=True):
+        if hasattr(self, 'lbl_comision') and not self._inflight.get("comision"):
+            self._inflight["comision"] = True
+            uid = self.datos_usuario.get("id")
+            uname = self.usuario
+            urol = self.rol_usuario
+
+            def _worker_com():
+                resumen = {}
                 try:
-                    from interface.nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
-                except ImportError:
-                    from nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
-                uid = self.datos_usuario.get("id")
-                resumen = obtener_resumen_ventas_y_recaudo_empleado(
-                    usuario_id=int(uid) if uid and str(uid).isdigit() else None,
-                    usuario_nombre=self.usuario,
-                    rol=self.rol_usuario
-                )
-                recaudo_hoy = float(resumen.get("recaudado_hoy", 0.0))
-                nom_pend = float(resumen.get("nomina_por_cobrar", 0.0))
-                self.lbl_comision.config(text=f"💰 Recaudado hoy: ${recaudo_hoy:,.0f} COP | Nómina pend.: ${nom_pend:,.0f} COP")
-        except Exception as e:
-            print("Error actualizando comisión:", e)
-        finally:
-            if hasattr(self, 'lbl_comision') and self.winfo_exists():
-                self.after(5000, self._actualizar_comision_empleado)
+                    try:
+                        from interface.nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
+                    except ImportError:
+                        from nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
+                    resumen = obtener_resumen_ventas_y_recaudo_empleado(
+                        usuario_id=int(uid) if uid and str(uid).isdigit() else None,
+                        usuario_nombre=uname,
+                        rol=urol,
+                    )
+                except Exception as e:
+                    print("Error actualizando comisión:", e)
+
+                def _aplicar():
+                    self._inflight["comision"] = False
+                    if hasattr(self, 'lbl_comision') and self.lbl_comision.winfo_exists():
+                        recaudo_hoy = float(resumen.get("recaudado_hoy", 0.0) or 0.0)
+                        nom_pend = float(resumen.get("nomina_por_cobrar", 0.0) or 0.0)
+                        self.lbl_comision.config(text=f"💰 Recaudado hoy: ${recaudo_hoy:,.0f} COP | Nómina pend.: ${nom_pend:,.0f} COP")
+
+                self._ui_dispatcher.publicar(_aplicar)
+
+            threading.Thread(target=_worker_com, daemon=True, name="VmPOS-DashCom").start()
+
+        if reprogramar and hasattr(self, 'lbl_comision') and self.winfo_exists() and session_mgr.sesion_activa:
+            self._programar_timer("comision", 5000, self._actualizar_comision_empleado)
 
     def _pedir_liquidacion(self):
         try:
@@ -706,8 +849,8 @@ class VmPOSDashboard(tk.Toplevel):
                 fecha_actual = now.strftime("%d/%m/%Y")
                 hora_actual = now.strftime("%H:%M:%S")
                 self.lbl_fecha_hora.config(text=f"📅 {fecha_actual} • 🕐 {hora_actual}")
-                # Programar la siguiente actualización en 1 segundo
-                self.after(1000, self._actualizar_fecha_hora)
+                # Programar la siguiente actualización en 1 segundo sin duplicar
+                self._programar_timer("reloj", 1000, self._actualizar_fecha_hora)
         except Exception as e:
             print(f"Error actualizando fecha/hora: {e}")
 
@@ -1057,18 +1200,19 @@ class VmPOSDashboard(tk.Toplevel):
 
     def _actualizar_estadisticas(self):
         """Actualiza todas las estadísticas del dashboard en segundo plano sin congelar la interfaz."""
+        if self._inflight.get("stats_gen"):
+            return
+        self._inflight["stats_gen"] = True
+
         def _worker():
             try:
                 datos = self._obtener_datos_dashboard()
-                try:
-                    if self.winfo_exists():
-                        self.after(0, lambda: self._aplicar_datos_dashboard(datos))
-                except (tk.TclError, Exception):
-                    pass
+                self._ui_dispatcher.publicar(lambda: (self._inflight.__setitem__("stats_gen", False), self._aplicar_datos_dashboard(datos)))
             except Exception as e:
                 print(f"Error obteniendo estadísticas en segundo plano: {e}")
+                self._ui_dispatcher.publicar(lambda: self._inflight.__setitem__("stats_gen", False))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker, daemon=True, name="VmPOS-DashStats").start()
 
     def _formato_peso(self, valor):
         """Formatea un valor numérico al formato peso colombiano."""
@@ -1080,11 +1224,10 @@ class VmPOSDashboard(tk.Toplevel):
     def _programa_actualizacion_stats(self):
         """Programa la próxima actualización de estadísticas."""
         try:
-            if self.winfo_exists():
+            if self.winfo_exists() and session_mgr.sesion_activa:
                 self._actualizar_estadisticas()
-                self.after(30000, self._programa_actualizacion_stats)
+                self._programar_timer("stats_gen", 30000, self._programa_actualizacion_stats)
         except tk.TclError:
-            # Ventana ya cerrada
             pass
 
     def _create_main_content(self):
@@ -1305,39 +1448,56 @@ class VmPOSDashboard(tk.Toplevel):
         self._actualizar_estadisticas_empleado()
         self._actualizar_estado_turno()
 
-    def _actualizar_estado_turno(self):
-        """Actualiza el aviso del turno del operario desde el estado del servidor."""
-        try:
-            resp = api.get("/turnos/estado-actual")
-            if resp.status_code != 200:
-                return
-            mi_turno = resp.json().get("mi_turno") or {}
-            estado = mi_turno.get("estado", "FUERA_DE_TURNO")
-            colores = {
-                "EN_TURNO": "#2563EB", "DISPONIBLE": "#059669",
-                "OCUPADO": "#D97706", "ALMUERZO": "#EA580C",
-                "FUERA_DE_TURNO": "#64748B"
-            }
-            iconos = {"EN_TURNO": "🔵", "DISPONIBLE": "🟢", "OCUPADO": "🟡", "ALMUERZO": "🟠"}
-            etiqueta = f"{iconos.get(estado, '⚪')} {estado.replace('_', ' ')}"
-            self.lbl_estado_turno.config(text=etiqueta, fg=colores.get(estado, "#64748B"))
-            self.lbl_posicion_turno.config(text=f"Turno #{mi_turno.get('posicion', '--')}")
+    def _actualizar_estado_turno(self, reprogramar=True):
+        """Actualiza el aviso del turno del operario en segundo plano sin bloquear el hilo UI."""
+        if not self._inflight.get("turno"):
+            self._inflight["turno"] = True
 
-            if estado == "OCUPADO":
-                self.btn_estado_turno.config(text="🟢 MARCAR DISPONIBLE")
-            else:
-                self.btn_estado_turno.config(text="🟡 MARCAR OCUPADO")
-            if estado == "ALMUERZO":
-                self.btn_almuerzo_turno.config(text="🚀 REGRESÉ DE ALMUERZO")
-                self.btn_estado_turno.config(state="disabled")
-            else:
-                self.btn_almuerzo_turno.config(text="🍱 SALIR A ALMUERZO")
-                self.btn_estado_turno.config(state="normal")
-        except Exception as e:
-            print("Error actualizando estado de turno:", e)
-        finally:
-            if self.winfo_exists():
-                self.after(2500, self._actualizar_estado_turno)
+            def _worker_turno():
+                payload = None
+                try:
+                    resp = api.get("/turnos/estado-actual", timeout=3.0)
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                except Exception as e:
+                    print("Error actualizando estado de turno:", e)
+
+                def _aplicar():
+                    self._inflight["turno"] = False
+                    if not (payload and self.winfo_exists() and hasattr(self, "lbl_estado_turno") and self.lbl_estado_turno.winfo_exists()):
+                        return
+                    try:
+                        mi_turno = payload.get("mi_turno") or {}
+                        estado = mi_turno.get("estado", "FUERA_DE_TURNO")
+                        colores = {
+                            "EN_TURNO": "#2563EB", "DISPONIBLE": "#059669",
+                            "OCUPADO": "#D97706", "ALMUERZO": "#EA580C",
+                            "FUERA_DE_TURNO": "#64748B"
+                        }
+                        iconos = {"EN_TURNO": "🔵", "DISPONIBLE": "🟢", "OCUPADO": "🟡", "ALMUERZO": "🟠"}
+                        etiqueta = f"{iconos.get(estado, '⚪')} {estado.replace('_', ' ')}"
+                        self.lbl_estado_turno.config(text=etiqueta, fg=colores.get(estado, "#64748B"))
+                        self.lbl_posicion_turno.config(text=f"Turno #{mi_turno.get('posicion', '--')}")
+
+                        if estado == "OCUPADO":
+                            self.btn_estado_turno.config(text="🟢 MARCAR DISPONIBLE")
+                        else:
+                            self.btn_estado_turno.config(text="🟡 MARCAR OCUPADO")
+                        if estado == "ALMUERZO":
+                            self.btn_almuerzo_turno.config(text="🚀 REGRESÉ DE ALMUERZO")
+                            self.btn_estado_turno.config(state="disabled")
+                        else:
+                            self.btn_almuerzo_turno.config(text="🍱 SALIR A ALMUERZO")
+                            self.btn_estado_turno.config(state="normal")
+                    except Exception:
+                        pass
+
+                self._ui_dispatcher.publicar(_aplicar)
+
+            threading.Thread(target=_worker_turno, daemon=True, name="VmPOS-DashTurno").start()
+
+        if reprogramar and self.winfo_exists() and session_mgr.sesion_activa:
+            self._programar_timer("turno", 2500, self._actualizar_estado_turno)
 
     def _alternar_estado_turno(self):
         try:
@@ -1347,7 +1507,7 @@ class VmPOSDashboard(tk.Toplevel):
             if resp.status_code != 200:
                 messagebox.showerror("Turno", resp.json().get("detail", resp.text), parent=self)
             else:
-                self._actualizar_estado_turno()
+                self._actualizar_estado_turno(reprogramar=False)
         except Exception as e:
             messagebox.showerror("Turno", str(e), parent=self)
 
@@ -1359,7 +1519,7 @@ class VmPOSDashboard(tk.Toplevel):
             if resp.status_code != 200:
                 messagebox.showerror("Almuerzo", resp.json().get("detail", resp.text), parent=self)
             else:
-                self._actualizar_estado_turno()
+                self._actualizar_estado_turno(reprogramar=False)
         except Exception as e:
             messagebox.showerror("Almuerzo", str(e), parent=self)
 
@@ -1631,19 +1791,52 @@ class VmPOSDashboard(tk.Toplevel):
         cargar_datos()
 
     def _actualizar_estadisticas_empleado(self):
-        try:
-            self._actualizar_estadisticas_empleado_local()
-        except Exception as e:
-            print("Error actualizando estadísticas empleado:", e)
-        finally:
-            try:
-                if self.winfo_exists():
-                    self.after(10000, self._actualizar_estadisticas_empleado)
-            except Exception:
-                pass
+        """Programa la actualización periódica única de indicadores del empleado en segundo plano."""
+        self._refrescar_estadisticas_empleado_async(reprogramar=True)
+
+    def _refrescar_estadisticas_empleado_async(self, reprogramar=False):
+        if not self._inflight.get("stats_emp"):
+            self._inflight["stats_emp"] = True
+            usr_id = self.datos_usuario.get("id")
+            uname = self.usuario
+            urol = self.rol_usuario
+            es_op = getattr(self, "es_operario", False) or str(urol).lower() in ("operario", "operador")
+            tiene_tok = bool(getattr(api, "token", None))
+
+            def _worker_emp():
+                resumen = {}
+                dash_srv = {}
+                try:
+                    try:
+                        from interface.nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
+                    except ImportError:
+                        from nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
+                    resumen = obtener_resumen_ventas_y_recaudo_empleado(
+                        usuario_id=int(usr_id) if usr_id and str(usr_id).isdigit() else None,
+                        usuario_nombre=uname,
+                        rol=urol,
+                    )
+                    if es_op and tiene_tok:
+                        r_op = api.get("/nomina/mi-dashboard-operario", timeout=3.0)
+                        if r_op is not None and r_op.status_code == 200 and isinstance(r_op.json(), dict):
+                            dash_srv = r_op.json()
+                except Exception as e:
+                    print("Error obteniendo estadísticas empleado:", e)
+
+                def _aplicar():
+                    self._inflight["stats_emp"] = False
+                    if self.winfo_exists():
+                        self._aplicar_estadisticas_empleado_ui(resumen, dash_srv)
+
+                self._ui_dispatcher.publicar(_aplicar)
+
+            threading.Thread(target=_worker_emp, daemon=True, name="VmPOS-DashEmp").start()
+
+        if reprogramar and self.winfo_exists() and session_mgr.sesion_activa:
+            self._programar_timer("stats_emp", 10000, self._actualizar_estadisticas_empleado)
 
     def _actualizar_estadisticas_empleado_local(self):
-        """Calcula y actualiza en tiempo real los indicadores de clientes y nómina del empleado (Fase 6)."""
+        """Calcula y actualiza de forma compatible los indicadores del empleado (consulta y aplicación)."""
         try:
             try:
                 from interface.nomina_manager import obtener_resumen_ventas_y_recaudo_empleado
@@ -1656,9 +1849,8 @@ class VmPOSDashboard(tk.Toplevel):
                 usuario_nombre=self.usuario,
                 rol=self.rol_usuario
             )
-
+            dash_srv = {}
             if getattr(self, "es_operario", False) or str(self.rol_usuario).lower() in ("operario", "operador"):
-                dash_srv = {}
                 try:
                     if getattr(api, "token", None):
                         r_op = api.get("/nomina/mi-dashboard-operario", timeout=3.0)
@@ -1666,7 +1858,16 @@ class VmPOSDashboard(tk.Toplevel):
                             dash_srv = r_op.json()
                 except Exception:
                     dash_srv = {}
+            self._aplicar_estadisticas_empleado_ui(resumen, dash_srv)
+        except Exception as e:
+            print("Error en estadísticas de empleado:", e)
 
+    def _aplicar_estadisticas_empleado_ui(self, resumen, dash_srv=None):
+        """Aplica en el hilo principal los datos ya consultados de estadísticas y asistencia del empleado."""
+        try:
+            resumen = resumen or {}
+            dash_srv = dash_srv or {}
+            if getattr(self, "es_operario", False) or str(self.rol_usuario).lower() in ("operario", "operador"):
                 src = dash_srv if dash_srv else resumen
                 clientes_hoy = int(src.get("clientes_atendidos_hoy", 0) or 0)
                 servicios_hoy = src.get("servicios_realizados_hoy", 0)
@@ -1715,54 +1916,69 @@ class VmPOSDashboard(tk.Toplevel):
                             self.banner_op_devueltas.pack_forget()
                     except Exception:
                         pass
+            else:
+                ventas_hoy = int(resumen.get("ventas_hoy_cantidad", 0))
+                por_cobrar = float(resumen.get("por_cobrar_clientes", 0.0))
+                total_pagado = float(resumen.get("total_pagado_clientes", 0.0))
+                recaudado_hoy = float(resumen.get("recaudado_hoy", 0.0))
+                nomina_pend = float(resumen.get("nomina_por_cobrar", 0.0))
+                nomina_pagada = float(resumen.get("nomina_total_pagado", 0.0))
+                nomina_hoy = float(resumen.get("nomina_devengado_hoy", 0.0))
+                porc_com = float(resumen.get("porcentaje_comision", 0.0))
+                com_pend = float(resumen.get("comision_pendiente", 0.0))
+                com_pag = float(resumen.get("comision_pagada", 0.0))
+                com_esp = float(resumen.get("comision_en_espera_caja", 0.0))
+                tot_vend = float(resumen.get("total_vendido", 0.0))
 
-                self._verificar_asistencia()
-                return
-
-            ventas_hoy = int(resumen.get("ventas_hoy_cantidad", 0))
-            por_cobrar = float(resumen.get("por_cobrar_clientes", 0.0))
-            total_pagado = float(resumen.get("total_pagado_clientes", 0.0))
-            recaudado_hoy = float(resumen.get("recaudado_hoy", 0.0))
-            nomina_pend = float(resumen.get("nomina_por_cobrar", 0.0))
-            nomina_pagada = float(resumen.get("nomina_total_pagado", 0.0))
-            nomina_hoy = float(resumen.get("nomina_devengado_hoy", 0.0))
-            porc_com = float(resumen.get("porcentaje_comision", 0.0))
-            com_pend = float(resumen.get("comision_pendiente", 0.0))
-            com_pag = float(resumen.get("comision_pagada", 0.0))
-            com_esp = float(resumen.get("comision_en_espera_caja", 0.0))
-            tot_vend = float(resumen.get("total_vendido", 0.0))
-
-            if hasattr(self, 'lbl_emp_por_cobrar') and self.lbl_emp_por_cobrar.winfo_exists():
-                self.lbl_emp_por_cobrar.config(text=f"${por_cobrar:,.0f} COP")
-            if hasattr(self, 'lbl_emp_total_pagado') and self.lbl_emp_total_pagado.winfo_exists():
-                self.lbl_emp_total_pagado.config(text=f"${total_pagado:,.0f} COP")
-            if hasattr(self, 'lbl_emp_ventas') and self.lbl_emp_ventas.winfo_exists():
-                self.lbl_emp_ventas.config(text=str(ventas_hoy))
-            if hasattr(self, 'lbl_emp_comision') and self.lbl_emp_comision.winfo_exists():
-                if self.es_operario:
-                    self.lbl_emp_comision.config(text=f"${tot_vend:,.0f} COP")
-                else:
-                    self.lbl_emp_comision.config(text=f"${recaudado_hoy:,.0f} COP")
-            if hasattr(self, 'lbl_emp_comision_sub') and self.lbl_emp_comision_sub.winfo_exists():
-                if self.es_operario:
-                    self.lbl_emp_comision_sub.config(text=f"Comisión {porc_com:.0f}% | En caja: ${com_esp:,.0f}")
-                else:
-                    self.lbl_emp_comision_sub.config(text="Efectivo + Transf. + Abonos hoy")
-            if hasattr(self, 'lbl_emp_nomina_pend') and self.lbl_emp_nomina_pend.winfo_exists():
-                self.lbl_emp_nomina_pend.config(text=f"${nomina_pend:,.0f} COP")
-            if hasattr(self, 'lbl_emp_nomina_pagada_sub') and self.lbl_emp_nomina_pagada_sub.winfo_exists():
-                self.lbl_emp_nomina_pagada_sub.config(
-                    text=(
-                        f"Com. Pend: ${com_pend:,.0f} | Dev. hoy: ${nomina_hoy:,.0f} | Pagado: ${max(nomina_pagada, com_pag):,.0f} COP"
-                        if (self.es_operario or porc_com > 0)
-                        else f"Devengado hoy: ${nomina_hoy:,.0f} COP | Pagado: ${nomina_pagada:,.0f} COP"
+                if hasattr(self, 'lbl_emp_por_cobrar') and self.lbl_emp_por_cobrar.winfo_exists():
+                    self.lbl_emp_por_cobrar.config(text=f"${por_cobrar:,.0f} COP")
+                if hasattr(self, 'lbl_emp_total_pagado') and self.lbl_emp_total_pagado.winfo_exists():
+                    self.lbl_emp_total_pagado.config(text=f"${total_pagado:,.0f} COP")
+                if hasattr(self, 'lbl_emp_ventas') and self.lbl_emp_ventas.winfo_exists():
+                    self.lbl_emp_ventas.config(text=str(ventas_hoy))
+                if hasattr(self, 'lbl_emp_comision') and self.lbl_emp_comision.winfo_exists():
+                    if self.es_operario:
+                        self.lbl_emp_comision.config(text=f"${tot_vend:,.0f} COP")
+                    else:
+                        self.lbl_emp_comision.config(text=f"${recaudado_hoy:,.0f} COP")
+                if hasattr(self, 'lbl_emp_comision_sub') and self.lbl_emp_comision_sub.winfo_exists():
+                    if self.es_operario:
+                        self.lbl_emp_comision_sub.config(text=f"Comisión {porc_com:.0f}% | En caja: ${com_esp:,.0f}")
+                    else:
+                        self.lbl_emp_comision_sub.config(text="Efectivo + Transf. + Abonos hoy")
+                if hasattr(self, 'lbl_emp_nomina_pend') and self.lbl_emp_nomina_pend.winfo_exists():
+                    self.lbl_emp_nomina_pend.config(text=f"${nomina_pend:,.0f} COP")
+                if hasattr(self, 'lbl_emp_nomina_pagada_sub') and self.lbl_emp_nomina_pagada_sub.winfo_exists():
+                    self.lbl_emp_nomina_pagada_sub.config(
+                        text=(
+                            f"Com. Pend: ${com_pend:,.0f} | Dev. hoy: ${nomina_hoy:,.0f} | Pagado: ${max(nomina_pagada, com_pag):,.0f} COP"
+                            if (self.es_operario or porc_com > 0)
+                            else f"Devengado hoy: ${nomina_hoy:,.0f} COP | Pagado: ${nomina_pagada:,.0f} COP"
+                        )
                     )
-                )
-            if hasattr(self, 'lbl_emp_mes') and self.lbl_emp_mes.winfo_exists():
-                self.lbl_emp_mes.config(text=f"${max(nomina_pagada, com_pag):,.0f} COP")
+                if hasattr(self, 'lbl_emp_mes') and self.lbl_emp_mes.winfo_exists():
+                    self.lbl_emp_mes.config(text=f"${max(nomina_pagada, com_pag):,.0f} COP")
 
-            # Actualizar indicador de asistencia
-            self._verificar_asistencia()
+            # Aplicar indicador de asistencia con el mismo resumen ya calculado (sin segunda consulta SQLite)
+            estado_asist = resumen.get("asistencia_estado", "No registrada")
+            sal_gen = bool(resumen.get("salario_diario_generado_hoy", False))
+            if hasattr(self, 'lbl_asistencia_status') and self.lbl_asistencia_status.winfo_exists():
+                if estado_asist == "Presente":
+                    det_sal = " • Salario diario generado" if sal_gen else ""
+                    self.lbl_asistencia_status.config(
+                        text=f"✅ ASISTENCIA DE HOY CONFIRMADA ({estado_asist}){det_sal} • Recaudo diario activo",
+                        fg=self.t.get("btn_success_bg", "#059669")
+                    )
+                elif "Sin Venta" in str(estado_asist):
+                    self.lbl_asistencia_status.config(
+                        text="⏳ ASISTENCIA MARCADA (SIN VENTA) • Procesa tu primera venta válida del día para activar tu salario diario.",
+                        fg=self.t.get("warning", "#D97706")
+                    )
+                else:
+                    self.lbl_asistencia_status.config(
+                        text="⏳ ASISTENCIA PENDIENTE • Para confirmar tu asistencia y cargar tu recaudo diario, procesa al menos una venta.",
+                        fg=self.t.get("warning", "#D97706")
+                    )
         except Exception as e:
             print("Error en estadísticas de empleado:", e)
 
@@ -1989,6 +2205,10 @@ class VmPOSDashboard(tk.Toplevel):
             alerta.configure(bg=self.t["bg_app"])
             alerta.resizable(False, False)
             alerta.grab_set()
+            alerta.protocol(
+                "WM_DELETE_WINDOW",
+                lambda w=alerta: (w.grab_release(), w.destroy()),
+            )
 
             # Centrar la ventana de alerta
             alerta.update_idletasks()
@@ -2074,7 +2294,10 @@ class VmPOSDashboard(tk.Toplevel):
             if self.rol_usuario:
                 env["VMPOS_ROL"] = str(self.rol_usuario)
 
-            proc = subprocess.Popen(args, env=env)
+            kwargs_pop = {"env": env}
+            if sys.platform == "win32":
+                kwargs_pop["creationflags"] = 0x08000000
+            proc = subprocess.Popen(args, **kwargs_pop)
             session_mgr.registrar_subproceso(proc, nombre=nombre_display)
             return proc
         except Exception as e:
@@ -2247,6 +2470,10 @@ class VmPOSDashboard(tk.Toplevel):
             ventana_gastos.configure(bg="#FFF3E0")
             ventana_gastos.transient(self)
             ventana_gastos.grab_set()
+            ventana_gastos.protocol(
+                "WM_DELETE_WINDOW",
+                lambda w=ventana_gastos: (w.grab_release(), w.destroy()),
+            )
 
             # Centrar ventana
             ventana_gastos.update_idletasks()
@@ -2443,9 +2670,10 @@ class VmPOSDashboard(tk.Toplevel):
             
             action = actions.get(nombre)
             if action:
+                monitor_estabilidad.registrar_modulo_activo(nombre)
                 # Actualizar estadísticas antes de abrir módulo
                 if nombre in ["Ventas", "Inventario", "Gastos", "Caja", "Gestión Ventas", "Contabilidad"]:
-                    self.after(1000, self._actualizar_estadisticas)
+                    self._programar_timer("stats_delay_mod", 1000, self._actualizar_estadisticas)
                 action()
             else:
                 messagebox.showwarning("⚠️ Módulo no disponible", f"El módulo {nombre} no está disponible aún.")

@@ -399,8 +399,32 @@ class ContabilidadApp:
         self._construir_cierre_de_caja()
 
         # Abrir pantalla inicial
+        self._after_btn_id = None
+        self.root.protocol("WM_DELETE_WINDOW", self._cerrar_contabilidad)
+        self.root.bind("<Destroy>", lambda e: self._limpiar_recursos_contab() if getattr(e, "widget", None) is self.root else None, add="+")
         self.cambiar_vista("resumen")
         self.actualizar_todo()
+
+    def _limpiar_recursos_contab(self):
+        if getattr(self, "_after_btn_id", None):
+            try:
+                if self.root.winfo_exists():
+                    self.root.after_cancel(self._after_btn_id)
+            except Exception:
+                pass
+            self._after_btn_id = None
+        try:
+            session_mgr.cancelar_timers(self.root)
+        except Exception:
+            pass
+
+    def _cerrar_contabilidad(self):
+        self._limpiar_recursos_contab()
+        try:
+            if self.root.winfo_exists():
+                self.root.destroy()
+        except Exception:
+            pass
 
     # --------------------------------------------------------------------------
     # 1. HEADER Y BARRA DE NAVEGACIÓN
@@ -505,7 +529,15 @@ class ContabilidadApp:
         try:
             self.actualizar_todo()
         finally:
-            self.root.after(300, lambda: self.btn_actualizar.config(text="🔄 Actualizar", state="normal"))
+            if self.root.winfo_exists():
+                self._after_btn_id = self.root.after(
+                    300,
+                    lambda: (
+                        self.btn_actualizar.config(text="🔄 Actualizar", state="normal")
+                        if (self.root.winfo_exists() and self.btn_actualizar.winfo_exists())
+                        else None
+                    ),
+                )
 
     def _on_cambio_periodo(self, event=None):
         sel = self.combo_periodo.get()

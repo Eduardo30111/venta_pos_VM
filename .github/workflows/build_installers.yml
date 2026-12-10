@@ -30,7 +30,7 @@ jobs:
 
       - name: Ejecutar suite completa de pruebas de backend, seguridad, E2E y respaldo
         run: |
-          python -m unittest tests/test_idempotencia_global.py tests/test_seguridad_rehash.py tests/test_proveedor_phantom_balance.py tests/test_compra_ajuste_stock.py tests/test_auditoria_idempotencia_exhaustiva.py tests/test_seguridad_usuarios_db.py tests/test_seguridad_activacion_admin.py tests/test_migraciones_excepciones.py tests/test_escenarios_empresariales_e2e.py tests/test_seguridad_rbac_y_auditoria.py tests/test_backup_y_restauracion.py tests/test_cajon_cambio_windows.py tests/test_ajustar_saldo_deuda_proveedor.py tests/test_proveedores_fechas_dinero_mas.py tests/test_kpis_diarios_y_sincronizacion_liq.py tests/test_auditoria_contable_integral.py tests/test_control_fondos_origen_dinero.py tests/test_historial_ventas_producto_catalogo.py tests/test_venta_proveedor_y_notificacion_error.py tests/test_notificaciones_sistema_global.py tests/test_flujo_operario_caja_comisiones_catalogos.py tests/test_ajustes_finales_comisiones_catalogos_ventanas.py tests/test_auditoria_v419_operarios_comisiones_devoluciones_productos.py tests/test_auditoria_flujo_fondos_contabilidad_v4110.py tests/test_liquidar_nomina_proveedores_ui.py tests/test_fiados_sin_bloqueos_y_login_ojo.py
+          python -m unittest tests/test_idempotencia_global.py tests/test_seguridad_rehash.py tests/test_proveedor_phantom_balance.py tests/test_compra_ajuste_stock.py tests/test_auditoria_idempotencia_exhaustiva.py tests/test_seguridad_usuarios_db.py tests/test_seguridad_activacion_admin.py tests/test_migraciones_excepciones.py tests/test_escenarios_empresariales_e2e.py tests/test_seguridad_rbac_y_auditoria.py tests/test_backup_y_restauracion.py tests/test_cajon_cambio_windows.py tests/test_ajustar_saldo_deuda_proveedor.py tests/test_proveedores_fechas_dinero_mas.py tests/test_kpis_diarios_y_sincronizacion_liq.py tests/test_auditoria_contable_integral.py tests/test_control_fondos_origen_dinero.py tests/test_historial_ventas_producto_catalogo.py tests/test_venta_proveedor_y_notificacion_error.py tests/test_notificaciones_sistema_global.py tests/test_flujo_operario_caja_comisiones_catalogos.py tests/test_ajustes_finales_comisiones_catalogos_ventanas.py tests/test_auditoria_v419_operarios_comisiones_devoluciones_productos.py tests/test_auditoria_flujo_fondos_contabilidad_v4110.py tests/test_liquidar_nomina_proveedores_ui.py tests/test_fiados_sin_bloqueos_y_login_ojo.py tests/test_estabilidad_windows_cierre_y_rendimiento.py
 
   build-macos:
     name: Compilar Instalador macOS (.dmg y .zip)
@@ -108,9 +108,9 @@ jobs:
       - name: Verificar artefactos generados en Windows
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist/VmPOS_Setup_v4.1.11.exe")) { throw "Falta dist/VmPOS_Setup_v4.1.11.exe" }
+          if (-not (Test-Path "dist/VmPOS_Setup_v4.1.12.exe")) { throw "Falta dist/VmPOS_Setup_v4.1.12.exe" }
           if (-not (Test-Path "dist/VmPOS_Windows_Portable.zip")) { throw "Falta dist/VmPOS_Windows_Portable.zip" }
-          Get-Item dist/VmPOS_Setup_v4.1.11.exe, dist/VmPOS_Windows_Portable.zip | Select-Object Name, Length
+          Get-Item dist/VmPOS_Setup_v4.1.12.exe, dist/VmPOS_Windows_Portable.zip | Select-Object Name, Length
 
       - name: Subir artefactos de Windows a GitHub Actions
         uses: actions/upload-artifact@v4
@@ -118,7 +118,7 @@ jobs:
           name: VmPOS-Windows-Instalador
           if-no-files-found: error
           path: |
-            dist/VmPOS_Setup_v4.1.11.exe
+            dist/VmPOS_Setup_v4.1.12.exe
             dist/VmPOS_Windows_Portable.zip
 
   publish-release:
@@ -147,7 +147,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ github.ref_name }}
-          name: "VmPOS ${{ github.ref_name }} — Sincronización Total, Seguridad y Activación Oficial"
+          name: "VmPOS ${{ github.ref_name }} — Estabilidad Windows, Cierre Seguro y Rendimiento"
           body: |
             ## 🚀 VmPOS ${{ github.ref_name }} — Instaladores Oficiales Centralizados
 
@@ -158,13 +158,11 @@ jobs:
             - **macOS (Paquete .zip)**: `VmPOS_macOS.zip` (Distribución nativa macOS)
 
             ---
-            ### ✨ Novedades Principales ${{ github.ref_name }}:
-            - **Activación Inicial Segura**: Asistente de primer arranque para definir credenciales de administrador personalizadas con validación de fortaleza.
-            - **Eliminación de Contraseña Predeterminada**: Bloqueo estricto y solicitud obligatoria de cambio de contraseña ante claves temporales (`admin123`).
-            - **Sincronización Total Multicaja en Tiempo Real**: Computadoras Windows y macOS comparten la misma base central sin dependencias de SQLite local para catálogo ni ventas.
-            - **Integridad Atómica de Fiados y Cartera**: Asociación automática e inmediata de ventas fiadas con saldo_pendiente del cliente y movimientos de cartera.
-            - **Abonos FIFO Con Trazabilidad Contable**: Descuento cronológico de deuda y medios de pago reales (Efectivo vs Banco).
-            - **Prevención de Ventas Duplicadas**: Bloqueo asíncrono con `idempotency_key`, protección contra clics repetidos, concurrencia simultánea y recuperación ante microcortes de red.
+            ### ✨ Mejoras Principales ${{ github.ref_name }}:
+            - **Cero Bloqueos en Jornada Prolongada**: Eliminación de multiplicación de temporizadores (`<FocusIn>`, alternado de tema y polling síncrono), eliminación de llamadas `ipconfig` sin ventana cada 10s en Windows y aislamiento por ventana en `session_mgr`.
+            - **Cierre 100% Seguro sin Administrador de Tareas**: Detención ordenada del servidor local embebido, demonio de sincronización y watchdog UI al pulsar `X` o `Salir`, protegiendo ventas en curso sin procesos huérfanos.
+            - **Impresión y Spooler Windows Acotados**: Envío asíncrono tras venta, enumeración de impresoras no bloqueante, timeout de 6s en spooler RAW y `CREATE_NO_WINDOW` en todos los subprocesos.
+            - **Diagnóstico Técnico Integrado (`vmpos_estabilidad.log`)**: Watchdog de respuesta de interfaz con registro automático de módulo, operación, CPU/RAM y trazas de hilos con redacción estricta de credenciales.
           draft: false
           prerelease: false
           files: |

@@ -26,6 +26,8 @@ FONT_EMOJI = "Apple Color Emoji" if sys.platform == "darwin" else "Segoe UI Emoj
 
 # Variable de control de sesión para asegurar una única reproducción por inicio de sesión
 _ULTIMA_VOZ_REPRODUCIDA = None
+_PYTTSX3_USADO_EN_HILO = False
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform.startswith("win") else 0
 
 def generar_saludo_bienvenida(nombre):
     """
@@ -82,10 +84,24 @@ def _reproducir_macos(mensaje):
         return False
 
 def _reproducir_pyttsx3(mensaje):
-    """Reproducción con pyttsx3 si la librería está disponible en el entorno."""
+    """Reproducción con pyttsx3 si la librería está disponible en el entorno (protegida contra bloqueos COM STA en Windows)."""
+    global _PYTTSX3_USADO_EN_HILO
+    if sys.platform.startswith("win") and _PYTTSX3_USADO_EN_HILO:
+        # En Windows SAPI5 COM STA, reutilizar el controlador pyttsx3 desde otro hilo secundario puede bloquear.
+        return False
+    pythoncom_mod = None
+    com_inicializado = False
     try:
+        if sys.platform.startswith("win"):
+            try:
+                import pythoncom as pythoncom_mod  # type: ignore
+                pythoncom_mod.CoInitialize()
+                com_inicializado = True
+            except Exception:
+                pythoncom_mod = None
         import pyttsx3
         engine = pyttsx3.init()
+        _PYTTSX3_USADO_EN_HILO = True
         engine.setProperty('rate', 165)
         engine.setProperty('volume', 0.9)
         try:
@@ -102,6 +118,12 @@ def _reproducir_pyttsx3(mensaje):
         return True
     except Exception:
         return False
+    finally:
+        if com_inicializado and pythoncom_mod is not None:
+            try:
+                pythoncom_mod.CoUninitialize()
+            except Exception:
+                pass
 
 def _reproducir_windows_powershell(mensaje):
     """Reproducción nativa en Windows sin dependencias mediante PowerShell SAPI/System.Speech."""
@@ -117,7 +139,8 @@ def _reproducir_windows_powershell(mensaje):
             ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd_speech],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=8
+            timeout=8,
+            creationflags=_CREATE_NO_WINDOW,
         )
         if res.returncode == 0:
             return True
@@ -130,7 +153,8 @@ def _reproducir_windows_powershell(mensaje):
             ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd_sapi],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=8
+            timeout=8,
+            creationflags=_CREATE_NO_WINDOW,
         )
         return res.returncode == 0
     except Exception:

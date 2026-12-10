@@ -36,6 +36,7 @@ class APIClient:
         self.servidor_disponible = None
         self._ultimo_check_ts = 0.0
         self._client = None
+        self._clientes_retirados = []
         self._lock = threading.RLock()
         self.recargar_configuracion_red()
 
@@ -52,12 +53,33 @@ class APIClient:
                     old_client = self._client
                     self._client = httpx.Client(timeout=self._construir_timeout())
                     if old_client is not None:
-                        try:
-                            old_client.close()
-                        except Exception:
-                            pass
+                        # No cerrar abruptamente un cliente mientras otros hilos podrían tener peticiones activas;
+                        # retirar primero y cerrar únicamente el excedente más antiguo.
+                        self._clientes_retirados.append(old_client)
+                        while len(self._clientes_retirados) > 5:
+                            antiguo = self._clientes_retirados.pop(0)
+                            try:
+                                antiguo.close()
+                            except Exception:
+                                pass
                 except Exception:
                     self._client = None
+
+    def cerrar(self):
+        """Cierra ordenadamente todos los clientes httpx al finalizar la aplicación."""
+        if not HTTPX_DISPONIBLE:
+            return
+        with self._lock:
+            clientes = list(self._clientes_retirados)
+            self._clientes_retirados.clear()
+            if self._client is not None:
+                clientes.append(self._client)
+                self._client = None
+        for cl in clientes:
+            try:
+                cl.close()
+            except Exception:
+                pass
 
     def _get_http_client(self):
         with self._lock:
@@ -73,16 +95,18 @@ class APIClient:
         try:
             from interface.network_manager import obtener_config_red
             cfg = obtener_config_red()
-            self.modo = cfg.get("modo", "servidor")
-            puerto = int(cfg.get("servidor_puerto", 8000))
-            ip = "127.0.0.1" if self.modo == "servidor" else cfg.get("servidor_ip", "127.0.0.1")
-            self.base_url = f"http://{ip}:{puerto}"
-            self.terminal_id = int(cfg.get("terminal_id", 1))
-            self.terminal_nombre = str(cfg.get("terminal_nombre", "CAJA-01"))
+            with self._lock:
+                self.modo = cfg.get("modo", "servidor")
+                puerto = int(cfg.get("servidor_puerto", 8000))
+                ip = "127.0.0.1" if self.modo == "servidor" else cfg.get("servidor_ip", "127.0.0.1")
+                self.base_url = f"http://{ip}:{puerto}"
+                self.terminal_id = int(cfg.get("terminal_id", 1))
+                self.terminal_nombre = str(cfg.get("terminal_nombre", "CAJA-01"))
         except Exception:
             pass
-        self.servidor_disponible = None
-        self._ultimo_check_ts = 0.0
+        with self._lock:
+            self.servidor_disponible = None
+            self._ultimo_check_ts = 0.0
         self._init_client()
 
     def es_modo_cliente(self) -> bool:
@@ -95,16 +119,17 @@ class APIClient:
 
     def actualizar_config_red(self, base_url, terminal_id=None, terminal_nombre=None, modo=None):
         """Actualiza dinámicamente la URL base y los datos de terminal en memoria."""
-        if base_url:
-            self.base_url = str(base_url).rstrip("/")
-        if terminal_id is not None:
-            self.terminal_id = int(terminal_id)
-        if terminal_nombre is not None:
-            self.terminal_nombre = str(terminal_nombre)
-        if modo in ("servidor", "cliente"):
-            self.modo = modo
-        self.servidor_disponible = None
-        self._ultimo_check_ts = 0.0
+        with self._lock:
+            if base_url:
+                self.base_url = str(base_url).rstrip("/")
+            if terminal_id is not None:
+                self.terminal_id = int(terminal_id)
+            if terminal_nombre is not None:
+                self.terminal_nombre = str(terminal_nombre)
+            if modo in ("servidor", "cliente"):
+                self.modo = modo
+            self.servidor_disponible = None
+            self._ultimo_check_ts = 0.0
         self._init_client()
 
     def _load_token(self):
@@ -144,55 +169,69 @@ class APIClient:
                 os.remove(TOKEN_FILE)
             except Exception:
                 pass
-        self.token = None
+        with self._lock:
+            self.token = None
 
     def logout(self):
         """Revoca el token JWT activo en el servidor (best-effort) y borra las credenciales locales."""
         if self.token and HTTPX_DISPONIBLE:
             try:
-                client = self._get_http_client() or httpx.Client(timeout=2.5)
-                client.post(f"{self.base_url}/auth/logout", headers=self._get_headers(), timeout=2.5)
+                client = self._get_http_client()
+                if client is not None:
+                    client.post(f"{self.base_url}/auth/logout", headers=self._get_headers(), timeout=1.5)
+                else:
+                    with httpx.Client(timeout=1.5) as tmp_client:
+                        tmp_client.post(f"{self.base_url}/auth/logout", headers=self._get_headers(), timeout=1.5)
             except Exception:
                 pass
         self.clear_token()
 
     def _get_headers(self):
         headers = {"Content-Type": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        with self._lock:
+            tok = self.token
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         return headers
 
     def esta_disponible(self, forzar: bool = False) -> bool:
-        """Verificación real del estado del servidor mediante `/api/health`."""
+        """Verificación real del estado del servidor mediante `/api/health` con caché TTL de 2.5s."""
         if not HTTPX_DISPONIBLE:
             return False
         ahora = time.time()
-        if not forzar and self.servidor_disponible is False and (ahora - self._ultimo_check_ts) < 2.0:
-            return False
-        self._ultimo_check_ts = ahora
+        with self._lock:
+            if not forzar and self.servidor_disponible is not None and (ahora - self._ultimo_check_ts) < 2.5:
+                return bool(self.servidor_disponible)
+            self._ultimo_check_ts = ahora
+            url_check = f"{self.base_url}/api/health"
         try:
             client = self._get_http_client()
             if client is None:
-                self.servidor_disponible = False
+                with self._lock:
+                    self.servidor_disponible = False
                 return False
-            r = client.get(f"{self.base_url}/api/health", timeout=1.0)
+            r = client.get(url_check, timeout=1.0)
             if r.status_code == 200:
                 datos = r.json()
                 ok = isinstance(datos, dict) and datos.get("status") == "ok" and datos.get("database") == "connected"
-                self.servidor_disponible = ok
+                with self._lock:
+                    self.servidor_disponible = ok
+                    self._ultimo_check_ts = time.time()
                 return ok
-            self.servidor_disponible = False
+            with self._lock:
+                self.servidor_disponible = False
+                self._ultimo_check_ts = time.time()
             return False
         except Exception:
-            self.servidor_disponible = False
+            with self._lock:
+                self.servidor_disponible = False
+                self._ultimo_check_ts = time.time()
             return False
 
     def _asegurar_disponibilidad(self) -> bool:
         if not HTTPX_DISPONIBLE:
             return False
-        if self.servidor_disponible is True:
-            return True
-        return self.esta_disponible()
+        return self.esta_disponible(forzar=False)
 
     def sincronizar_terminal_id(self):
         """Resuelve el terminal_id real en el servidor según terminal_nombre."""
@@ -216,14 +255,20 @@ class APIClient:
         if not HTTPX_DISPONIBLE:
             return False, "httpx no está instalado en este entorno"
         try:
-            client = self._get_http_client() or httpx.Client(timeout=self.timeout)
             data = {"usuario": username, "password": password, "terminal_id": getattr(self, "terminal_id", 1)}
-            response = client.post(f"{self.base_url}/auth/login", json=data, timeout=self.timeout)
+            client = self._get_http_client()
+            if client is not None:
+                response = client.post(f"{self.base_url}/auth/login", json=data, timeout=self.timeout)
+            else:
+                with httpx.Client(timeout=self.timeout) as tmp_client:
+                    response = tmp_client.post(f"{self.base_url}/auth/login", json=data, timeout=self.timeout)
 
             if response.status_code == 200:
                 token_data = response.json()
                 self._save_token(token_data)
-                self.servidor_disponible = True
+                with self._lock:
+                    self.servidor_disponible = True
+                    self._ultimo_check_ts = time.time()
                 self.sincronizar_terminal_id()
                 return True, "Login exitoso"
             else:
@@ -233,7 +278,9 @@ class APIClient:
                     msg = f"Error de autenticación ({response.status_code})"
                 return False, msg
         except (httpx.ConnectError, httpx.TimeoutException) as e:
-            self.servidor_disponible = False
+            with self._lock:
+                self.servidor_disponible = False
+                self._ultimo_check_ts = time.time()
             return False, f"Servidor no disponible en {self.base_url}: {e}"
         except httpx.RequestError as e:
             return False, f"Error de conexión al servidor: {e}"
@@ -244,40 +291,60 @@ class APIClient:
         req_timeout = self._construir_timeout(timeout)
 
         try:
-            client = self._get_http_client() or httpx.Client(timeout=req_timeout)
-            kwargs = {
-                "headers": self._get_headers(),
-                "timeout": req_timeout,
-            }
-            if params is not None:
-                kwargs["params"] = params
-            if data is not None:
-                kwargs["data"] = data
-            if json_body is not None:
-                kwargs["json"] = json_body
+            client = self._get_http_client()
+            tmp_client = None
+            if client is None:
+                tmp_client = httpx.Client(timeout=req_timeout)
+                client = tmp_client
+            try:
+                kwargs = {
+                    "headers": self._get_headers(),
+                    "timeout": req_timeout,
+                }
+                if params is not None:
+                    kwargs["params"] = params
+                if data is not None:
+                    kwargs["data"] = data
+                if json_body is not None:
+                    kwargs["json"] = json_body
 
-            resp = client.request(method.upper(), f"{self.base_url}{endpoint}", **kwargs)
-            resp.is_network_error = False
-            resp.error_type = None
-            self.servidor_disponible = True
+                resp = client.request(method.upper(), f"{self.base_url}{endpoint}", **kwargs)
+                resp.is_network_error = False
+                resp.error_type = None
+                with self._lock:
+                    self.servidor_disponible = True
+                    self._ultimo_check_ts = time.time()
 
-            # Detección y manejo resiliente de 401
-            if resp.status_code == 401 and self.token and endpoint != "/auth/login":
-                nuevo_token = self._load_token()
-                if nuevo_token and nuevo_token != self.token:
-                    self.token = nuevo_token
-                    kwargs["headers"] = self._get_headers()
-                    resp = client.request(method.upper(), f"{self.base_url}{endpoint}", **kwargs)
-                else:
-                    self.clear_token()
-            return resp
+                # Detección y manejo resiliente de 401
+                if resp.status_code == 401 and self.token and endpoint != "/auth/login":
+                    nuevo_token = self._load_token()
+                    with self._lock:
+                        tok_actual = self.token
+                    if nuevo_token and nuevo_token != tok_actual:
+                        with self._lock:
+                            self.token = nuevo_token
+                        kwargs["headers"] = self._get_headers()
+                        resp = client.request(method.upper(), f"{self.base_url}{endpoint}", **kwargs)
+                    else:
+                        self.clear_token()
+                return resp
+            finally:
+                if tmp_client is not None:
+                    try:
+                        tmp_client.close()
+                    except Exception:
+                        pass
         except (httpx.TimeoutException, httpx.ConnectError) as e:
-            self.servidor_disponible = False
+            with self._lock:
+                self.servidor_disponible = False
+                self._ultimo_check_ts = time.time()
             err_type = "timeout" if isinstance(e, httpx.TimeoutException) else "connect"
             code = 504 if isinstance(e, httpx.TimeoutException) else 503
             return DummyResponse(code, {"detail": f"Error comunicando con servidor central ({err_type}): {e}"}, is_network_error=True, error_type=err_type)
         except httpx.RequestError as e:
-            self.servidor_disponible = False
+            with self._lock:
+                self.servidor_disponible = False
+                self._ultimo_check_ts = time.time()
             return DummyResponse(503, {"detail": f"Error de red durante la solicitud: {e}"}, is_network_error=True, error_type="network")
         except Exception as e:
             return DummyResponse(503, {"detail": str(e)}, is_network_error=True, error_type="exception")

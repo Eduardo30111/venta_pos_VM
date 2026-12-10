@@ -210,6 +210,11 @@ def crear_tablas_iniciales():
             ("ALTER TABLE usuarios ADD COLUMN comisiones_acumuladas REAL DEFAULT 0", "comisiones_acumuladas"),
             ("ALTER TABLE usuarios ADD COLUMN solicitud_liquidacion DATETIME", "solicitud_liquidacion"),
             ("ALTER TABLE usuarios ADD COLUMN requiere_cambio_password INTEGER DEFAULT 0", "requiere_cambio_password"),
+            ("ALTER TABLE usuarios ADD COLUMN ultimo_acceso DATETIME", "ultimo_acceso"),
+            ("ALTER TABLE usuarios ADD COLUMN fecha_registro DATETIME", "fecha_registro"),
+            ("ALTER TABLE usuarios ADD COLUMN fecha_modificacion DATETIME", "fecha_modificacion"),
+            ("ALTER TABLE usuarios ADD COLUMN nombre TEXT DEFAULT ''", "nombre"),
+            ("ALTER TABLE usuarios ADD COLUMN apellidos TEXT DEFAULT ''", "apellidos"),
         ]
 
         for ddl_sql, campo in migraciones:
@@ -519,15 +524,22 @@ def obtener_usuario_por_credenciales(usuario, password):
                 pass_str = str(pass_guardada or "")
                 if not pass_str.startswith(("$2b$", "$2a$", "$2y$")) and _HAS_BCRYPT:
                     nuevo_hash = hash_password(password)
-                    cursor.execute(
-                        "UPDATE usuarios SET password = ?, fecha_modificacion = ? WHERE id = ?",
-                        (nuevo_hash, datetime.now(), uid),
-                    )
+                    if "fecha_modificacion" in cols:
+                        cursor.execute(
+                            "UPDATE usuarios SET password = ?, fecha_modificacion = ? WHERE id = ?",
+                            (nuevo_hash, datetime.now(), uid),
+                        )
+                    else:
+                        cursor.execute(
+                            "UPDATE usuarios SET password = ? WHERE id = ?",
+                            (nuevo_hash, uid),
+                        )
 
-                cursor.execute(
-                    "UPDATE usuarios SET ultimo_acceso = ? WHERE id = ?",
-                    (datetime.now(), uid),
-                )
+                if "ultimo_acceso" in cols:
+                    cursor.execute(
+                        "UPDATE usuarios SET ultimo_acceso = ? WHERE id = ?",
+                        (datetime.now(), uid),
+                    )
                 conn.commit()
 
                 debe_cambiar = bool(req_cambio or (str(password).strip().lower() == "admin123"))

@@ -1396,10 +1396,32 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
     h_right = tk.Frame(header, bg=t["bg_header"])
     h_right.pack(side="right", fill="y")
 
+    def _limpiar_recursos_inv():
+        try:
+            session_mgr.cancelar_timers(ventana)
+        except Exception:
+            pass
+
+    def _cerrar_inventario():
+        _limpiar_recursos_inv()
+        try:
+            if ventana.winfo_exists():
+                ventana.destroy()
+        except Exception:
+            pass
+
+    ventana.protocol("WM_DELETE_WINDOW", _cerrar_inventario)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_inv() if getattr(e, "widget", None) is ventana else None, add="+")
+
     def alternar_tema():
         theme_mgr.alternar_tema()
-        ventana.destroy()
-        iniciar_inventario(usuario_actual, parent_pid=parent_pid, parent=parent)
+        _cerrar_inventario()
+        nueva = iniciar_inventario(usuario_actual, parent_pid=parent_pid, parent=parent)
+        if nueva:
+            try:
+                session_mgr.registrar_modulo("inventario", nueva)
+            except Exception:
+                pass
 
     btn_tema_txt = "☀️ Modo Claro" if theme_mgr.es_oscuro() else "🌙 Modo Oscuro"
     crear_boton(h_right, btn_tema_txt, alternar_tema, tipo="secondary", tam_fuente=8, padx=8, pady=2).pack(anchor="e", pady=(0, 4))
@@ -1625,6 +1647,7 @@ def iniciar_inventario(usuario_actual="Administrador", parent_pid="", parent=Non
             except Exception:
                 pass
         _debounce_cat[0] = ventana.after(200, cargar_tabla_catalogo)
+        session_mgr.registrar_timer(ventana, _debounce_cat[0])
 
     var_filtro_cat.trace_add("write", _on_filtro_cat_change)
     cb_tipo_cat.bind("<<ComboboxSelected>>", lambda e: cargar_tabla_catalogo())

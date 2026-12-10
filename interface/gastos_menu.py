@@ -1113,6 +1113,33 @@ def iniciar_gastos(parent_pid="", parent=None):
     tree_pendientes.tag_configure("vencido", foreground="#DC2626", font=("Segoe UI", 9, "bold"))
     tree_pendientes.tag_configure("pendiente", foreground="#D97706")
 
+    _cache_cat_map = [{}]
+
+    def _dibujar_grafico_categorias():
+        if not canvas_cat.winfo_exists():
+            return
+        cat_map = _cache_cat_map[0] or {}
+        canvas_cat.delete("all")
+        w_can = canvas_cat.winfo_width() or 600
+        cats_orden = sorted(cat_map.items(), key=lambda x: x[1], reverse=True)[:5]
+        if not cats_orden:
+            cats_orden = [(c, 0.0) for c in CATEGORIAS_GASTO[:4]]
+        total_cats = sum(v for _, v in cats_orden)
+        y = 15
+        colores_bar = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444", "#8B5CF6"]
+        for i, (cat, val) in enumerate(cats_orden):
+            pct = (val / total_cats * 100.0) if total_cats > 0 else 0.0
+            canvas_cat.create_text(15, y, anchor="w", text=f"{cat}:", font=("Segoe UI", 9, "bold"), fill=t["text_primary"])
+            canvas_cat.create_text(180, y, anchor="w", text=f"${val:,.0f} ({pct:.1f}%)", font=("Segoe UI", 9), fill=t["text_muted"])
+
+            bar_start_x = 300
+            bar_max_w = max(50, w_can - bar_start_x - 30)
+            bar_w = (pct / 100.0) * bar_max_w if total_cats > 0 else 0
+            canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_max_w, y + 6, fill="#E5E7EB", outline="")
+            if bar_w > 0:
+                canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_w, y + 6, fill=colores_bar[i % len(colores_bar)], outline="")
+            y += 30
+
     def recargar_dashboard():
         hoy = datetime.now()
         hoy_str = hoy.strftime("%Y-%m-%d")
@@ -1155,27 +1182,8 @@ def iniciar_gastos(parent_pid="", parent=None):
         lbl_dash_mes.config(text=f"${g_mes:,.0f}")
         lbl_dash_pen.config(text=f"${g_pen:,.0f}")
 
-        # Dibujar Canvas Bars (top categorías con saldo > 0 o categorías base)
-        canvas_cat.delete("all")
-        w_can = canvas_cat.winfo_width() or 600
-        cats_orden = sorted(cat_map.items(), key=lambda x: x[1], reverse=True)[:5]
-        if not cats_orden:
-            cats_orden = [(c, 0.0) for c in CATEGORIAS_GASTO[:4]]
-        total_cats = sum(v for _, v in cats_orden)
-        y = 15
-        colores_bar = ["#10B981", "#3B82F6", "#F59E0B", "#EF4444", "#8B5CF6"]
-        for i, (cat, val) in enumerate(cats_orden):
-            pct = (val / total_cats * 100.0) if total_cats > 0 else 0.0
-            canvas_cat.create_text(15, y, anchor="w", text=f"{cat}:", font=("Segoe UI", 9, "bold"), fill=t["text_primary"])
-            canvas_cat.create_text(180, y, anchor="w", text=f"${val:,.0f} ({pct:.1f}%)", font=("Segoe UI", 9), fill=t["text_muted"])
-
-            bar_start_x = 300
-            bar_max_w = max(50, w_can - bar_start_x - 30)
-            bar_w = (pct / 100.0) * bar_max_w if total_cats > 0 else 0
-            canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_max_w, y + 6, fill="#E5E7EB", outline="")
-            if bar_w > 0:
-                canvas_cat.create_rectangle(bar_start_x, y - 6, bar_start_x + bar_w, y + 6, fill=colores_bar[i % len(colores_bar)], outline="")
-            y += 30
+        _cache_cat_map[0] = cat_map
+        _dibujar_grafico_categorias()
 
         # Cargar tabla pendientes
         tree_pendientes.delete(*tree_pendientes.get_children())
@@ -1190,11 +1198,14 @@ def iniciar_gastos(parent_pid="", parent=None):
             ), tags=(tag,))
 
     def recargar_todo():
+        if not ventana.winfo_exists():
+            return
         recargar_tabla_gastos()
         recargar_tabla_recurrentes()
         recargar_dashboard()
 
     _last_focusin = [0.0]
+    _timers_gastos = {"focus": None, "resize": None}
 
     def _on_focusin(event):
         try:
@@ -1203,9 +1214,53 @@ def iniciar_gastos(parent_pid="", parent=None):
                 now = time.time()
                 if now - _last_focusin[0] > 2.5:
                     _last_focusin[0] = now
-                    ventana.after(100, recargar_todo)
+                    if _timers_gastos["focus"]:
+                        try:
+                            ventana.after_cancel(_timers_gastos["focus"])
+                        except Exception:
+                            pass
+                    _timers_gastos["focus"] = ventana.after(100, recargar_todo)
         except Exception:
             pass
+
+    def _on_canvas_configure(_event=None):
+        if _timers_gastos["resize"]:
+            try:
+                if ventana.winfo_exists():
+                    ventana.after_cancel(_timers_gastos["resize"])
+            except Exception:
+                pass
+        try:
+            if ventana.winfo_exists():
+                _timers_gastos["resize"] = ventana.after(250, _dibujar_grafico_categorias)
+        except Exception:
+            pass
+
+    def _limpiar_recursos_gastos():
+        for k in ("focus", "resize"):
+            tid = _timers_gastos.get(k)
+            if tid:
+                try:
+                    if ventana.winfo_exists():
+                        ventana.after_cancel(tid)
+                except Exception:
+                    pass
+                _timers_gastos[k] = None
+        try:
+            session_mgr.cancelar_timers(ventana)
+        except Exception:
+            pass
+
+    def _cerrar_gastos():
+        _limpiar_recursos_gastos()
+        try:
+            if ventana.winfo_exists():
+                ventana.destroy()
+        except Exception:
+            pass
+
+    ventana.protocol("WM_DELETE_WINDOW", _cerrar_gastos)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_gastos() if getattr(e, "widget", None) is ventana else None, add="+")
 
     try:
         ventana.bind("<FocusIn>", _on_focusin, add="+")
@@ -1214,8 +1269,8 @@ def iniciar_gastos(parent_pid="", parent=None):
 
     recargar_todo()
 
-    # Redibujar gráfico al cambiar tamaño de ventana
-    canvas_cat.bind("<Configure>", lambda e: recargar_dashboard())
+    # Redibujar gráfico al cambiar tamaño de ventana usando caché sin tormenta HTTP
+    canvas_cat.bind("<Configure>", _on_canvas_configure)
 
     # Footer
     footer = tk.Frame(ventana, bg=t["primary"], height=28)

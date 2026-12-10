@@ -6,13 +6,16 @@ Archivo: tests/test_login_mostrar_password_y_arranque_dashboard.py
 """
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 import tkinter as tk
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import interface.usuarios_db as usuarios_db_mod
 from interface.database_manager import inicializar_base_datos, conectar_db
 from interface.usuarios_db import crear_tablas_iniciales, insertar_usuario, obtener_usuario_por_credenciales
 from interface.pantalla_carga import mostrar_carga, reproducir_bienvenida_asincrona, generar_saludo_bienvenida
@@ -25,6 +28,9 @@ class TestLoginMostrarPasswordYArranqueDashboard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ["VMPOS_TEST_MODE"] = "1"
+        cls._tmpdir = tempfile.mkdtemp(prefix="vmpos_login_test_")
+        cls._prev_usuarios_db = usuarios_db_mod.DATABASE_PATH
+        usuarios_db_mod.DATABASE_PATH = os.path.join(cls._tmpdir, "usuarios_test.db")
         inicializar_base_datos()
         crear_tablas_iniciales()
 
@@ -54,6 +60,8 @@ class TestLoginMostrarPasswordYArranqueDashboard(unittest.TestCase):
             login_mod.ventana.destroy()
         except Exception:
             pass
+        usuarios_db_mod.DATABASE_PATH = cls._prev_usuarios_db
+        shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def test_01_toggle_mostrar_ocultar_contrasena(self):
         """Prueba A: Alternar visibilidad de contraseña en el login sin alterar el contenido."""

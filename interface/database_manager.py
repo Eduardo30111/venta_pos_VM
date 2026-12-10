@@ -55,22 +55,33 @@ def conectar_db(db_path=None, reintentos: int = 3):
 
     ultimo_error = None
     for intento in range(max(1, reintentos)):
+        conn = None
         try:
             conn = sqlite3.connect(db_path, timeout=30.0)
-            # Optimizaciones de rendimiento de SQLite y alta concurrencia
+            # Optimizaciones de rendimiento de SQLite y alta concurrencia (busy_timeout primero)
+            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA busy_timeout = 30000")
             conn.execute("PRAGMA foreign_keys = ON")
             return conn
         except sqlite3.OperationalError as e_op:
             ultimo_error = e_op
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             if "locked" in str(e_op).lower() and intento < reintentos - 1:
                 time.sleep(0.05 * (intento + 1))
                 continue
             logger.warning("Aviso operacional SQLite en %s (intento %s/%s): %s", db_path, intento + 1, reintentos, e_op)
         except Exception as e:
             ultimo_error = e
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             logger.error("Error conectando a la base de datos %s: %s", db_path, e)
             break
 

@@ -17,9 +17,11 @@ Responsabilidades:
    se autodestruyan si la ventana principal del Dashboard se cierra o muere.
 """
 
+import atexit
 import os
 import sys
 import subprocess
+import threading
 import time
 import platform
 import weakref
@@ -84,7 +86,9 @@ class SessionManager:
         self.inicio_sesion_ts = None
         self._subprocesos = []      # Lista de dicts: {"proc": Popen, "nombre": str, "pid": int}
         self._ventanas = []         # Lista de referencias a Toplevel
-        self._timers = []           # Lista de tuplas: (weakref(widget), after_id)
+        self._timers = {}           # Mapeo id(widget) -> (weakref.ref(widget), list_of_after_ids acotada)
+        self._operaciones_criticas = set()
+        self._ops_lock = threading.Lock()
         self._modulos = {}          # Mapeo clave_modulo -> widget_toplevel (módulos normales de instancia única)
         self._ventanas_ventas = []  # Excepción multiventana para Ventas: lista de {"ventana", "app", "numero"}
         self._contador_ventas = 0
@@ -335,19 +339,83 @@ class SessionManager:
         self._ventanas = vivas
 
     def registrar_timer(self, widget, after_id):
-        """Registra un ID de temporizador (after) para cancelación segura."""
-        if widget and after_id:
-            self._timers.append((widget, after_id))
+        """Registra un ID de temporizador (after) agrupado por widget con weakref para evitar fugas."""
+        if not widget or not after_id:
+            return
+        # Podar entradas cuyos widgets ya fueron recolectados o destruidos
+        muertos = []
+        for wid_key, (w_ref, _) in list(self._timers.items()):
+            w_obj = w_ref()
+            try:
+                if w_obj is None or not w_obj.winfo_exists():
+                    muertos.append(wid_key)
+            except Exception:
+                muertos.append(wid_key)
+        for mk in muertos:
+            self._timers.pop(mk, None)
+
+        wid = id(widget)
+        entrada = self._timers.get(wid)
+        if entrada is None or entrada[0]() is not widget:
+            try:
+                self._timers[wid] = (weakref.ref(widget), [after_id])
+            except TypeError:
+                return
+        else:
+            ids_lista = entrada[1]
+            if after_id not in ids_lista:
+                ids_lista.append(after_id)
+                if len(ids_lista) > 250:
+                    del ids_lista[:len(ids_lista) - 250]
 
     def cancelar_timers(self, root=None):
-        """Cancela todos los temporizadores pendientes registrados."""
-        for widget, after_id in list(self._timers):
-            try:
-                if widget and widget.winfo_exists() and after_id:
-                    widget.after_cancel(after_id)
-            except Exception:
-                pass
+        """
+        Cancela los temporizadores pendientes registrados.
+        Si `root` se proporciona, cancela únicamente los del widget `root` (sin tocar otras ventanas).
+        Si `root` es None, cancela todos los temporizadores registrados.
+        """
+        if root is not None:
+            wid = id(root)
+            entrada = self._timers.pop(wid, None)
+            if entrada is not None:
+                w_obj = entrada[0]()
+                for after_id in list(entrada[1]):
+                    try:
+                        target = w_obj if w_obj is not None else root
+                        if target and target.winfo_exists() and after_id:
+                            target.after_cancel(after_id)
+                    except Exception:
+                        pass
+            return
+
+        for _, (w_ref, ids_lista) in list(self._timers.items()):
+            w_obj = w_ref()
+            for after_id in list(ids_lista):
+                try:
+                    if w_obj and w_obj.winfo_exists() and after_id:
+                        w_obj.after_cancel(after_id)
+                except Exception:
+                    pass
         self._timers.clear()
+
+    def registrar_operacion_critica(self, op_id: str):
+        """Marca una operación financiera o de venta en curso para evitar cierres a medias."""
+        if not op_id:
+            return
+        with self._ops_lock:
+            self._operaciones_criticas.add(str(op_id))
+
+    def finalizar_operacion_critica(self, op_id: str):
+        """Libera el bloqueo de operación financiera crítica."""
+        if not op_id:
+            return
+        with self._ops_lock:
+            self._operaciones_criticas.discard(str(op_id))
+
+    def hay_operaciones_criticas_activas(self) -> bool:
+        """Indica si hay transacciones financieras activas en este momento."""
+        with self._ops_lock:
+            return len(self._operaciones_criticas) > 0
 
     def cerrar_todas_las_ventanas(self):
         """Cierra de forma segura todas las ventanas modales y secundarias in-process."""
@@ -418,12 +486,14 @@ class SessionManager:
         self.sesion_activa = False
         win_login = login_window or self._login_window
 
-        # 1. Revocar token en servidor y limpiar token.json en disco + variables de entorno
+        # 1. Revocar token en servidor sin bloquear el hilo principal UI (máx 0.5s) y limpiar token local
         if api:
             try:
                 if hasattr(api, "logout"):
-                    api.logout()
-                elif hasattr(api, "clear_token"):
+                    t_out = threading.Thread(target=api.logout, daemon=True, name="VmPOS-Logout")
+                    t_out.start()
+                    t_out.join(timeout=0.5)
+                if hasattr(api, "clear_token"):
                     api.clear_token()
                 else:
                     api.token = None
@@ -432,8 +502,8 @@ class SessionManager:
         for env_k in ["VMPOS_TOKEN", "VMPOS_USUARIO", "VMPOS_ROL", "VMPOS_USER_ID"]:
             os.environ.pop(env_k, None)
 
-        # 2. Cancelar temporizadores ANTES de destruir ventanas (evita callbacks huérfanos TclError)
-        self.cancelar_timers(root_window)
+        # 2. Cancelar temporizadores antes de destruir ventanas (evita callbacks huérfanos TclError)
+        self.cancelar_timers(None)
 
         # 3. Cerrar ventanas modales / Toplevels
         self.cerrar_todas_las_ventanas()
@@ -441,7 +511,32 @@ class SessionManager:
         # 4. Terminar subprocesos hijos de la sesión
         self.terminar_subprocesos(timeout=1.5)
 
-        # 5. Destruir ventana del dashboard
+        hidden_root = getattr(root_window, "_hidden_root", None) if root_window is not None else None
+
+        # 5. Si se cierra definitivamente el programa, detener servicios de fondo ANTES de salir de mainloop
+        if not lanzar_login:
+            try:
+                from interface.diagnostico_estabilidad import monitor_estabilidad
+                monitor_estabilidad.detener_watchdogs()
+            except Exception:
+                pass
+            try:
+                from interface.sync_manager import sync_mgr
+                sync_mgr.detener_demonio_sincronizacion(timeout=1.0)
+            except Exception:
+                pass
+            try:
+                from interface.network_manager import detener_servidor_segundo_plano
+                detener_servidor_segundo_plano(timeout=2.0)
+            except Exception:
+                pass
+            if api and hasattr(api, "cerrar"):
+                try:
+                    api.cerrar()
+                except Exception:
+                    pass
+
+        # 6. Destruir ventana del dashboard
         if root_window:
             try:
                 if root_window.winfo_exists():
@@ -449,7 +544,7 @@ class SessionManager:
             except Exception as e:
                 print(f"Aviso destruyendo ventana principal: {e}")
 
-        # 6. Retorno in-process a la pantalla de login o cierre definitivo
+        # 7. Retorno in-process a la pantalla de login o cierre definitivo sin ventanas/mainloop colgados
         if lanzar_login:
             if win_login:
                 try:
@@ -480,11 +575,17 @@ class SessionManager:
             except Exception as e:
                 print(f"Error relanzando inicio de sesión: {e}")
         else:
-            # Salir completamente de la aplicación
-            if win_login:
+            # Salir completamente de la aplicación destruyendo login y _hidden_root + quit()
+            for root_cand in (win_login, hidden_root):
+                if root_cand is None:
+                    continue
                 try:
-                    if win_login.winfo_exists():
-                        win_login.destroy()
+                    if root_cand.winfo_exists():
+                        root_cand.destroy()
+                except Exception:
+                    pass
+                try:
+                    root_cand.quit()
                 except Exception:
                     pass
 
@@ -527,3 +628,36 @@ class SessionManager:
 session_mgr = SessionManager()
 sys.modules.setdefault("session_manager", sys.modules[__name__])
 sys.modules.setdefault("interface.session_manager", sys.modules[__name__])
+
+
+def _limpieza_salida_proceso():
+    """Salvaguarda atexit: garantiza cierre sin procesos huérfanos en Windows y macOS."""
+    if "--run-server" in sys.argv:
+        return
+    try:
+        from interface.diagnostico_estabilidad import monitor_estabilidad
+        monitor_estabilidad.detener_watchdogs()
+    except Exception:
+        pass
+    try:
+        from interface.sync_manager import sync_mgr
+        sync_mgr.detener_demonio_sincronizacion(timeout=1.0)
+    except Exception:
+        pass
+    try:
+        session_mgr.terminar_subprocesos(timeout=1.0)
+    except Exception:
+        pass
+    try:
+        from interface.network_manager import detener_servidor_segundo_plano
+        detener_servidor_segundo_plano(timeout=1.5)
+    except Exception:
+        pass
+    try:
+        if api and hasattr(api, "cerrar"):
+            api.cerrar()
+    except Exception:
+        pass
+
+
+atexit.register(_limpieza_salida_proceso)

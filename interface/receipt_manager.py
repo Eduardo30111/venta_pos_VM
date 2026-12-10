@@ -1335,18 +1335,33 @@ def detectar_impresoras_disponibles():
     if sys.platform.startswith("win"):
         try:
             import win32print
-            flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
-            for p in win32print.EnumPrinters(flags):
+            # Enumerar impresoras locales primero (inmediato y sin bloqueo de red)
+            for p in win32print.EnumPrinters(win32print.PRINTER_ENUM_LOCAL):
                 nombre_p = p[2]
                 if nombre_p and nombre_p not in impresoras:
                     impresoras.append(nombre_p)
+
+            # Impresoras de red compartidas dentro de hilo acotado (máx 2.5s) para evitar bloqueos
+            def _enum_red():
+                try:
+                    for p in win32print.EnumPrinters(win32print.PRINTER_ENUM_CONNECTIONS):
+                        nombre_p = p[2]
+                        if nombre_p and nombre_p not in impresoras:
+                            impresoras.append(nombre_p)
+                except Exception:
+                    pass
+
+            t_red = threading.Thread(target=_enum_red, daemon=True, name="VmPOS-EnumPrintersRed")
+            t_red.start()
+            t_red.join(timeout=2.5)
         except Exception:
             try:
                 out = subprocess.check_output(
                     ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"],
                     stderr=subprocess.DEVNULL,
                     timeout=3,
-                    text=True
+                    text=True,
+                    creationflags=0x08000000,
                 )
                 for ln in out.splitlines():
                     ln = ln.strip()
@@ -1592,7 +1607,9 @@ def _imprimir_por_sistema_os(norm, cfg):
                 except Exception:
                     subprocess.run(
                         ["powershell", "-NoProfile", "-Command", f'Start-Process -FilePath "{temp_pdf}" -Verb Print'],
-                        check=True, timeout=10
+                        check=True,
+                        timeout=10,
+                        creationflags=0x08000000,
                     )
                     return True, f"Enviado documento A4 a '{nombre_dest}' (PowerShell)."
         except Exception as e:
@@ -1700,9 +1717,8 @@ def construir_comando_cajon(cfg=None) -> bytes:
 
 def _enviar_raw_windows_spooler(nombre_impresora: str, datos_bytes: bytes, titulo_doc: str = "VmPOS Trabajo") -> Tuple[bool, str]:
     """
-    Envía bytes RAW directamente al spooler de impresión de Windows.
-    Utiliza primero win32print (si está disponible) y como respaldo nativo de máxima fiabilidad
-    utiliza ctypes.windll.winspool (disponible en todas las instalaciones de Windows sin dependencias externas).
+    Envía bytes RAW directamente al spooler de impresión de Windows con timeout acotado (6s).
+    Utiliza win32print y como respaldo nativo ctypes WinDLL('winspool.drv', use_last_error=True).
     """
     if not sys.platform.startswith("win"):
         return False, "Función exclusiva para plataforma Windows."
@@ -1710,72 +1726,90 @@ def _enviar_raw_windows_spooler(nombre_impresora: str, datos_bytes: bytes, titul
     if not nombre_impresora:
         return False, "Nombre de impresora no especificado."
 
-    errores_win = []
+    resultado = {"done": False, "ok": False, "msg": ""}
 
-    # Intento 1: win32print
-    try:
-        import win32print
-        hPrinter = win32print.OpenPrinter(nombre_impresora)
+    def _worker_spooler():
+        errores_win = []
+
+        # Intento 1: win32print
         try:
-            hJob = win32print.StartDocPrinter(hPrinter, 1, (titulo_doc, None, "RAW"))
-            if hJob > 0:
-                try:
-                    win32print.StartPagePrinter(hPrinter)
-                    win32print.WritePrinter(hPrinter, datos_bytes)
-                finally:
-                    win32print.EndPagePrinter(hPrinter)
-            win32print.EndDocPrinter(hPrinter)
-            return True, f"Datos RAW enviados exitosamente a '{nombre_impresora}' vía win32print."
-        finally:
-            win32print.ClosePrinter(hPrinter)
-    except Exception as e_w32:
-        errores_win.append(f"win32print: {e_w32}")
-
-    # Intento 2: ctypes con winspool.drv nativo de Windows (cero dependencias externas)
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class DOC_INFO_1W(ctypes.Structure):
-            _fields_ = [
-                ("pDocName", wintypes.LPCWSTR),
-                ("pOutputFile", wintypes.LPCWSTR),
-                ("pDatatype", wintypes.LPCWSTR),
-            ]
-
-        winspool = ctypes.windll.winspool
-        hPrinter = wintypes.HANDLE()
-
-        if winspool.OpenPrinterW(nombre_impresora, ctypes.byref(hPrinter), None):
+            import win32print
+            hPrinter = win32print.OpenPrinter(nombre_impresora)
             try:
-                doc_info = DOC_INFO_1W()
-                doc_info.pDocName = titulo_doc
-                doc_info.pOutputFile = None
-                doc_info.pDatatype = "RAW"
-
-                job_id = winspool.StartDocPrinterW(hPrinter, 1, ctypes.byref(doc_info))
-                if job_id > 0:
+                hJob = win32print.StartDocPrinter(hPrinter, 1, (titulo_doc, None, "RAW"))
+                if hJob > 0:
                     try:
-                        winspool.StartPagePrinter(hPrinter)
-                        bytes_written = wintypes.DWORD(0)
-                        buf = (ctypes.c_char * len(datos_bytes))(*datos_bytes)
-                        winspool.WritePrinter(hPrinter, buf, len(datos_bytes), ctypes.byref(bytes_written))
+                        win32print.StartPagePrinter(hPrinter)
+                        win32print.WritePrinter(hPrinter, datos_bytes)
                     finally:
-                        winspool.EndPagePrinter(hPrinter)
-                    winspool.EndDocPrinter(hPrinter)
-                    return True, f"Datos RAW enviados exitosamente a '{nombre_impresora}' vía ctypes winspool.drv."
-                else:
-                    err_c = ctypes.GetLastError()
-                    errores_win.append(f"ctypes StartDocPrinterW error {err_c}")
+                        win32print.EndPagePrinter(hPrinter)
+                win32print.EndDocPrinter(hPrinter)
+                resultado["ok"] = True
+                resultado["msg"] = f"Datos RAW enviados exitosamente a '{nombre_impresora}' vía win32print."
+                resultado["done"] = True
+                return
             finally:
-                winspool.ClosePrinter(hPrinter)
-        else:
-            err_c = ctypes.GetLastError()
-            errores_win.append(f"ctypes OpenPrinterW error {err_c}")
-    except Exception as e_ctypes:
-        errores_win.append(f"ctypes winspool: {e_ctypes}")
+                win32print.ClosePrinter(hPrinter)
+        except Exception as e_w32:
+            errores_win.append(f"win32print: {e_w32}")
 
-    return False, " / ".join(errores_win)
+        # Intento 2: ctypes con winspool.drv nativo de Windows (use_last_error=True)
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DOC_INFO_1W(ctypes.Structure):
+                _fields_ = [
+                    ("pDocName", wintypes.LPCWSTR),
+                    ("pOutputFile", wintypes.LPCWSTR),
+                    ("pDatatype", wintypes.LPCWSTR),
+                ]
+
+            winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+            hPrinter = wintypes.HANDLE()
+
+            if winspool.OpenPrinterW(nombre_impresora, ctypes.byref(hPrinter), None):
+                try:
+                    doc_info = DOC_INFO_1W()
+                    doc_info.pDocName = titulo_doc
+                    doc_info.pOutputFile = None
+                    doc_info.pDatatype = "RAW"
+
+                    job_id = winspool.StartDocPrinterW(hPrinter, 1, ctypes.byref(doc_info))
+                    if job_id > 0:
+                        try:
+                            winspool.StartPagePrinter(hPrinter)
+                            bytes_written = wintypes.DWORD(0)
+                            buf = (ctypes.c_char * len(datos_bytes))(*datos_bytes)
+                            winspool.WritePrinter(hPrinter, buf, len(datos_bytes), ctypes.byref(bytes_written))
+                        finally:
+                            winspool.EndPagePrinter(hPrinter)
+                        winspool.EndDocPrinter(hPrinter)
+                        resultado["ok"] = True
+                        resultado["msg"] = f"Datos RAW enviados exitosamente a '{nombre_impresora}' vía ctypes winspool.drv."
+                        resultado["done"] = True
+                        return
+                    else:
+                        err_c = ctypes.get_last_error()
+                        errores_win.append(f"ctypes StartDocPrinterW error {err_c}")
+                finally:
+                    winspool.ClosePrinter(hPrinter)
+            else:
+                err_c = ctypes.get_last_error()
+                errores_win.append(f"ctypes OpenPrinterW error {err_c}")
+        except Exception as e_ctypes:
+            errores_win.append(f"ctypes winspool: {e_ctypes}")
+
+        resultado["ok"] = False
+        resultado["msg"] = " / ".join(errores_win)
+        resultado["done"] = True
+
+    t_sp = threading.Thread(target=_worker_spooler, daemon=True, name="VmPOS-WinSpooler")
+    t_sp.start()
+    t_sp.join(timeout=6.0)
+    if not resultado["done"]:
+        return False, f"Tiempo de espera agotado (6s) comunicando con el spooler de Windows para '{nombre_impresora}'."
+    return resultado["ok"], resultado["msg"]
 
 
 def resolver_impresora_windows(impresora_cfg: str = "") -> str:

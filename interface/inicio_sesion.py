@@ -62,6 +62,7 @@ if "--self-test-imports" in sys.argv:
         "interface.contabilidad_menu",
         "interface.turnos_menu",
         "interface.usuarios_menu",
+        "interface.diagnostico_estabilidad",
     ]
     for _m_st in _mods_st:
         try:
@@ -77,16 +78,23 @@ try:
     from interface.notificaciones import messagebox, mostrar_error
 except ImportError:
     from notificaciones import messagebox, mostrar_error
+try:
+    from interface.diagnostico_estabilidad import (
+        monitor_estabilidad,
+        WatchdogUI,
+        UIQueueDispatcher,
+    )
+except ImportError:
+    from diagnostico_estabilidad import (  # type: ignore
+        monitor_estabilidad,
+        WatchdogUI,
+        UIQueueDispatcher,
+    )
 import io
 import logging
 from datetime import datetime
 
 logger = logging.getLogger("inicio_sesion")
-
-try:
-    log_file = open("vmpos.log", "a", encoding="utf-8")
-except Exception:
-    pass
 
 
 # -----------------------------------------------------------------------------
@@ -151,6 +159,21 @@ def abrir_modal_cambio_password_obligatorio(parent, datos_usuario, on_success):
     calcular_geometria_segura(modal, 480, 420, 420, 360)
     modal.transient(parent)
     modal.grab_set()
+
+    def _cerrar_modal_pw():
+        try:
+            modal.grab_release()
+        except Exception:
+            pass
+        try:
+            if modal.winfo_exists():
+                modal.destroy()
+        except Exception:
+            pass
+        if "_restaurar_estado_login" in globals():
+            _restaurar_estado_login()
+
+    modal.protocol("WM_DELETE_WINDOW", _cerrar_modal_pw)
 
     hdr = tk.Frame(modal, bg="#DC2626")
     hdr.pack(fill="x")
@@ -257,6 +280,21 @@ def abrir_modal_activacion_primer_administrador(parent, on_success=None):
     calcular_geometria_segura(modal, 480, 520, 420, 440)
     modal.transient(parent)
     modal.grab_set()
+
+    def _cerrar_modal_act():
+        try:
+            modal.grab_release()
+        except Exception:
+            pass
+        try:
+            if modal.winfo_exists():
+                modal.destroy()
+        except Exception:
+            pass
+        if "_restaurar_estado_login" in globals():
+            _restaurar_estado_login()
+
+    modal.protocol("WM_DELETE_WINDOW", _cerrar_modal_act)
 
     hdr = tk.Frame(modal, bg=t_m["accent"])
     hdr.pack(fill="x")
@@ -411,6 +449,7 @@ def _iniciar_flujo_principal_ejecutar(datos_usuario, usuario_actual):
                 ventana.focus_force()
             except Exception:
                 pass
+            _restaurar_estado_login()
             mostrar_error(
                 "No pudimos iniciar el sistema",
                 "Ocurrió un problema al cargar la pantalla principal de VmPOS.",
@@ -473,7 +512,7 @@ def mostrar_alerta_bonita(titulo, mensaje, tipo="error", on_continue=None, auto_
             pass
         _ALERTA_LOGIN_ACTIVA = None
 
-    alerta = tk.Toplevel()
+    alerta = tk.Toplevel(ventana if (ventana.winfo_exists() and ventana.winfo_viewable()) else None)
     _ALERTA_LOGIN_ACTIVA = alerta
     session_mgr.registrar_ventana(alerta)
     alerta.title("Notificación")
@@ -481,6 +520,11 @@ def mostrar_alerta_bonita(titulo, mensaje, tipo="error", on_continue=None, auto_
     calcular_geometria_segura(alerta, 420, 300, min_w=360, min_h=240)
     alerta.configure(bg=t_alert["bg_app"])
     alerta.resizable(False, False)
+    try:
+        if ventana.winfo_exists() and ventana.winfo_viewable():
+            alerta.transient(ventana)
+    except Exception:
+        pass
     try:
         alerta.grab_set()
     except Exception:
@@ -661,7 +705,34 @@ def limpiar_campos(event=None):
 
 ventana = tk.Tk()
 business_mgr.recargar()
-titulo_login = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.11)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.11)"
+_login_ui_queue = UIQueueDispatcher(ventana)
+_login_watchdog = WatchdogUI(intervalo_latido_ms=1000, umbral_bloqueo_seg=6.0)
+monitor_estabilidad.registrar_modulo_activo("Inicio de Sesión")
+
+
+def _cerrar_desde_login():
+    """Cierra completamente VmPOS desde la pantalla de login deteniendo el servidor local y servicios."""
+    try:
+        _login_watchdog.detener()
+    except Exception:
+        pass
+    try:
+        _login_ui_queue.detener()
+    except Exception:
+        pass
+    try:
+        session_mgr.cerrar_sesion(root_window=None, lanzar_login=False, login_window=ventana)
+    except Exception:
+        try:
+            if ventana.winfo_exists():
+                ventana.destroy()
+            ventana.quit()
+        except Exception:
+            pass
+
+
+ventana.protocol("WM_DELETE_WINDOW", _cerrar_desde_login)
+titulo_login = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.12)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.12)"
 ventana.title(titulo_login)
 
 t = aplicar_tema(ventana)
@@ -796,7 +867,7 @@ def toggle_theme():
         except Exception:
             pass
     nuevo = "claro" if theme_mgr.es_oscuro() else "oscuro"
-    theme_mgr.cambiar_tema(nuevo)
+    theme_mgr.guardar_preferencia(nuevo)
     messagebox.showinfo("Tema", f"Tema cambiado a {nuevo.upper()}.\nReinicie la aplicación para reflejar todos los estilos.", parent=ventana)
 
 btn_theme_login = tk.Button(login_header, text="🌙/☀️", command=toggle_theme,
@@ -978,15 +1049,14 @@ def recargar_identidad_login():
     """Refresca en vivo el título, logo, datos comerciales y colores de la ventana de Login."""
     if threading.current_thread() is not threading.main_thread():
         try:
-            if ventana.winfo_exists():
-                ventana.after(0, recargar_identidad_login)
+            _login_ui_queue.publicar(recargar_identidad_login)
         except Exception:
             pass
         return
     if not ventana.winfo_exists():
         return
     try:
-        nuevo_titulo = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.11)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.11)"
+        nuevo_titulo = f"{business_mgr.nombre} — {business_mgr.subtitulo} (v4.1.12)" if business_mgr.subtitulo else f"{business_mgr.nombre} — Inicio de Sesión (v4.1.12)"
         ventana.title(nuevo_titulo)
         _renderizar_panel_institucional()
         c_login = business_mgr.color_login or t["accent"]
@@ -1093,14 +1163,14 @@ def _autoarrancar_o_sincronizar_red():
         else:
             ip_srv = cfg.get("servidor_ip", "127.0.0.1")
             if business_mgr.sincronizar_desde_servidor(ip=ip_srv, puerto=puerto, notificar=False):
-                if ventana.winfo_exists():
-                    ventana.after(0, recargar_identidad_login)
+                _login_ui_queue.publicar(recargar_identidad_login)
     except Exception as e_srv:
         print(f"Aviso en sincronización inicial de red: {e_srv}")
 
 
 if __name__ == "__main__":
-    threading.Thread(target=_autoarrancar_o_sincronizar_red, daemon=True).start()
+    _login_watchdog.iniciar(ventana)
+    threading.Thread(target=_autoarrancar_o_sincronizar_red, daemon=True, name="VmPOS-BootNetSync").start()
     # Verificación fail-closed de activación inicial (solo en nodo servidor / standalone)
     try:
         try:

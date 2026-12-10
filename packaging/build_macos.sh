@@ -171,6 +171,8 @@ $PYTHON_BIN -m PyInstaller \
     --hidden-import="interface.selector_fondo_dialog" \
     --hidden-import="interface.notificaciones" \
     --hidden-import="notificaciones" \
+    --hidden-import="interface.diagnostico_estabilidad" \
+    --hidden-import="diagnostico_estabilidad" \
     interface/inicio_sesion.py
 
 # Limpiar cualquier logo/secreto/DB accidental dentro del bundle antes de empaquetar

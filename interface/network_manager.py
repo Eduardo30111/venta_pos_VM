@@ -50,8 +50,13 @@ SERVER_PID_PATH = os.path.join(LOGS_DIR, "server.pid")
 _PROCESO_SERVIDOR_LOCAL = None
 _UVICORN_SERVER_INSTANCE = None
 _LOCK_ARRANQUE = threading.Lock()
+_LOCK_CACHE_IPS = threading.Lock()
+_CACHE_IPS_LOCALES = {"ts": 0.0, "ips": []}
+_TTL_CACHE_IPS_SEG = 60.0
 _ESTADO_SERVIDOR = "detenido"  # "detenido" | "iniciando" | "activo" | "error" | "deteniendo"
 _ULTIMO_ERROR_SERVIDOR = ""
+
+_CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
 def _registrar_log_servidor(mensaje: str):
@@ -111,11 +116,21 @@ def _prioridad_ip(ip: str) -> int:
     return 4
 
 
-def obtener_ips_locales() -> List[str]:
+def obtener_ips_locales(forzar: bool = False) -> List[str]:
     """
     Detecta automáticamente las direcciones IP locales de la computadora (WiFi o Ethernet),
     descartando adaptadores virtuales y ordenando por prioridad de red LAN.
+    Utiliza caché en memoria de 60s para evitar lanzar subprocesos repetidos cada 10s en Windows.
     """
+    ahora = time.monotonic()
+    with _LOCK_CACHE_IPS:
+        if (
+            not forzar
+            and _CACHE_IPS_LOCALES["ips"]
+            and (ahora - _CACHE_IPS_LOCALES["ts"]) < _TTL_CACHE_IPS_SEG
+        ):
+            return list(_CACHE_IPS_LOCALES["ips"])
+
     candidatos = []
 
     for dest in [("8.8.8.8", 80), ("1.1.1.1", 80), ("192.168.1.1", 80), ("10.0.0.1", 80)]:
@@ -137,9 +152,20 @@ def obtener_ips_locales() -> List[str]:
                 except Exception:
                     pass
 
-    if sys.platform == "win32":
+    try:
+        hostname = socket.gethostname()
+        for ip in socket.gethostbyname_ex(hostname)[2]:
+            if _es_ip_valida_lan(ip) and ip not in candidatos:
+                candidatos.append(ip)
+    except Exception:
+        pass
+
+    if sys.platform == "win32" and not candidatos:
         try:
-            out = subprocess.check_output("ipconfig", stderr=subprocess.DEVNULL, text=True, shell=True)
+            kwargs_ipcfg = {"stderr": subprocess.DEVNULL, "text": True, "timeout": 3.0}
+            if _CREATE_NO_WINDOW:
+                kwargs_ipcfg["creationflags"] = _CREATE_NO_WINDOW
+            out = subprocess.check_output(["ipconfig"], **kwargs_ipcfg)
             bloque_virtual = False
             for line in out.splitlines():
                 line_lower = line.lower()
@@ -158,18 +184,10 @@ def obtener_ips_locales() -> List[str]:
         except Exception:
             pass
 
-    try:
-        hostname = socket.gethostname()
-        for ip in socket.gethostbyname_ex(hostname)[2]:
-            if _es_ip_valida_lan(ip) and ip not in candidatos:
-                candidatos.append(ip)
-    except Exception:
-        pass
-
     if not candidatos:
         try:
             cmd = ["ip", "-4", "addr", "show"] if sys.platform != "darwin" else ["ifconfig"]
-            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True)
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=3.0)
             for line in out.splitlines():
                 line = line.strip()
                 if "inet " in line:
@@ -185,17 +203,19 @@ def obtener_ips_locales() -> List[str]:
     candidatos.sort(key=_prioridad_ip)
     if not candidatos:
         candidatos.append("127.0.0.1")
-    return candidatos
+    with _LOCK_CACHE_IPS:
+        _CACHE_IPS_LOCALES["ts"] = time.monotonic()
+        _CACHE_IPS_LOCALES["ips"] = list(candidatos)
+    return list(candidatos)
 
 
 def verificar_puerto_abierto(host: str = "127.0.0.1", puerto: int = OFFICIAL_SERVER_PORT, timeout: float = 0.8) -> bool:
     """Verifica si un puerto TCP específico está abierto y aceptando conexiones."""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        resultado = s.connect_ex((host, int(puerto)))
-        s.close()
-        return resultado == 0
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            resultado = s.connect_ex((host, int(puerto)))
+            return resultado == 0
     except Exception:
         return False
 
@@ -382,11 +402,10 @@ def descubrir_servidor_en_lan(puerto: int = OFFICIAL_SERVER_PORT, timeout_por_ho
 
     def _probar_puerto(target_ip: str) -> Optional[str]:
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(timeout_por_host)
-            res = s.connect_ex((target_ip, int(puerto)))
-            s.close()
-            return target_ip if res == 0 else None
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout_por_host)
+                res = s.connect_ex((target_ip, int(puerto)))
+                return target_ip if res == 0 else None
         except Exception:
             return None
 
@@ -422,7 +441,7 @@ def auto_recuperar_conexion_servidor() -> Tuple[bool, str]:
     puerto = int(cfg.get("servidor_puerto", OFFICIAL_SERVER_PORT))
     modo = cfg.get("modo", "servidor")
 
-    # 1. Si está en modo servidor o si 127.0.0.1 responde, conectar a 127.0.0.1
+    # 1. Si 127.0.0.1 responde, fijar URL local y retornar éxito; en modo servidor caído no reportar True falso
     ok_loc, _, _, _ = verificar_salud_servidor("127.0.0.1", puerto=puerto, timeout=0.8)
     if ok_loc or modo == "servidor":
         url = f"http://127.0.0.1:{puerto}"
@@ -432,7 +451,7 @@ def auto_recuperar_conexion_servidor() -> Tuple[bool, str]:
             api.base_url = url
         except Exception:
             pass
-        return True, url
+        return bool(ok_loc), url
 
     # 2. Si es cliente, buscar en la LAN
     desc = descubrir_servidor_en_lan(puerto=puerto)
@@ -591,15 +610,28 @@ def iniciar_servidor_segundo_plano(forzar_reinicio: bool = False) -> Tuple[bool,
             # Intentar detener instancia previa de VmPOS / uvicorn que no tenía /api/health
             try:
                 if sys.platform == "win32":
-                    out_net = subprocess.check_output(f"netstat -ano | findstr :{puerto}", shell=True, text=True, stderr=subprocess.DEVNULL)
+                    out_net = subprocess.check_output(
+                        f"netstat -ano | findstr :{puerto}",
+                        shell=True,
+                        text=True,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        creationflags=0x08000000,
+                    )
                     for ln in out_net.splitlines():
                         partes = ln.split()
                         if len(partes) >= 5 and "LISTENING" in ln.upper():
                             pid_old = partes[-1]
                             if pid_old.isdigit() and int(pid_old) != os.getpid():
-                                subprocess.run(f"taskkill /PID {pid_old} /F", shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+                                subprocess.run(
+                                    ["taskkill", "/PID", str(int(pid_old)), "/T", "/F"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=4.0,
+                                    creationflags=0x08000000,
+                                )
                 else:
-                    out_lsof = subprocess.check_output(["lsof", "-t", f"-iTCP:{puerto}", "-sTCP:LISTEN"], text=True, stderr=subprocess.DEVNULL)
+                    out_lsof = subprocess.check_output(["lsof", "-t", f"-iTCP:{puerto}", "-sTCP:LISTEN"], text=True, stderr=subprocess.DEVNULL, timeout=4.0)
                     for pid_str in out_lsof.splitlines():
                         pid_str = pid_str.strip()
                         if pid_str.isdigit() and int(pid_str) != os.getpid():
@@ -622,10 +654,21 @@ def iniciar_servidor_segundo_plano(forzar_reinicio: bool = False) -> Tuple[bool,
         if sys.platform == "win32":
             try:
                 subprocess.run(
-                    f'netsh advfirewall firewall add rule name="VmPOS Server {puerto}" dir=in action=allow protocol=TCP localport={puerto}',
-                    shell=True,
+                    [
+                        "netsh",
+                        "advfirewall",
+                        "firewall",
+                        "add",
+                        "rule",
+                        f"name=VmPOS Server {puerto}",
+                        "dir=in",
+                        "action=allow",
+                        "protocol=TCP",
+                        f"localport={puerto}",
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    timeout=5.0,
                     creationflags=0x08000000,
                 )
             except Exception:
@@ -635,6 +678,7 @@ def iniciar_servidor_segundo_plano(forzar_reinicio: bool = False) -> Tuple[bool,
         #    y redirigiendo stdout/stderr a `logs/server.log`.
         _registrar_log_servidor(f"=== Solicitud de arranque del Servidor VmPOS en puerto {puerto} ===")
         subproceso_lanzado = False
+        log_fh = None
 
         try:
             log_fh = open(SERVER_LOG_PATH, "a", encoding="utf-8")
@@ -675,6 +719,12 @@ def iniciar_servidor_segundo_plano(forzar_reinicio: bool = False) -> Tuple[bool,
                 pass
         except Exception as e_sub:
             _registrar_log_servidor(f"Aviso al lanzar subproceso del servidor: {e_sub}. Intentando hilo interno...")
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
 
         # Esperar y verificar salud del subproceso o iniciar hilo interno si el subproceso terminó prematuramente
         hilo_iniciado = False
@@ -706,11 +756,15 @@ def iniciar_servidor_segundo_plano(forzar_reinicio: bool = False) -> Tuple[bool,
         _LOCK_ARRANQUE.release()
 
 
-def detener_servidor_segundo_plano() -> bool:
+def detener_servidor_segundo_plano(timeout: float = 2.0) -> bool:
     """Detiene el proceso o hilo del servidor local si fue iniciado por esta aplicación."""
     global _PROCESO_SERVIDOR_LOCAL, _UVICORN_SERVER_INSTANCE, _ESTADO_SERVIDOR
+    if "--run-server" in sys.argv:
+        return False
+
     _ESTADO_SERVIDOR = "deteniendo"
     detenido = False
+    espera = min(max(0.3, float(timeout)), 2.5)
 
     if _UVICORN_SERVER_INSTANCE is not None:
         try:
@@ -720,40 +774,45 @@ def detener_servidor_segundo_plano() -> bool:
         except Exception:
             pass
 
-    if _PROCESO_SERVIDOR_LOCAL is not None:
+    proc_srv = _PROCESO_SERVIDOR_LOCAL
+    _PROCESO_SERVIDOR_LOCAL = None
+    if proc_srv is not None:
         try:
-            _PROCESO_SERVIDOR_LOCAL.terminate()
-            _PROCESO_SERVIDOR_LOCAL.wait(timeout=3)
-            _PROCESO_SERVIDOR_LOCAL = None
+            if proc_srv.poll() is None:
+                proc_srv.terminate()
+                proc_srv.wait(timeout=espera)
             detenido = True
         except Exception:
             try:
-                _PROCESO_SERVIDOR_LOCAL.kill()
-                _PROCESO_SERVIDOR_LOCAL = None
+                proc_srv.kill()
+                proc_srv.wait(timeout=0.5)
                 detenido = True
             except Exception:
                 pass
 
     if os.path.exists(SERVER_PID_PATH):
+        pid_guardado = None
         try:
             with open(SERVER_PID_PATH, "r", encoding="utf-8") as pf:
                 pid_guardado = int(pf.read().strip())
-            if sys.platform == "win32":
-                subprocess.run(
-                    f"taskkill /PID {pid_guardado} /F",
-                    shell=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=0x08000000,
-                )
-            else:
-                import signal
-                os.kill(pid_guardado, signal.SIGTERM)
-            detenido = True
+            if pid_guardado and pid_guardado != os.getpid():
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid_guardado), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=4.0,
+                        creationflags=0x08000000,
+                    )
+                else:
+                    import signal
+                    os.kill(pid_guardado, signal.SIGTERM)
+                detenido = True
         except Exception:
             pass
         try:
-            os.remove(SERVER_PID_PATH)
+            if pid_guardado != os.getpid():
+                os.remove(SERVER_PID_PATH)
         except Exception:
             pass
 

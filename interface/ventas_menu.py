@@ -1133,6 +1133,13 @@ class VentanaCatalogo:
             )
 
     def cerrar(self):
+        if getattr(self, "_debounce_id", None):
+            try:
+                if self.top.winfo_exists():
+                    self.top.after_cancel(self._debounce_id)
+            except Exception:
+                pass
+            self._debounce_id = None
         if hasattr(self.app, "ventana_catalogo_instancia"):
             self.app.ventana_catalogo_instancia = None
         try:
@@ -1441,6 +1448,16 @@ class App:
         except ImportError:
             from interface.session_manager import session_mgr
         session_mgr.iniciar_vigilante_padre(self.ventana, parent_pid=self.parent_pid)
+        try:
+            from interface.diagnostico_estabilidad import UIQueueDispatcher, monitor_estabilidad
+        except ImportError:
+            from diagnostico_estabilidad import UIQueueDispatcher, monitor_estabilidad  # type: ignore
+        self._ui_dispatcher = UIQueueDispatcher(self.ventana)
+        self._poll_operarios_en_curso = False
+        self._poll_devueltas_en_curso = False
+        self._op_critica_id = None
+        self._op_mon_id = None
+        monitor_estabilidad.registrar_modulo_activo("Ventas")
         try:
             from theme_manager import iniciar_observador_tema
         except ImportError:
@@ -2055,39 +2072,56 @@ class App:
         self.ventana_devueltas_instancia = VentanaOrdenesDevueltas(self)
 
     def actualizar_ordenes_devueltas_operario(self, reprogramar: bool = True):
-        """Consulta las órdenes devueltas desde Caja para el operario actual."""
+        """Consulta en segundo plano las órdenes devueltas desde Caja para el operario actual."""
         if not getattr(self, "es_operario", False):
             return
-        try:
-            resp = api.get("/ventas/devueltas-operario")
-            if resp.status_code == 200:
-                ordenes = resp.json()
-                self.ordenes_devueltas_cache = {v["id"]: v for v in ordenes}
-                cant = len(ordenes)
-                if getattr(self, "btn_devueltas_popup", None) and self.btn_devueltas_popup.winfo_exists():
-                    if cant > 0:
-                        self.btn_devueltas_popup.config(text=f"↩️ Devueltas [{cant}]", bg="#D97706", fg="white")
-                    else:
-                        self.btn_devueltas_popup.config(text="↩️ Devueltas [0]", bg="#475569", fg="white")
-                if (
-                    self.ventana_devueltas_instancia
-                    and getattr(self.ventana_devueltas_instancia, "top", None)
-                    and self.ventana_devueltas_instancia.top.winfo_exists()
-                ):
-                    self.ventana_devueltas_instancia.actualizar_tabla(ordenes)
-        except Exception as e_dev:
-            print("DEBUG: Error actualizando órdenes devueltas:", e_dev)
-        finally:
-            if reprogramar:
-                if getattr(self, "_timer_devueltas", None):
-                    try:
-                        self.ventana.after_cancel(self._timer_devueltas)
-                    except Exception:
-                        pass
+        if not self._poll_devueltas_en_curso:
+            self._poll_devueltas_en_curso = True
+
+            def _worker_dev():
+                ordenes = None
                 try:
-                    self._timer_devueltas = self.ventana.after(4000, self.actualizar_ordenes_devueltas_operario)
+                    resp = api.get("/ventas/devueltas-operario", timeout=4.0)
+                    if resp.status_code == 200:
+                        ordenes = resp.json()
+                except Exception as e_dev:
+                    print("DEBUG: Error actualizando órdenes devueltas:", e_dev)
+
+                def _aplicar():
+                    self._poll_devueltas_en_curso = False
+                    if ordenes is None or not self.ventana.winfo_exists():
+                        return
+                    self.ordenes_devueltas_cache = {v["id"]: v for v in ordenes}
+                    cant = len(ordenes)
+                    if getattr(self, "btn_devueltas_popup", None) and self.btn_devueltas_popup.winfo_exists():
+                        if cant > 0:
+                            self.btn_devueltas_popup.config(text=f"↩️ Devueltas [{cant}]", bg="#D97706", fg="white")
+                        else:
+                            self.btn_devueltas_popup.config(text="↩️ Devueltas [0]", bg="#475569", fg="white")
+                    if (
+                        self.ventana_devueltas_instancia
+                        and getattr(self.ventana_devueltas_instancia, "top", None)
+                        and self.ventana_devueltas_instancia.top.winfo_exists()
+                    ):
+                        self.ventana_devueltas_instancia.actualizar_tabla(ordenes)
+
+                self._ui_dispatcher.publicar(_aplicar)
+
+            threading.Thread(target=_worker_dev, daemon=True, name="VmPOS-PollDevueltas").start()
+
+        if reprogramar:
+            if getattr(self, "_timer_devueltas", None):
+                try:
+                    if self.ventana.winfo_exists():
+                        self.ventana.after_cancel(self._timer_devueltas)
                 except Exception:
                     pass
+                self._timer_devueltas = None
+            try:
+                if self.ventana.winfo_exists():
+                    self._timer_devueltas = self.ventana.after(4000, self.actualizar_ordenes_devueltas_operario)
+            except Exception:
+                pass
 
     def cargar_orden_devuelta_para_editar(self, v_id: int) -> bool:
         """Carga en el POS del operario una orden devuelta para que ajuste sus servicios y la reenvíe sin duplicar."""
@@ -2514,8 +2548,8 @@ class App:
         self.entry_codigo.bind('<KeyRelease>', self.on_codigo_change)
         self.entry_doc.bind('<Return>', lambda e: self.entry_codigo.focus_set())
 
-        # Receptor global de teclado (Keyboard Wedge) para escáneres USB
-        self.ventana.bind_all('<Key>', self._on_global_key_event, add="+")
+        # Receptor de teclado local a la ventana de Ventas (evita fugas globales entre ventanas con bind_all)
+        self.ventana.bind('<Key>', self._on_global_key_event, add="+")
 
         # La pantalla abre lista inmediatamente para escanear en entry_codigo
         self.entry_codigo.focus_set()
@@ -3387,6 +3421,18 @@ class App:
             idem_key = self._obtener_idempotency_key_venta(fp)
 
             self._registrando_venta = True
+            _op_crit_orden = f"orden_{idem_key}"
+            try:
+                from session_manager import session_mgr as _sm_ord
+            except ImportError:
+                from interface.session_manager import session_mgr as _sm_ord
+            try:
+                from interface.diagnostico_estabilidad import monitor_estabilidad as _mon_ord
+            except ImportError:
+                from diagnostico_estabilidad import monitor_estabilidad as _mon_ord  # type: ignore
+            _sm_ord.registrar_operacion_critica(_op_crit_orden)
+            _mon_ord_id = _mon_ord.iniciar_operacion("Ventas", "mandar_a_caja", f"total={total}")
+
             if hasattr(self, "btn_accion_principal") and self.btn_accion_principal:
                 self.btn_accion_principal.config(state="disabled", text="⏳ Registrando venta...")
                 self.ventana.update_idletasks()
@@ -3427,11 +3473,16 @@ class App:
                                 resp_rec = api.get(f"/ventas/por-idempotencia/{idem_key}", timeout=6.0)
                                 if resp_rec.status_code == 200:
                                     resp = resp_rec
-                    self.ventana.after(0, lambda: _finalizar_orden(resp, None))
+                    self._ui_dispatcher.publicar(lambda r=resp: _finalizar_orden(r, None))
                 except Exception as exc_w:
-                    self.ventana.after(0, lambda: _finalizar_orden(None, exc_w))
+                    _sm_ord.finalizar_operacion_critica(_op_crit_orden)
+                    _mon_ord.finalizar_operacion(_mon_ord_id, ok=False, detalle=str(exc_w))
+                    self._registrando_venta = False
+                    self._ui_dispatcher.publicar(lambda _e=exc_w: _finalizar_orden(None, _e))
 
             def _finalizar_orden(resp, exc_w):
+                _sm_ord.finalizar_operacion_critica(_op_crit_orden)
+                _mon_ord.finalizar_operacion(_mon_ord_id, ok=(exc_w is None and resp is not None and resp.status_code in (200, 201)))
                 self._registrando_venta = False
                 if exc_w is not None:
                     self._restaurar_boton_principal_pos()
@@ -3491,70 +3542,92 @@ class App:
                 parent=self.ventana,
             )
 
-    def actualizar_ventas_operarios(self):
-        """Consulta periódicamente las ventas pendientes de caja enviadas por operarios (Vendedores y Admins)"""
+    def actualizar_ventas_operarios(self, reprogramar: bool = True):
+        """Consulta periódicamente en segundo plano las ventas pendientes de caja enviadas por operarios."""
         if not getattr(self, 'puede_procesar_venta', False):
             return
 
-        try:
-            resp = api.get("/ventas/pendientes-caja")
-            if resp.status_code == 200:
-                ventas = resp.json()
-                new_cache = {v['id']: v for v in ventas}
-                cant = len(ventas)
-                prev_cant = len(self.ventas_pendientes_cache)
+        if not self._poll_operarios_en_curso:
+            self._poll_operarios_en_curso = True
 
-                # Solo redibujar la tabla si los IDs o la cantidad de órdenes cambiaron (evita parpadeos y re-selección)
-                if set(new_cache.keys()) != set(self.ventas_pendientes_cache.keys()):
-                    # Si ingresó una nueva orden de operario, emitir campanilla de alerta
-                    if cant > prev_cant:
-                        try:
-                            self.ventana.bell()
-                        except:
-                            pass
-
-                    if getattr(self, 'tabla_operarios', None) and getattr(self.tabla_operarios, 'winfo_exists', lambda: False)():
-                        sel_prev = self.tabla_operarios.selection()
-                        sel_id = self.tabla_operarios.item(sel_prev[0], "text") if sel_prev else None
-
-                        self.tabla_operarios.delete(*self.tabla_operarios.get_children())
-                        for v in ventas:
-                            v_id = v['id']
-                            num = v.get('numero', '')
-                            operario = v.get('operario_nombre', f"Operario {v.get('usuario_id')}")
-                            total_fmt = self.formato_peso(v.get('total', 0.0))
-                            hora = v.get('hora', '')
-                            item_row = self.tabla_operarios.insert("", tk.END, text=str(v_id), values=(num, operario, total_fmt, hora))
-                            if sel_id and str(v_id) == str(sel_id):
-                                self.tabla_operarios.selection_set(item_row)
-
-                self.ventas_pendientes_cache = new_cache
-
-                if hasattr(self, "btn_operarios_popup") and self.btn_operarios_popup and self.btn_operarios_popup.winfo_exists():
-                    if cant > 0:
-                        self.btn_operarios_popup.config(text=f"📥 Operarios [🔴 {cant}]", bg="#DC2626", fg="white")
-                    else:
-                        self.btn_operarios_popup.config(text="📥 Operarios [🟢 0]", bg="#16A34A", fg="white")
-
-                if getattr(self, 'lbl_badge_operarios', None) and self.lbl_badge_operarios.winfo_exists():
-                    if cant > 0:
-                        self.lbl_badge_operarios.config(text=f"🔴 {cant} Pend.", fg="#DC2626")
-                    else:
-                        self.lbl_badge_operarios.config(text="🟢 0 Pend.", fg="#16A34A")
-
-                if self.ventana_operarios_instancia and getattr(self.ventana_operarios_instancia, 'top', None) and self.ventana_operarios_instancia.top.winfo_exists():
-                    self.ventana_operarios_instancia.actualizar_tabla(ventas)
-            else:
-                print(f"DEBUG Admin: Error al consultar pendientes de caja: {resp.status_code}")
-        except Exception as e:
-            print("DEBUG: Error actualizando ventas operarios:", e)
-        finally:
-            if hasattr(self, '_timer_operarios'):
+            def _worker_ops():
+                ventas = None
                 try:
-                    self.ventana.after_cancel(self._timer_operarios)
-                except:
+                    resp = api.get("/ventas/pendientes-caja", timeout=4.0)
+                    if resp.status_code == 200:
+                        ventas = resp.json()
+                    else:
+                        print(f"DEBUG Admin: Error al consultar pendientes de caja: {resp.status_code}")
+                except Exception as e:
+                    print("DEBUG: Error actualizando ventas operarios:", e)
+
+                def _aplicar_ops():
+                    self._poll_operarios_en_curso = False
+                    if ventas is None or not self.ventana.winfo_exists():
+                        return
+                    try:
+                        new_cache = {v['id']: v for v in ventas}
+                        cant = len(ventas)
+                        prev_cant = len(self.ventas_pendientes_cache)
+
+                        if set(new_cache.keys()) != set(self.ventas_pendientes_cache.keys()):
+                            if cant > prev_cant:
+                                try:
+                                    self.ventana.bell()
+                                except Exception:
+                                    pass
+
+                            if getattr(self, 'tabla_operarios', None) and getattr(self.tabla_operarios, 'winfo_exists', lambda: False)():
+                                sel_prev = self.tabla_operarios.selection()
+                                sel_id = self.tabla_operarios.item(sel_prev[0], "text") if sel_prev else None
+
+                                self.tabla_operarios.delete(*self.tabla_operarios.get_children())
+                                for v in ventas:
+                                    v_id = v['id']
+                                    num = v.get('numero', '')
+                                    operario = v.get('operario_nombre', f"Operario {v.get('usuario_id')}")
+                                    total_fmt = self.formato_peso(v.get('total', 0.0))
+                                    hora = v.get('hora', '')
+                                    item_row = self.tabla_operarios.insert("", tk.END, text=str(v_id), values=(num, operario, total_fmt, hora))
+                                    if sel_id and str(v_id) == str(sel_id):
+                                        self.tabla_operarios.selection_set(item_row)
+
+                        self.ventas_pendientes_cache = new_cache
+
+                        if hasattr(self, "btn_operarios_popup") and self.btn_operarios_popup and self.btn_operarios_popup.winfo_exists():
+                            if cant > 0:
+                                self.btn_operarios_popup.config(text=f"📥 Operarios [🔴 {cant}]", bg="#DC2626", fg="white")
+                            else:
+                                self.btn_operarios_popup.config(text="📥 Operarios [🟢 0]", bg="#16A34A", fg="white")
+
+                        if getattr(self, 'lbl_badge_operarios', None) and self.lbl_badge_operarios.winfo_exists():
+                            if cant > 0:
+                                self.lbl_badge_operarios.config(text=f"🔴 {cant} Pend.", fg="#DC2626")
+                            else:
+                                self.lbl_badge_operarios.config(text="🟢 0 Pend.", fg="#16A34A")
+
+                        if self.ventana_operarios_instancia and getattr(self.ventana_operarios_instancia, 'top', None) and self.ventana_operarios_instancia.top.winfo_exists():
+                            self.ventana_operarios_instancia.actualizar_tabla(ventas)
+                    except Exception:
+                        pass
+
+                self._ui_dispatcher.publicar(_aplicar_ops)
+
+            threading.Thread(target=_worker_ops, daemon=True, name="VmPOS-PollOperarios").start()
+
+        if reprogramar:
+            if hasattr(self, '_timer_operarios') and self._timer_operarios:
+                try:
+                    if self.ventana.winfo_exists():
+                        self.ventana.after_cancel(self._timer_operarios)
+                except Exception:
                     pass
-            self._timer_operarios = self.ventana.after(3000, self.actualizar_ventas_operarios)
+                self._timer_operarios = None
+            try:
+                if self.ventana.winfo_exists():
+                    self._timer_operarios = self.ventana.after(3000, self.actualizar_ventas_operarios)
+            except Exception:
+                pass
 
     def on_operario_venta_select(self, event=None):
         """Carga en la caja del Administrador la venta seleccionada enviada por el operario"""
@@ -6167,6 +6240,17 @@ class App:
 
             # Bloqueo inmediato de interfaz y feedback visual 'Registrando venta...'
             self._registrando_venta = True
+            _op_crit_vta = f"venta_{idem_key}"
+            try:
+                from session_manager import session_mgr as _sm_vta
+            except ImportError:
+                from interface.session_manager import session_mgr as _sm_vta
+            try:
+                from interface.diagnostico_estabilidad import monitor_estabilidad as _mon_vta
+            except ImportError:
+                from diagnostico_estabilidad import monitor_estabilidad as _mon_vta  # type: ignore
+            _sm_vta.registrar_operacion_critica(_op_crit_vta)
+            _mon_vta_id = _mon_vta.iniciar_operacion("Ventas", "registrar_venta", f"total={total}")
             try:
                 if hasattr(self, "btn_accion_principal") and self.btn_accion_principal and self.btn_accion_principal.winfo_exists():
                     self.btn_accion_principal.config(state="disabled", text="⏳ Registrando venta...")
@@ -6180,6 +6264,8 @@ class App:
                 pass
 
             def _restaurar_ui_error():
+                _sm_vta.finalizar_operacion_critica(_op_crit_vta)
+                _mon_vta.finalizar_operacion(_mon_vta_id, ok=False)
                 self._registrando_venta = False
                 self._restaurar_boton_principal_pos()
                 try:
@@ -6249,6 +6335,12 @@ class App:
                 return resp_http
 
             def _finalizar_en_ui(resp, exc_bg=None):
+                _sm_vta.finalizar_operacion_critica(_op_crit_vta)
+                _mon_vta.finalizar_operacion(
+                    _mon_vta_id,
+                    ok=(exc_bg is None and resp is not None and resp.status_code in (200, 201)),
+                    detalle=str(exc_bg) if exc_bg is not None else "",
+                )
                 if exc_bg is not None:
                     _restaurar_ui_error()
                     registrar_evento_tecnico(
@@ -6392,17 +6484,20 @@ class App:
                         self.printer_manager.ultima_factura = datos_venta
 
                     if imprimir_recibo:
-                        try:
+                        def _hilo_imprimir_directo(dv_copy=dict(datos_venta), fmt_copy=formato_impresion):
                             try:
-                                from interface.receipt_manager import imprimir_factura_unificada
-                            except ImportError:
-                                from receipt_manager import imprimir_factura_unificada
-                            cfg_over = {"abrir_cajon": False}
-                            if formato_impresion:
-                                cfg_over["formato_papel"] = formato_impresion
-                            imprimir_factura_unificada(datos_venta, config_override=cfg_over)
-                        except Exception as e_imp:
-                            print(f"Aviso en impresión de comprobante: {e_imp}")
+                                try:
+                                    from interface.receipt_manager import imprimir_factura_unificada
+                                except ImportError:
+                                    from receipt_manager import imprimir_factura_unificada
+                                cfg_over = {"abrir_cajon": False}
+                                if fmt_copy:
+                                    cfg_over["formato_papel"] = fmt_copy
+                                imprimir_factura_unificada(dv_copy, config_override=cfg_over)
+                            except Exception as e_imp:
+                                print(f"Aviso en impresión de comprobante: {e_imp}")
+
+                        threading.Thread(target=_hilo_imprimir_directo, daemon=True, name="VmPOS-PrintTicket").start()
                         # Apertura automática y recordatorio de cambio tras impresión directa
                         self.ventana.after(60, lambda: self._procesar_fin_venta_gaveta_y_cambio(datos_venta))
                     else:
@@ -6440,11 +6535,14 @@ class App:
             def _worker():
                 try:
                     r_bg = _ejecutar_peticion_http()
-                    self.ventana.after(0, lambda: _finalizar_en_ui(r_bg, None))
+                    self._ui_dispatcher.publicar(lambda r=r_bg: _finalizar_en_ui(r, None))
                 except Exception as exc_b:
-                    self.ventana.after(0, lambda: _finalizar_en_ui(None, exc_b))
+                    _sm_vta.finalizar_operacion_critica(_op_crit_vta)
+                    _mon_vta.finalizar_operacion(_mon_vta_id, ok=False, detalle=str(exc_b))
+                    self._registrando_venta = False
+                    self._ui_dispatcher.publicar(lambda _e=exc_b: _finalizar_en_ui(None, _e))
 
-            threading.Thread(target=_worker, daemon=True).start()
+            threading.Thread(target=_worker, daemon=True, name="VmPOS-RegVenta").start()
             return None
         except Exception as e:
             self._registrando_venta = False
@@ -6518,30 +6616,39 @@ class App:
 
         def accion_imprimir(event=None):
             dlg.destroy()
-            try:
+
+            def _worker_imp(dv_copy=dict(datos_venta), fmt_copy=formato_papel):
                 try:
-                    from interface.receipt_manager import imprimir_factura_unificada
-                except ImportError:
-                    from receipt_manager import imprimir_factura_unificada
-                cfg_over = {"abrir_cajon": False}
-                if formato_papel:
-                    cfg_over["formato_papel"] = formato_papel
-                imp_ok, err = imprimir_factura_unificada(datos_venta, config_override=cfg_over)
-                if not imp_ok and err:
-                    registrar_evento_tecnico(
-                        modulo="ventas.impresora",
-                        operacion="imprimir_factura_pos_venta",
-                        mensaje=str(err),
-                        nivel="WARNING",
-                    )
-                    messagebox.showwarning(
-                        "No encontramos la impresora",
-                        "La venta quedó guardada, pero no se pudo imprimir el comprobante.\n\n"
-                        "Verifica que la impresora esté encendida y correctamente conectada al equipo.",
-                        parent=self.ventana,
-                    )
-            except Exception as e_pr:
-                print(f"Aviso imprimiendo factura pos-venta: {e_pr}")
+                    try:
+                        from interface.receipt_manager import imprimir_factura_unificada
+                    except ImportError:
+                        from receipt_manager import imprimir_factura_unificada
+                    cfg_over = {"abrir_cajon": False}
+                    if fmt_copy:
+                        cfg_over["formato_papel"] = fmt_copy
+                    imp_ok, err = imprimir_factura_unificada(dv_copy, config_override=cfg_over)
+                    if not imp_ok and err:
+                        registrar_evento_tecnico(
+                            modulo="ventas.impresora",
+                            operacion="imprimir_factura_pos_venta",
+                            mensaje=str(err),
+                            nivel="WARNING",
+                        )
+
+                        def _avisar_imp():
+                            if self.ventana.winfo_exists():
+                                messagebox.showwarning(
+                                    "No encontramos la impresora",
+                                    "La venta quedó guardada, pero no se pudo imprimir el comprobante.\n\n"
+                                    "Verifica que la impresora esté encendida y correctamente conectada al equipo.",
+                                    parent=self.ventana,
+                                )
+
+                        self._ui_dispatcher.publicar(_avisar_imp)
+                except Exception as e_pr:
+                    print(f"Aviso imprimiendo factura pos-venta: {e_pr}")
+
+            threading.Thread(target=_worker_imp, daemon=True, name="VmPOS-PrintPost").start()
             # Apertura automática y modal dar cambio tras responder que SÍ
             self.ventana.after(40, lambda: self._procesar_fin_venta_gaveta_y_cambio(datos_venta))
 
@@ -6863,7 +6970,46 @@ def iniciar_ventas(parent=None, user_id="", rol="", parent_pid="", usuario_nombr
     except Exception:
         pass
 
+    def _limpiar_recursos_ventas():
+        for t_attr in ("_timer_operarios", "_timer_hora_id", "_timer_devueltas", "_scanner_no_enter_timer"):
+            t_id = getattr(app, t_attr, None)
+            if t_id:
+                try:
+                    if ventana.winfo_exists():
+                        ventana.after_cancel(t_id)
+                except Exception:
+                    pass
+                setattr(app, t_attr, None)
+        cat_inst = getattr(app, "ventana_catalogo_instancia", None)
+        if cat_inst is not None and getattr(cat_inst, "_debounce_id", None):
+            try:
+                if getattr(cat_inst, "top", None) and cat_inst.top.winfo_exists():
+                    cat_inst.top.after_cancel(cat_inst._debounce_id)
+            except Exception:
+                pass
+            cat_inst._debounce_id = None
+        try:
+            if getattr(app, "_ui_dispatcher", None) is not None:
+                app._ui_dispatcher.detener()
+        except Exception:
+            pass
+        for pop_attr in ("ventana_catalogo_instancia", "ventana_operarios_instancia", "ventana_devueltas_instancia"):
+            pop_obj = getattr(app, pop_attr, None)
+            if pop_obj is not None and getattr(pop_obj, "top", None):
+                try:
+                    if pop_obj.top.winfo_exists():
+                        pop_obj.top.destroy()
+                except Exception:
+                    pass
+
     def _al_cerrar():
+        if getattr(app, "_registrando_venta", False):
+            messagebox.showwarning(
+                "Venta en curso",
+                "Se está procesando una venta en este momento.\n\nEspera a que finalice antes de cerrar esta ventana.",
+                parent=ventana,
+            )
+            return
         try:
             if hasattr(app, "tabla") and app.tabla and len(app.tabla.get_children()) > 0:
                 if not messagebox.askyesno(
@@ -6874,31 +7020,19 @@ def iniciar_ventas(parent=None, user_id="", rol="", parent_pid="", usuario_nombr
                     return
         except Exception:
             pass
-        for t_attr in ("_timer_operarios", "_timer_hora_id", "_timer_devueltas"):
-            t_id = getattr(app, t_attr, None)
-            if t_id:
-                try:
-                    ventana.after_cancel(t_id)
-                except Exception:
-                    pass
-        for pop_attr in ("ventana_catalogo_instancia", "ventana_operarios_instancia", "ventana_devueltas_instancia"):
-            pop_obj = getattr(app, pop_attr, None)
-            if pop_obj is not None and getattr(pop_obj, "top", None):
-                try:
-                    if pop_obj.top.winfo_exists():
-                        pop_obj.top.destroy()
-                except Exception:
-                    pass
+        _limpiar_recursos_ventas()
         try:
             session_mgr.desregistrar_ventana_ventas(ventana)
         except Exception:
             pass
         try:
-            ventana.destroy()
+            if ventana.winfo_exists():
+                ventana.destroy()
         except Exception:
             pass
 
     ventana.protocol("WM_DELETE_WINDOW", _al_cerrar)
+    ventana.bind("<Destroy>", lambda e: _limpiar_recursos_ventas() if getattr(e, "widget", None) is ventana else None, add="+")
 
     if not parent:
         ventana.mainloop()

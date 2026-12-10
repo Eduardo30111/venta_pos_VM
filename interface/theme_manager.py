@@ -320,6 +320,7 @@ class ThemeManager:
         self.modo_preferido = "auto"  # 'claro' | 'oscuro' | 'auto'
         self.cargar_preferencia()
         self._listeners = []
+        self._cache_sistema_oscuro = {"ts": 0.0, "val": False}
 
     def cargar_preferencia(self):
         """Lee la preferencia guardada en disco."""
@@ -352,6 +353,14 @@ class ThemeManager:
         if callback not in self._listeners:
             self._listeners.append(callback)
 
+    def eliminar_listener(self, callback):
+        """Elimina un listener de tema para evitar fugas de memoria al cerrar ventanas."""
+        try:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+        except Exception:
+            pass
+
     def _notificar_cambio(self):
         for cb in list(self._listeners):
             try:
@@ -360,28 +369,40 @@ class ThemeManager:
                 pass
 
     def es_sistema_oscuro(self):
-        """Detecta si el sistema operativo está en Modo Oscuro."""
+        """Detecta si el sistema operativo está en Modo Oscuro con caché de 5s y cierre seguro de handles."""
+        ahora = time.monotonic()
+        cache = getattr(self, "_cache_sistema_oscuro", None)
+        if cache is not None and (ahora - cache["ts"]) < 5.0:
+            return cache["val"]
+
         sistema = platform.system()
+        res_bool = False
         try:
             if sistema == "Darwin":  # macOS
                 # En macOS con Tk < 8.6, Aqua no soporta ventanas en modo oscuro y fuerza fondos claros.
-                # Para evitar texto blanco sobre fondo blanco, usamos modo claro seguro en Tk 8.5.
                 try:
                     if tk.TkVersion < 8.6:
-                        return False
+                        res_bool = False
+                        if cache is not None:
+                            cache["ts"], cache["val"] = ahora, res_bool
+                        return res_bool
                 except Exception:
                     pass
                 cmd = ["defaults", "read", "-g", "AppleInterfaceStyle"]
-                res = subprocess.run(cmd, capture_output=True, text=True)
-                return res.stdout.strip().lower() == "dark"
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
+                res_bool = res.stdout.strip().lower() == "dark"
             elif sistema == "Windows":
                 import winreg
-                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return val == 0
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                    val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                    res_bool = (val == 0)
         except Exception:
-            pass
-        return False
+            res_bool = False
+
+        if cache is not None:
+            cache["ts"] = ahora
+            cache["val"] = res_bool
+        return res_bool
 
     def es_oscuro(self):
         """Determina si actualmente debe renderizarse en Modo Oscuro."""
@@ -428,12 +449,21 @@ def iniciar_observador_tema(root_or_window, on_theme_change=None, intervalo_ms=1
     """
     Inicia un observador liviano que detecta cambios en la preferencia de tema guardada en disco
     (por ejemplo, cuando otra ventana o el menú principal cambia de Claro a Oscuro).
-    Permite sincronización inmediata en caliente entre procesos sin necesidad de reiniciar.
+    Permite sincronización inmediata en caliente entre procesos sin duplicarse por ventana.
     """
+    if root_or_window is None or getattr(root_or_window, "_vmpos_theme_obs_activo", False):
+        return
+    try:
+        setattr(root_or_window, "_vmpos_theme_obs_activo", True)
+    except Exception:
+        pass
+
     estado = {
         "mtime": 0.0,
         "modo_actual": theme_mgr.modo_preferido,
-        "es_oscuro": theme_mgr.es_oscuro()
+        "es_oscuro": theme_mgr.es_oscuro(),
+        "after_id": None,
+        "activo": True,
     }
     try:
         if os.path.exists(THEME_CONFIG_FILE):
@@ -441,9 +471,26 @@ def iniciar_observador_tema(root_or_window, on_theme_change=None, intervalo_ms=1
     except Exception:
         pass
 
+    def _detener(event=None):
+        if event is not None and getattr(event, "widget", None) is not root_or_window:
+            return
+        estado["activo"] = False
+        aid = estado.get("after_id")
+        estado["after_id"] = None
+        if aid:
+            try:
+                if root_or_window.winfo_exists():
+                    root_or_window.after_cancel(aid)
+            except Exception:
+                pass
+
     def _chequear():
+        estado["after_id"] = None
+        if not estado["activo"]:
+            return
         try:
             if not root_or_window.winfo_exists():
+                estado["activo"] = False
                 return
             hubo_cambio = False
             if os.path.exists(THEME_CONFIG_FILE):
@@ -467,14 +514,16 @@ def iniciar_observador_tema(root_or_window, on_theme_change=None, intervalo_ms=1
                     except Exception as e_cb:
                         print("Aviso callback observador tema:", e_cb)
 
-            root_or_window.after(intervalo_ms, _chequear)
+            if estado["activo"] and root_or_window.winfo_exists():
+                estado["after_id"] = root_or_window.after(intervalo_ms, _chequear)
         except Exception:
-            pass
+            estado["activo"] = False
 
     try:
-        root_or_window.after(intervalo_ms, _chequear)
+        root_or_window.bind("<Destroy>", _detener, add="+")
+        estado["after_id"] = root_or_window.after(intervalo_ms, _chequear)
     except Exception:
-        pass
+        estado["activo"] = False
 
 
 # =============================================================================
@@ -587,7 +636,7 @@ def aplicar_tema(root_or_window):
     # 3. Configuración del motor TTK (conservar aqua nativo en macOS)
     style = ttk.Style()
     try:
-        if sys.platform != "darwin":
+        if sys.platform != "darwin" and style.theme_use() != 'clam':
             style.theme_use('clam')
     except Exception:
         pass

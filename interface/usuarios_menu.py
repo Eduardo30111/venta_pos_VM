@@ -40,6 +40,8 @@ filtro_usuarios_var = None
 lbl_modo_formulario = None
 entrada_salario_widget = None
 entrada_comision_widget = None
+_usuarios_cache = []
+_debounce_busqueda_usuarios = None
 
 def _sincronizar_local_nomina(user_dict, forzar_config=True):
     """Sincroniza el usuario creado/editado con usuarios.db para Nómina y Comisiones."""
@@ -189,16 +191,23 @@ def _actualizar_estado_entradas_remuneracion(*args):
             if salario_diario_var and salario_diario_var.get() != "0.0":
                 salario_diario_var.set("0.0")
 
-def actualizar_tabla():
-    """Actualiza la tabla con los datos más recientes de la API o SQLite local"""
-    global tabla
+def actualizar_tabla(forzar_recarga=True):
+    """Actualiza la tabla con los datos más recientes de la API o caché local en memoria."""
+    global tabla, _usuarios_cache
     if not tabla:
+        return
+    try:
+        if not tabla.winfo_exists():
+            return
+    except Exception:
         return
 
     for item in tabla.get_children():
         tabla.delete(item)
 
-    usuarios = obtener_usuarios()
+    if forzar_recarga or not _usuarios_cache:
+        _usuarios_cache = obtener_usuarios()
+    usuarios = _usuarios_cache
     filtro = filtro_usuarios_var.get().strip().lower() if filtro_usuarios_var else ""
 
     for u in usuarios:
@@ -513,7 +522,8 @@ def iniciar_usuarios(parent_pid="", parent=None):
 
         style = ttk.Style()
         try:
-            style.theme_use("clam")
+            if sys.platform != "darwin" and style.theme_use() != "clam":
+                style.theme_use("clam")
         except Exception:
             pass
         style.configure("Treeview", background=t["table_bg"], foreground=t["table_fg"], rowheight=26, fieldbackground=t["table_field_bg"], font=("Segoe UI", 9))
@@ -637,9 +647,21 @@ def iniciar_usuarios(parent_pid="", parent=None):
         tk.Label(search_f, text="🔍 Buscar:", font=("Segoe UI", 9, "bold"), bg=t["bg_surface"], fg=t["text_primary"]).pack(side="left", padx=(0, 4))
         entry_b = tk.Entry(search_f, textvariable=filtro_usuarios_var, font=("Segoe UI", 9), width=28, bg=t["input_bg"], fg=t["input_fg"], insertbackground=t["input_fg"], bd=1, relief="solid")
         entry_b.pack(side="left", padx=4)
-        entry_b.bind("<KeyRelease>", lambda e: actualizar_tabla())
+        def _on_busqueda_keyrelease(_event=None):
+            global _debounce_busqueda_usuarios
+            if _debounce_busqueda_usuarios and ventana_usuarios and ventana_usuarios.winfo_exists():
+                try:
+                    ventana_usuarios.after_cancel(_debounce_busqueda_usuarios)
+                except Exception:
+                    pass
+            if ventana_usuarios and ventana_usuarios.winfo_exists():
+                _debounce_busqueda_usuarios = ventana_usuarios.after(
+                    250, lambda: actualizar_tabla(forzar_recarga=False)
+                )
 
-        btn_clear_b = crear_boton(search_f, text="✖ Limpiar", command=lambda: [filtro_usuarios_var.set(""), actualizar_tabla()], tipo="secondary", font=("Segoe UI", 8), padx=6, pady=2)
+        entry_b.bind("<KeyRelease>", _on_busqueda_keyrelease)
+
+        btn_clear_b = crear_boton(search_f, text="✖ Limpiar", command=lambda: [filtro_usuarios_var.set(""), actualizar_tabla(forzar_recarga=False)], tipo="secondary", font=("Segoe UI", 8), padx=6, pady=2)
         btn_clear_b.pack(side="left", padx=4)
 
         columnas = ("ID", "Usuario", "Nombre", "Documento", "Rol", "Remuneración", "Estado", "Último Acceso", "Registro")
@@ -681,53 +703,42 @@ def iniciar_usuarios(parent_pid="", parent=None):
         _bm_u.recargar()
         tk.Label(footer, text=f"{_bm_u.obtener_texto_ubicacion_contacto()}  |  {_bm_u.nombre}", font=("Segoe UI", 9), bg=t["btn_primary_bg"], fg=fg_h).pack(pady=6)
 
-        actualizar_tabla()
-        if not parent:
-            ventana_usuarios.mainloop()
-        return ventana_usuarios
-        tabla_frame.rowconfigure(0, weight=1)
-        tabla_frame.columnconfigure(0, weight=1)
+        def _limpiar_recursos_usuarios():
+            global tabla, entradas, ventana_usuarios, rol_var, estado_var, tipo_nomina_var
+            global salario_diario_var, comision_porcentaje_var, filtro_usuarios_var
+            global lbl_modo_formulario, entrada_salario_widget, entrada_comision_widget
+            global _debounce_busqueda_usuarios
+            if _debounce_busqueda_usuarios and ventana_usuarios is not None:
+                try:
+                    if ventana_usuarios.winfo_exists():
+                        ventana_usuarios.after_cancel(_debounce_busqueda_usuarios)
+                except Exception:
+                    pass
+            _debounce_busqueda_usuarios = None
+            try:
+                if ventana_usuarios is not None:
+                    session_mgr.cancelar_timers(ventana_usuarios)
+            except Exception:
+                pass
+            entradas = {}
+            tabla = None
+            lbl_modo_formulario = None
+            entrada_salario_widget = None
+            entrada_comision_widget = None
 
-        columnas = ("ID", "Usuario", "Nombre", "Documento", "Rol", "Remuneración", "Estado", "Último Acceso", "Registro")
-        tabla = ttk.Treeview(tabla_frame, columns=columnas, show="headings")
+        def _cerrar_usuarios():
+            win_ref = ventana_usuarios
+            _limpiar_recursos_usuarios()
+            try:
+                if win_ref is not None and win_ref.winfo_exists():
+                    win_ref.destroy()
+            except Exception:
+                pass
 
-        anchos = {
-            "ID": 45,
-            "Usuario": 110,
-            "Nombre": 180,
-            "Documento": 110,
-            "Rol": 110,
-            "Remuneración": 150,
-            "Estado": 85,
-            "Último Acceso": 130,
-            "Registro": 130
-        }
+        ventana_usuarios.protocol("WM_DELETE_WINDOW", _cerrar_usuarios)
+        ventana_usuarios.bind("<Destroy>", lambda e: _limpiar_recursos_usuarios() if getattr(e, "widget", None) is ventana_usuarios else None, add="+")
 
-        for col in columnas:
-            tabla.heading(col, text=col)
-            tabla.column(col, width=anchos.get(col, 100), minwidth=60, anchor="center")
-
-        scroll_y = ttk.Scrollbar(tabla_frame, orient="vertical", command=tabla.yview)
-        scroll_x = ttk.Scrollbar(tabla_frame, orient="horizontal", command=tabla.xview)
-        tabla.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
-        
-        tabla.grid(row=0, column=0, sticky="nsew")
-        scroll_y.grid(row=0, column=1, sticky="ns")
-        scroll_x.grid(row=1, column=0, sticky="ew")
-
-        tabla.bind("<<TreeviewSelect>>", seleccionar_usuario)
-
-        footer = tk.Frame(ventana_usuarios, bg=t["btn_primary_bg"])
-        footer.pack(fill="x", side="bottom")
-
-        try:
-            from business_manager import business_mgr as _bm_u
-        except ImportError:
-            from interface.business_manager import business_mgr as _bm_u
-        _bm_u.recargar()
-        tk.Label(footer, text=f"{_bm_u.obtener_texto_ubicacion_contacto()}  |  {_bm_u.nombre}", font=("Segoe UI", 9), bg=t["btn_primary_bg"], fg=fg_h).pack(pady=6)
-
-        actualizar_tabla()
+        actualizar_tabla(forzar_recarga=True)
         if not parent:
             ventana_usuarios.mainloop()
         return ventana_usuarios
