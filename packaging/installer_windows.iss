@@ -1,10 +1,10 @@
 ; ==============================================================================
 ; Script: packaging/installer_windows.iss
-; Instalador Inno Setup para VmPOS v4.1.12 (Windows 10 / 11)
+; Instalador Inno Setup para VmPOS v4.1.13 (Windows 10 / 11)
 ; ==============================================================================
 
 #define MyAppName "VmPOS"
-#define MyAppVersion "4.1.12"
+#define MyAppVersion "4.1.13"
 #define MyAppPublisher "VmPOS Software"
 #define MyAppURL "https://github.com/Eduardo30111/venta_pos_VM"
 #define MyAppExeName "VmPOS.exe"

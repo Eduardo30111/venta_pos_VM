@@ -6493,9 +6493,22 @@ class App:
                                 cfg_over = {"abrir_cajon": False}
                                 if fmt_copy:
                                     cfg_over["formato_papel"] = fmt_copy
-                                imprimir_factura_unificada(dv_copy, config_override=cfg_over)
+                                imp_ok, err_imp = imprimir_factura_unificada(dv_copy, config_override=cfg_over)
+                                if not imp_ok and err_imp:
+                                    registrar_evento_tecnico(
+                                        modulo="ventas.impresora",
+                                        operacion="imprimir_factura_directa",
+                                        mensaje=str(err_imp),
+                                        nivel="WARNING",
+                                    )
                             except Exception as e_imp:
-                                print(f"Aviso en impresión de comprobante: {e_imp}")
+                                registrar_evento_tecnico(
+                                    modulo="ventas.impresora",
+                                    operacion="imprimir_factura_directa",
+                                    mensaje=str(e_imp),
+                                    error=e_imp,
+                                    nivel="WARNING",
+                                )
 
                         threading.Thread(target=_hilo_imprimir_directo, daemon=True, name="VmPOS-PrintTicket").start()
                         # Apertura automática y recordatorio de cambio tras impresión directa

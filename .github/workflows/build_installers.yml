@@ -92,6 +92,10 @@ jobs:
         run: |
           choco install innosetup --no-progress
 
+      - name: Probar impresion y gaveta en Windows nativo
+        run: |
+          python -m unittest tests/test_cajon_cambio_windows.py -v
+
       - name: Compilar VmPOS.exe e Instalador Setup
         shell: bash
         run: |
@@ -108,9 +112,9 @@ jobs:
       - name: Verificar artefactos generados en Windows
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist/VmPOS_Setup_v4.1.12.exe")) { throw "Falta dist/VmPOS_Setup_v4.1.12.exe" }
+          if (-not (Test-Path "dist/VmPOS_Setup_v4.1.13.exe")) { throw "Falta dist/VmPOS_Setup_v4.1.13.exe" }
           if (-not (Test-Path "dist/VmPOS_Windows_Portable.zip")) { throw "Falta dist/VmPOS_Windows_Portable.zip" }
-          Get-Item dist/VmPOS_Setup_v4.1.12.exe, dist/VmPOS_Windows_Portable.zip | Select-Object Name, Length
+          Get-Item dist/VmPOS_Setup_v4.1.13.exe, dist/VmPOS_Windows_Portable.zip | Select-Object Name, Length
 
       - name: Subir artefactos de Windows a GitHub Actions
         uses: actions/upload-artifact@v4
@@ -118,7 +122,7 @@ jobs:
           name: VmPOS-Windows-Instalador
           if-no-files-found: error
           path: |
-            dist/VmPOS_Setup_v4.1.12.exe
+            dist/VmPOS_Setup_v4.1.13.exe
             dist/VmPOS_Windows_Portable.zip
 
   publish-release:

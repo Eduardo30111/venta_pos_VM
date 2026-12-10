@@ -342,7 +342,7 @@ def buscar_actualizaciones_sistema(parent_window=None):
     info_box = tk.Frame(box, bg=t["bg_surface"])
     info_box.pack(fill="x", padx=15, pady=12)
 
-    version_actual = "v4.1.12 (Estabilidad Windows, Cierre Seguro y Diagnóstico Integrado)"
+    version_actual = "v4.1.13 (Corrección Impresoras, Facturación y Gaveta + Estabilidad Windows)"
     canal = "Canal Oficial Estable"
     fecha_check = datetime.now().strftime("%d/%m/%Y %H:%M")
 
@@ -874,7 +874,7 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
     imp_sel_frame = tk.Frame(grid_imp, bg=t["bg_surface"])
     imp_sel_frame.grid(row=0, column=1, sticky="ew", pady=5, padx=(0, 20))
 
-    lista_impresoras = [var_impresora_nombre.get()] if var_impresora_nombre.get() else ["Impresora Predeterminada / PDF"]
+    lista_impresoras = [var_impresora_nombre.get()] if var_impresora_nombre.get() else ["Predeterminada del sistema"]
 
     cb_impresora = ttk.Combobox(imp_sel_frame, textvariable=var_impresora_nombre, values=lista_impresoras, width=28)
     cb_impresora.pack(side="left", fill="x", expand=True, padx=(0, 6))
@@ -898,10 +898,13 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
                 _detectando_imp[0] = False
                 if not ventana.winfo_exists():
                     return
-                if var_impresora_nombre.get() and var_impresora_nombre.get() not in nuevas:
-                    nuevas.append(var_impresora_nombre.get())
+                if not nuevas:
+                    nuevas.append("Predeterminada del sistema")
+                actual_imp = (var_impresora_nombre.get() or "").strip()
+                if actual_imp and actual_imp not in nuevas:
+                    nuevas.append(actual_imp)
                 cb_impresora["values"] = nuevas
-                if var_impresora_nombre.get() not in nuevas and nuevas:
+                if (not actual_imp or actual_imp not in nuevas) and nuevas:
                     var_impresora_nombre.set(nuevas[0])
                 if notificar:
                     messagebox.showinfo("🖨️ Impresoras Detectadas", f"Se encontraron {len(nuevas)} opciones de salida disponibles.", parent=ventana)
@@ -1487,7 +1490,7 @@ def iniciar_configuracion(parent=None, on_save_callback=None):
     u_left = tk.Frame(u_body, bg=t["bg_surface"])
     u_left.pack(side="left", fill="both", expand=True)
 
-    tk.Label(u_left, text="Estado: ✅ Sistema en la versión oficial v4.1.12 (Actualizado)", font=("Segoe UI", 10, "bold"),
+    tk.Label(u_left, text="Estado: ✅ Sistema en la versión oficial v4.1.13 (Actualizado)", font=("Segoe UI", 10, "bold"),
              bg=t["bg_surface"], fg=t["success"]).pack(anchor="w")
     tk.Label(u_left, text="Canal de actualizaciones: Estable • Compatible con Windows 10/11 y macOS", font=("Segoe UI", 9),
              bg=t["bg_surface"], fg=t["text_muted"]).pack(anchor="w", pady=(2, 0))

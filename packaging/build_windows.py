@@ -38,6 +38,7 @@ DEPENDENCIAS = [
     "pydantic-settings",
     "python-barcode",
     "python-escpos",
+    "pyusb",
     "fastapi",
     "uvicorn",
     "sqlalchemy[asyncio]",
@@ -49,6 +50,8 @@ DEPENDENCIAS = [
     "bcrypt==3.2.2",
     "python-multipart",
 ]
+if sys.platform.startswith("win"):
+    DEPENDENCIAS.append("pywin32")
 
 cmd_pip = [sys.executable, "-m", "pip", "install", "--upgrade"] + DEPENDENCIAS
 try:
@@ -182,6 +185,14 @@ hidden_imports = [
     "PIL.ImageTk",
     "sqlite3",
     "escpos",
+    "escpos.printer",
+    "usb",
+    "usb.core",
+    "usb.util",
+    "usb.backend",
+    "usb.backend.libusb1",
+    "usb.backend.libusb0",
+    "usb.backend.openusb",
     "httpx",
     "pydantic",
     "pydantic_settings",
@@ -272,6 +283,7 @@ pyinstaller_args = [
     "--noconfirm",
     "--clean",
     "--collect-all=escpos",
+    "--collect-submodules=usb",
     "--collect-all=greenlet",
     "--collect-all=bcrypt",
     "--collect-all=aiosqlite",
@@ -416,7 +428,7 @@ if os.path.exists(vmpos_dist_dir):
         print(f"[ERROR] Error crítico al comprimir ZIP portable: {e}")
         sys.exit(1)
 
-# Verificar si Inno Setup está disponible para crear el instalador VmPOS_Setup_v4.1.12.exe
+# Verificar si Inno Setup está disponible para crear el instalador VmPOS_Setup_v4.1.13.exe
 iscc_candidates = [
     r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
     r"C:\Program Files\Inno Setup 6\ISCC.exe",
@@ -437,7 +449,7 @@ if iscc_bin and os.path.exists(iss_script):
     print(f"\nCompilando instalador Setup con Inno Setup ({iscc_bin})...")
     try:
         subprocess.run([iscc_bin, iss_script], check=True)
-        setup_exe = os.path.join(PROJECT_ROOT, "dist", "VmPOS_Setup_v4.1.12.exe")
+        setup_exe = os.path.join(PROJECT_ROOT, "dist", "VmPOS_Setup_v4.1.13.exe")
         if not os.path.isfile(setup_exe) or os.path.getsize(setup_exe) == 0:
             raise RuntimeError(f"Inno Setup finalizó pero no se encontró {setup_exe} válido.")
         print(f"[OK] Instalador Setup generado con exito en: {setup_exe}!")

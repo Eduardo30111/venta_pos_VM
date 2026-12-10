@@ -31,8 +31,16 @@ import sqlite3
 import tempfile
 import textwrap
 import subprocess
+import threading
 from datetime import datetime
 from typing import Tuple
+
+_PRINT_IO_LOCK = threading.RLock()
+_IMPRESORAS_GENERICAS = (
+    "Predeterminada del sistema",
+    "Impresora Predeterminada / PDF",
+    "USB Térmica Directa (ESC/POS)",
+)
 try:
     import tkinter as tk
     from tkinter import ttk, filedialog
@@ -1333,6 +1341,7 @@ def detectar_impresoras_disponibles():
 
     # 2. Detectar colas de impresión del Sistema Operativo
     if sys.platform.startswith("win"):
+        ok_local = False
         try:
             import win32print
             # Enumerar impresoras locales primero (inmediato y sin bloqueo de red)
@@ -1340,21 +1349,30 @@ def detectar_impresoras_disponibles():
                 nombre_p = p[2]
                 if nombre_p and nombre_p not in impresoras:
                     impresoras.append(nombre_p)
+            ok_local = True
 
             # Impresoras de red compartidas dentro de hilo acotado (máx 2.5s) para evitar bloqueos
+            red_impresoras = []
+
             def _enum_red():
                 try:
                     for p in win32print.EnumPrinters(win32print.PRINTER_ENUM_CONNECTIONS):
                         nombre_p = p[2]
-                        if nombre_p and nombre_p not in impresoras:
-                            impresoras.append(nombre_p)
+                        if nombre_p and nombre_p not in red_impresoras:
+                            red_impresoras.append(nombre_p)
                 except Exception:
                     pass
 
             t_red = threading.Thread(target=_enum_red, daemon=True, name="VmPOS-EnumPrintersRed")
             t_red.start()
             t_red.join(timeout=2.5)
+            for nombre_p in list(red_impresoras):
+                if nombre_p not in impresoras:
+                    impresoras.append(nombre_p)
         except Exception:
+            ok_local = False
+
+        if not ok_local:
             try:
                 out = subprocess.check_output(
                     ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"],
@@ -1510,11 +1528,12 @@ def _imprimir_por_usb_escpos(norm, cfg):
         payload = b"\x1b\x40" + logo_bytes + cuerpo_bytes + corte_bytes
         copias = max(1, min(10, int(cfg.get("copias", 1) or 1)))
 
-        for i in range(copias):
-            bloque = (cajon_bytes + payload) if i == 0 else payload
-            # Enviar en fragmentos de 1024 bytes para no saturar el buffer USB
-            for offset in range(0, len(bloque), 1024):
-                dispositivo.write(out_ep, bloque[offset:offset + 1024], timeout=4000)
+        with _PRINT_IO_LOCK:
+            for i in range(copias):
+                bloque = (cajon_bytes + payload) if i == 0 else payload
+                # Enviar en fragmentos de 1024 bytes para no saturar el buffer USB
+                for offset in range(0, len(bloque), 1024):
+                    dispositivo.write(out_ep, bloque[offset:offset + 1024], timeout=4000)
 
         return True, f"Impreso correctamente por USB ESC/POS ({copias} copia(s))."
     except Exception as e:
@@ -1530,14 +1549,18 @@ def _imprimir_por_sistema_os(norm, cfg):
     impresora_sel = str(cfg.get("impresora_nombre", "Predeterminada del sistema")).strip()
     copias = max(1, min(10, int(cfg.get("copias", 1) or 1)))
 
-    # Generar PDF temporal en el formato exacto
-    fd, temp_pdf = tempfile.mkstemp(prefix=f"vmpos_print_{fmt}_", suffix=".pdf")
-    os.close(fd)
-    ok_pdf, res_pdf = generar_pdf_factura(norm, ruta_salida=temp_pdf, formato=fmt, config_impresora=cfg)
-    if not ok_pdf:
-        return False, res_pdf
-
     if not sys.platform.startswith("win"):
+        # Generar PDF temporal en el formato exacto para CUPS
+        fd, temp_pdf = tempfile.mkstemp(prefix=f"vmpos_print_{fmt}_", suffix=".pdf")
+        os.close(fd)
+        ok_pdf, res_pdf = generar_pdf_factura(norm, ruta_salida=temp_pdf, formato=fmt, config_impresora=cfg)
+        if not ok_pdf:
+            try:
+                os.remove(temp_pdf)
+            except Exception:
+                pass
+            return False, res_pdf
+
         # Verificar que exista al menos una impresora configurada en CUPS
         try:
             out_p = subprocess.check_output(["lpstat", "-a"], stderr=subprocess.DEVNULL, timeout=3, text=True).strip()
@@ -1552,7 +1575,7 @@ def _imprimir_por_sistema_os(norm, cfg):
             return False, "No hay impresoras instaladas ni conectadas en la cola del sistema (CUPS)."
 
         cmd = ["lp", "-n", str(copias)]
-        if impresora_sel and impresora_sel not in ("Predeterminada del sistema", "USB Térmica Directa (ESC/POS)") and not impresora_sel.startswith("USB Directa:"):
+        if impresora_sel and impresora_sel not in _IMPRESORAS_GENERICAS and not impresora_sel.startswith("USB Directa:"):
             cmd.extend(["-d", impresora_sel])
 
         if fmt == "58mm":
@@ -1599,6 +1622,15 @@ def _imprimir_por_sistema_os(norm, cfg):
                         return False, f"Error enviando impresión a '{nombre_dest}': {msg_raw}"
                 return True, f"Impreso en '{nombre_dest}' ({fmt}, {copias} copia(s))."
             else:
+                fd, temp_pdf = tempfile.mkstemp(prefix=f"vmpos_print_{fmt}_", suffix=".pdf")
+                os.close(fd)
+                ok_pdf, res_pdf = generar_pdf_factura(norm, ruta_salida=temp_pdf, formato=fmt, config_impresora=cfg)
+                if not ok_pdf:
+                    try:
+                        os.remove(temp_pdf)
+                    except Exception:
+                        pass
+                    return False, res_pdf
                 try:
                     import win32api
                     for _ in range(copias):
@@ -1643,11 +1675,12 @@ def _imprimir_por_red_tcp(norm, cfg):
     copias = max(1, min(10, int(cfg.get("copias", 1) or 1)))
 
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(4.0)
-            s.connect((ip, puerto))
-            for _ in range(copias):
-                s.sendall(payload)
+        with _PRINT_IO_LOCK:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(4.0)
+                s.connect((ip, puerto))
+                for _ in range(copias):
+                    s.sendall(payload)
         return True, f"Factura impresa y cajón abierto vía red TCP ({ip}:{puerto})."
     except Exception as e:
         return False, f"Error conectando con impresora de red {ip}:{puerto}: {e}"
@@ -1804,9 +1837,10 @@ def _enviar_raw_windows_spooler(nombre_impresora: str, datos_bytes: bytes, titul
         resultado["msg"] = " / ".join(errores_win)
         resultado["done"] = True
 
-    t_sp = threading.Thread(target=_worker_spooler, daemon=True, name="VmPOS-WinSpooler")
-    t_sp.start()
-    t_sp.join(timeout=6.0)
+    with _PRINT_IO_LOCK:
+        t_sp = threading.Thread(target=_worker_spooler, daemon=True, name="VmPOS-WinSpooler")
+        t_sp.start()
+        t_sp.join(timeout=6.0)
     if not resultado["done"]:
         return False, f"Tiempo de espera agotado (6s) comunicando con el spooler de Windows para '{nombre_impresora}'."
     return resultado["ok"], resultado["msg"]
@@ -1821,7 +1855,7 @@ def resolver_impresora_windows(impresora_cfg: str = "") -> str:
        - Si no hay predeterminada marcada, toma la primera impresora local instalada (priorizando térmicas).
     """
     imp = str(impresora_cfg or "").strip()
-    if imp and imp not in ("Predeterminada del sistema", "USB Térmica Directa (ESC/POS)") and not imp.startswith("USB Directa:"):
+    if imp and imp not in _IMPRESORAS_GENERICAS and not imp.startswith("USB Directa:"):
         return imp
 
     # Probar win32print
@@ -1850,11 +1884,11 @@ def resolver_impresora_windows(impresora_cfg: str = "") -> str:
 
     # Enumerar impresoras disponibles si no hay default
     lista = detectar_impresoras_disponibles()
-    candidatas = [p for p in lista if p not in ("Predeterminada del sistema", "USB Térmica Directa (ESC/POS)") and not p.startswith("USB Directa:")]
+    candidatas = [p for p in lista if p not in _IMPRESORAS_GENERICAS and not p.startswith("USB Directa:")]
     if candidatas:
         for c in candidatas:
             c_low = c.lower()
-            if any(term in c_low for term in ("pos", "thermal", "ticket", "recibo", "58", "80", "epson", "star", "bixolon", "xprinter")):
+            if any(term in c_low for term in ("digitalpos", "ish58", "pos", "thermal", "ticket", "recibo", "58", "80", "epson", "star", "bixolon", "xprinter")):
                 return c
         return candidatas[0]
 
@@ -1924,111 +1958,112 @@ def pulsar_apertura_cajon(config_override=None) -> Tuple[bool, str]:
     cmd_cajon = construir_comando_cajon(cfg)
     errores = []
 
-    # 1. Probar por Red LAN TCP (si tiene IP configurada)
-    ip_red = str(cfg.get("ip_impresora_red", "")).strip()
-    if ip_red:
-        puerto_red = int(cfg.get("puerto_impresora_red", 9100) or 9100)
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.settimeout(2.5)
-                s.connect((ip_red, puerto_red))
-                s.sendall(cmd_cajon)
-            return True, f"Cajón abierto vía impresora de red ({ip_red}:{puerto_red})."
-        except Exception as e_red:
-            errores.append(f"Red ({ip_red}:{puerto_red}): {e_red}")
+    with _PRINT_IO_LOCK:
+        # 1. Probar por Red LAN TCP (si tiene IP configurada)
+        ip_red = str(cfg.get("ip_impresora_red", "")).strip()
+        if ip_red:
+            puerto_red = int(cfg.get("puerto_impresora_red", 9100) or 9100)
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(2.5)
+                    s.connect((ip_red, puerto_red))
+                    s.sendall(cmd_cajon)
+                return True, f"Cajón abierto vía impresora de red ({ip_red}:{puerto_red})."
+            except Exception as e_red:
+                errores.append(f"Red ({ip_red}:{puerto_red}): {e_red}")
 
-    # 2. En macOS / Linux: Enviar bytes RAW a la cola de CUPS mediante lp -o raw
-    if not sys.platform.startswith("win"):
-        try:
-            nombre_dest = str(cfg.get("impresora_nombre", "")).strip()
-            impresora_cups = None
-            if nombre_dest and nombre_dest not in ("Predeterminada del sistema", "USB Térmica Directa (ESC/POS)") and not nombre_dest.startswith("USB Directa:"):
-                impresora_cups = nombre_dest
-            else:
-                try:
-                    out_d = subprocess.check_output(["lpstat", "-d"], stderr=subprocess.DEVNULL, timeout=2, text=True)
-                    for part in out_d.split(":"):
-                        p = part.strip()
-                        if p and not p.lower().startswith("system default") and not p.lower().startswith("no system"):
-                            impresora_cups = p.split()[0].strip()
-                            break
-                except Exception:
-                    pass
-                if not impresora_cups:
+        # 2. En macOS / Linux: Enviar bytes RAW a la cola de CUPS mediante lp -o raw
+        if not sys.platform.startswith("win"):
+            try:
+                nombre_dest = str(cfg.get("impresora_nombre", "")).strip()
+                impresora_cups = None
+                if nombre_dest and nombre_dest not in _IMPRESORAS_GENERICAS and not nombre_dest.startswith("USB Directa:"):
+                    impresora_cups = nombre_dest
+                else:
                     try:
-                        out_a = subprocess.check_output(["lpstat", "-a"], stderr=subprocess.DEVNULL, timeout=2, text=True)
-                        lineas = [ln.split()[0].strip() for ln in out_a.splitlines() if ln.strip()]
-                        if lineas:
-                            impresora_cups = lineas[0]
+                        out_d = subprocess.check_output(["lpstat", "-d"], stderr=subprocess.DEVNULL, timeout=2, text=True)
+                        for part in out_d.split(":"):
+                            p = part.strip()
+                            if p and not p.lower().startswith("system default") and not p.lower().startswith("no system"):
+                                impresora_cups = p.split()[0].strip()
+                                break
                     except Exception:
                         pass
+                    if not impresora_cups:
+                        try:
+                            out_a = subprocess.check_output(["lpstat", "-a"], stderr=subprocess.DEVNULL, timeout=2, text=True)
+                            lineas = [ln.split()[0].strip() for ln in out_a.splitlines() if ln.strip()]
+                            if lineas:
+                                impresora_cups = lineas[0]
+                        except Exception:
+                            pass
 
-            fd, temp_bin = tempfile.mkstemp(prefix="vmpos_drawer_", suffix=".bin")
-            try:
-                with os.fdopen(fd, "wb") as f_bin:
-                    f_bin.write(cmd_cajon)
-
-                cmd_lp = ["lp", "-o", "raw"]
-                if impresora_cups:
-                    cmd_lp.extend(["-d", impresora_cups])
-                cmd_lp.append(temp_bin)
-
-                proc = subprocess.run(cmd_lp, capture_output=True, text=True, timeout=5)
-                if proc.returncode == 0:
-                    dest_str = impresora_cups or "Predeterminada de CUPS"
-                    return True, f"Pulso de apertura enviado exitosamente a '{dest_str}' (macOS CUPS RAW)."
-                else:
-                    err_msg = (proc.stderr or proc.stdout or "").strip()
-                    errores.append(f"CUPS RAW: {err_msg or f'Código {proc.returncode}'}")
-            finally:
+                fd, temp_bin = tempfile.mkstemp(prefix="vmpos_drawer_", suffix=".bin")
                 try:
-                    os.remove(temp_bin)
+                    with os.fdopen(fd, "wb") as f_bin:
+                        f_bin.write(cmd_cajon)
+
+                    cmd_lp = ["lp", "-o", "raw"]
+                    if impresora_cups:
+                        cmd_lp.extend(["-d", impresora_cups])
+                    cmd_lp.append(temp_bin)
+
+                    proc = subprocess.run(cmd_lp, capture_output=True, text=True, timeout=5)
+                    if proc.returncode == 0:
+                        dest_str = impresora_cups or "Predeterminada de CUPS"
+                        return True, f"Pulso de apertura enviado exitosamente a '{dest_str}' (macOS CUPS RAW)."
+                    else:
+                        err_msg = (proc.stderr or proc.stdout or "").strip()
+                        errores.append(f"CUPS RAW: {err_msg or f'Código {proc.returncode}'}")
+                finally:
+                    try:
+                        os.remove(temp_bin)
+                    except Exception:
+                        pass
+            except Exception as e_cups:
+                errores.append(f"macOS/CUPS: {e_cups}")
+
+        # 3. En Windows vía Spooler RAW (win32print + ctypes winspool nativo)
+        if sys.platform.startswith("win"):
+            try:
+                nombre_dest = resolver_impresora_windows(str(cfg.get("impresora_nombre", "")).strip())
+                if nombre_dest:
+                    ok_raw, msg_raw = _enviar_raw_windows_spooler(nombre_dest, cmd_cajon, titulo_doc="Abrir Cajon VmPOS")
+                    if ok_raw:
+                        return True, f"Cajón abierto exitosamente vía impresora '{nombre_dest}' (Windows RAW)."
+                    else:
+                        errores.append(f"Windows Spooler ({nombre_dest}): {msg_raw}")
+                else:
+                    errores.append("Windows: No se encontró una impresora instalada en el sistema.")
+            except Exception as e_win:
+                errores.append(f"Windows RAW: {e_win}")
+
+        # 4. Probar por USB directo ESC/POS (pyusb)
+        try:
+            import usb.core
+            dev = _buscar_impresora_usb_compatible(cfg)
+            if dev:
+                try:
+                    if dev.is_kernel_driver_active(0):
+                        dev.detach_kernel_driver(0)
                 except Exception:
                     pass
-        except Exception as e_cups:
-            errores.append(f"macOS/CUPS: {e_cups}")
-
-    # 3. En Windows vía Spooler RAW (win32print + ctypes winspool nativo)
-    if sys.platform.startswith("win"):
-        try:
-            nombre_dest = resolver_impresora_windows(str(cfg.get("impresora_nombre", "")).strip())
-            if nombre_dest:
-                ok_raw, msg_raw = _enviar_raw_windows_spooler(nombre_dest, cmd_cajon, titulo_doc="Abrir Cajon VmPOS")
-                if ok_raw:
-                    return True, f"Cajón abierto exitosamente vía impresora '{nombre_dest}' (Windows RAW)."
-                else:
-                    errores.append(f"Windows Spooler ({nombre_dest}): {msg_raw}")
-            else:
-                errores.append("Windows: No se encontró una impresora instalada en el sistema.")
-        except Exception as e_win:
-            errores.append(f"Windows RAW: {e_win}")
-
-    # 4. Probar por USB directo ESC/POS (pyusb)
-    try:
-        import usb.core
-        dev = _buscar_impresora_usb_compatible(cfg)
-        if dev:
-            try:
-                if dev.is_kernel_driver_active(0):
-                    dev.detach_kernel_driver(0)
-            except Exception:
-                pass
-            try:
-                dev.set_configuration()
-            except Exception:
-                pass
-            cfg_desc = dev.get_active_configuration()
-            intf = cfg_desc[(0, 0)]
-            ep = None
-            for e in intf:
-                if not (e.bEndpointAddress & 0x80):
-                    ep = e.bEndpointAddress
-                    break
-            if ep:
-                dev.write(ep, cmd_cajon, timeout=2000)
-                return True, "Cajón abierto exitosamente vía USB directo ESC/POS."
-    except Exception as e_usb:
-        errores.append(f"USB Directo: {e_usb}")
+                try:
+                    dev.set_configuration()
+                except Exception:
+                    pass
+                cfg_desc = dev.get_active_configuration()
+                intf = cfg_desc[(0, 0)]
+                ep = None
+                for e in intf:
+                    if not (e.bEndpointAddress & 0x80):
+                        ep = e.bEndpointAddress
+                        break
+                if ep:
+                    dev.write(ep, cmd_cajon, timeout=2000)
+                    return True, "Cajón abierto exitosamente vía USB directo ESC/POS."
+        except Exception as e_usb:
+            errores.append(f"USB Directo: {e_usb}")
 
     detalle_err = ("\n• " + "\n• ".join(errores)) if errores else ""
     return False, (

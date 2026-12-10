@@ -1,6 +1,6 @@
 """
 Suite de Pruebas Integrales — Estabilidad, Cierre Seguro, Cero Fugas,
-Watchdog UI y Empaquetado v4.1.12 (Windows / macOS) para VmPOS.
+Watchdog UI y Empaquetado v4.1.13 (Windows / macOS) para VmPOS.
 """
 
 import ast
@@ -354,10 +354,10 @@ class TestEstabilidadCierreYRendimiento(unittest.TestCase):
     def test_05_dashboard_estres_focus_y_cierre_limpio(self):
         _correr_worker(self, "dashboard_estres_focus_y_cierre")
 
-    def test_06_version_4112_sincronizada_en_codigo_y_empaquetado(self):
+    def test_06_version_4113_sincronizada_en_codigo_y_empaquetado(self):
         from server.config import settings
 
-        self.assertEqual(settings.APP_VERSION, "4.1.12")
+        self.assertEqual(settings.APP_VERSION, "4.1.13")
         for rel in (
             "packaging/installer_windows.iss",
             "packaging/build_windows.py",
@@ -367,7 +367,7 @@ class TestEstabilidadCierreYRendimiento(unittest.TestCase):
             "interface/configuracion_menu.py",
         ):
             txt = pathlib.Path(ROOT_DIR, rel).read_text(encoding="utf-8")
-            self.assertIn("4.1.12", txt, f"{rel} no contiene la versión 4.1.12")
+            self.assertIn("4.1.13", txt, f"{rel} no contiene la versión 4.1.13")
 
 
 if __name__ == "__main__":
